@@ -1,3 +1,14 @@
-idf_component_register(SRCS "main.cpp"
-                    INCLUDE_DIRS "."
-                    REQUIRES esp_psram esp_timer)
+idf_component_register(
+    SRCS 
+        "main.cpp"
+        "core/hardware/display.c"
+        "core/ui/lvgl_port.c"
+    INCLUDE_DIRS 
+        "."
+    REQUIRES 
+        esp_psram
+        esp_timer
+        esp_lcd
+        driver
+        esp_lcd_qspi_amoled
+)

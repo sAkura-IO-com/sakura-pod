@@ -1,4 +1,14 @@
 dependencies:
+  espressif/cmake_utilities:
+    component_hash: 351350613ceafba240b761b4ea991e0f231ac7a9f59a9ee901f751bddc0bb18f
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.1'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 0.5.3
   espressif/esp_lvgl_port:
     component_hash: d3c020b45c3dfc0d1706a83b63a1c34a6eb444a6e935f9afff79f92b7b94dcef
     dependencies:
@@ -25,8 +35,9 @@ dependencies:
       type: service
     version: 9.5.0
 direct_dependencies:
+- espressif/cmake_utilities
 - espressif/esp_lvgl_port
 - idf
-manifest_hash: 94a365797c59b534267c03fa66e0f25c36921061343ee3a4e353bb205a883353
-target: esp32
+manifest_hash: dff85a80e1a00fcd45e659c5c1b3e1191ddfd4a619f19452d900840f46b2b458
+target: esp32s31
 version: 3.0.0
