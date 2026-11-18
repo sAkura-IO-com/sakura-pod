@@ -3,6 +3,7 @@
 #include "esp_log.h"
 #include "core/hardware/display.h"
 #include "core/hardware/touch.h"
+#include "core/net/net_infra.h"
 #include "core/ui/lvgl_port.h"
 #include "lv_demos.h" // 1. 引入 LVGL 官方 Demo 头文件
 
@@ -22,13 +23,40 @@ static void on_enter_widgets_btn_clicked(lv_event_t *e)
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_CLICKED) {
         ESP_LOGI(TAG, "Entering LVGL Widgets Demo...");
-        
-        /* 清空当前屏幕上的圆环、文字和按钮，防止图层重叠 */
         lv_obj_clean(lv_screen_active());
-        
-        /* 启动官方 Widgets Demo（按钮回调本身在 LVGL 线程内运行，无需重复加锁） */
         lv_demo_widgets();
     }
+}
+
+/* WiFi / BT 开关：异步下发到 net_infra 控制任务，不阻塞渲染 */
+static void on_wifi_switch_changed(lv_event_t *e)
+{
+    const bool on = lv_obj_has_state((lv_obj_t *)lv_event_get_target(e), LV_STATE_CHECKED);
+    ESP_LOGI(TAG, "WiFi switch -> %s", on ? "on" : "off");
+    net_infra_wifi_set(on);
+}
+
+static void on_bt_switch_changed(lv_event_t *e)
+{
+    const bool on = lv_obj_has_state((lv_obj_t *)lv_event_get_target(e), LV_STATE_CHECKED);
+    ESP_LOGI(TAG, "BT switch -> %s", on ? "on" : "off");
+    net_infra_bt_set(on);
+}
+
+/* 首页开关组：标签 + switch，默认关闭（unchecked 即 LVGL 默认态） */
+static lv_obj_t *create_labeled_switch(lv_obj_t *parent, const char *text,
+                                       int32_t x_ofs, lv_event_cb_t cb)
+{
+    lv_obj_t *label = lv_label_create(parent);
+    lv_label_set_text(label, text);
+    lv_obj_set_style_text_color(label, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_align(label, LV_ALIGN_CENTER, x_ofs, 112);
+
+    lv_obj_t *sw = lv_switch_create(parent);
+    lv_obj_set_size(sw, 70, 36);
+    lv_obj_align(sw, LV_ALIGN_CENTER, x_ofs, 145);
+    lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    return sw;
 }
 
 static void create_demo_ui(void)
@@ -67,6 +95,10 @@ static void create_demo_ui(void)
     lv_label_set_text(btn_label, "Widgets Demo");
     lv_obj_set_style_text_color(btn_label, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
     lv_obj_center(btn_label);
+
+    /* 4. WiFi / BT 开关（默认关闭；开启后 net_infra 日志可见状态） */
+    create_labeled_switch(scr, "WiFi", -80, on_wifi_switch_changed);
+    create_labeled_switch(scr, "Bluetooth", 80, on_bt_switch_changed);
 }
 
 extern "C" void app_main(void)
@@ -74,6 +106,10 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "Free Internal SRAM: %d bytes, Free PSRAM: %d bytes",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+
+    /* 0. 无线基础设施先于 LVGL 建好（NVS/netif/控制任务）；WiFi/BT 默认
+          关闭，首页开关按需初始化，关闭时回收内部 RAM（见 net_infra.c） */
+    net_infra_init();
 
     /* 1. 先初始化 LVGL 端口（创建 s_disp 实例，供 display_init 注册 DMA 回调上下文） */
     lvgl_port_init();

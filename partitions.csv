@@ -1,0 +1,6 @@
+# Name,   Type, SubType, Offset,   Size,     Flags
+# 16MB flash（BY25Q128AS，启动日志实测 16384KB）。
+# factory 给 4MB：WiFi+BT+LVGL 固件约 1.5MB，留足后续联网 app 空间。
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x400000,

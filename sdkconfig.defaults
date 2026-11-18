@@ -4,6 +4,115 @@
 # default:
 CONFIG_IDF_TARGET="esp32s31"
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+# flash 实际 16MB（启动日志实测），默认 2MB 配置会限制映射窗口；
+# 自定义分区表 factory 4MB（WiFi+BT+LVGL 固件 ~1.5MB，留足 app 空间）
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+# ==================== PSRAM + XIP（搬自上游 d7d6fb0，帧率核心优化） ====================
+# 模组为 16MB Octal PSRAM（S31 FakePodNano Pro V1，与上游同硬件）。
+# XIP from PSRAM：启动时 bootloader 把 .flash.text + .flash.rodata 拷进 PSRAM
+# 再映射执行，LVGL 的 blend/mask 热点代码从"Flash 80MHz XIP"变成"PSRAM 200MHz
+# XIP"。上游实测列表滚动 24~30 → 40fps。
+# ⚠ IDF 6.1 起 SPIRAM_FETCH_INSTRUCTIONS / SPIRAM_RODATA 是隐藏符号，写 =y
+#   不生效（只能被 XIP_FROM_PSRAM select），不要加那两行。
+# 回退：删掉 XIP 行（或改 n）即可，build 会自动重配。
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+# S31 的 PSRAM 时钟档位是 40/100/200/250MHz，取 200MHz（默认档，稳定优先）
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_SPIRAM_MEMTEST=n
+# FreeRTOS tick 1000Hz（上游值）：100Hz 时 vTaskDelay 精度只有 10ms，
+# LVGL 任务的 1~16ms 延迟全被粗化，刷新节奏失真
+CONFIG_FREERTOS_HZ=1000
+# 主任务栈 8KB（上游值）：app_main 里"持锁 lv_refr_now 渲染首帧"的调用链
+# （LVGL 绘制 → PPA blend/fallback）栈需求超过默认 4KB——实测默认值下
+# ppa_sw_fallback 处 Stack protection fault 重启循环
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# PPA 混合加速的硬要求：LVGL 分配与绘制缓冲都按 cache line（64B）对齐，
+# 否则 PPA 驱动内部 msync 会越过缓冲尾部
+CONFIG_LV_ATTRIBUTE_MEM_ALIGN_SIZE=64
+CONFIG_LV_DRAW_BUF_ALIGN=64
+# ==================== 第二轮提速（下游特有，上游因内存压力没开的） ====================
+# ① 双核并行渲染：LVGL 9 的多 SW draw unit 需要 OS 抽象层。S31 双核 320MHz，
+#    demo 的渐变/图表/文字是 CPU 密集绘制，两核分 draw task 可近似翻倍渲染吞吐。
+#    PPA 驱动自带 mutex/spinlock（esp_driver_ppa/src/ppa_core.c），两线程并发
+#    调 ppa_do_blend 安全。绘制线程栈 8KB×2 走内部 RAM（余量充足）。
+CONFIG_LV_OS_FREERTOS=y
+CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2
+CONFIG_LV_DRAW_THREAD_STACK_SIZE=8192
+# ② LVGL 混合函数进 IRAM：上游关它是为了给蓝牙腾内部 RAM（IRAM 与 DRAM 同块
+#    SRAM），下游无蓝牙、内部 RAM 空闲 330KB，开回来换 1~2fps（上游实测差值）。
+#    配合下面的颜色格式裁剪，IRAM 开销从 ~82KB 压到 ~25KB。
+CONFIG_LV_ATTRIBUTE_FAST_MEM_USE_IRAM=y
+# ③ 颜色格式裁剪（照搬上游验证过的清单）：本机 RGB565 屏，真正用到的只有
+#    RGB565 / ARGB8888（圆角、alpha 图层）/ RGB565A8（图片旋转缩放）/
+#    RGB888（渐变临时源）。其余 6 种无图源，关掉省代码/IRAM。
+#    ⚠ 缺格式的失败是静默的（整块不画），若 UI 出现缺块先查这里。
+# CONFIG_LV_DRAW_SW_SUPPORT_XRGB8888 is not set
+# CONFIG_LV_DRAW_SW_SUPPORT_ARGB8888_PREMULTIPLIED is not set
+# CONFIG_LV_DRAW_SW_SUPPORT_L8 is not set
+# CONFIG_LV_DRAW_SW_SUPPORT_AL88 is not set
+# CONFIG_LV_DRAW_SW_SUPPORT_A8 is not set
+# CONFIG_LV_DRAW_SW_SUPPORT_I1 is not set
+# ==================== 第三轮：真机实测修复（2026-11-18） ====================
+# ① LVGL 对象堆改自定义分配器（core/ui/lvgl_mem.c，框架搬自上游）：
+#    内置堆是固定静态数组——64KB 时图表页 lv_draw_add_task "Out of memory"
+#    断言 → LVGL 任务死循环 → task_wdt 复位；加大到 256KB 又会挤掉 /4 DMA
+#    绘制缓冲。CUSTOM 模式按需分配：内部 RAM 优先（对象遍历快，上游 S3
+#    实测 21 vs 11fps），空闲低于 40KB 保留线自动溢出 PSRAM（16MB 不 OOM）。
+CONFIG_LV_USE_CUSTOM_MALLOC=y
+# ② 日志级别 WARN → ERROR：LVGL OS 层的 lv_os_get_idle_percent 每 300ms
+#    打一条 WARN（perf monitor 查询 CPU 占用触发），115200 串口每条 ~6ms，
+#    实测刷屏拖慢渲染。错误仍保留。
+CONFIG_LV_LOG_LEVEL_ERROR=y
+# ③ 补齐 demo 用的 Montserrat 字体（上游同款清单）：缺 20 号时 demo 回退
+#    默认 14 号并打警告，字小了渲染布局也变。XIP 下字体进 PSRAM，不占内部 RAM。
+CONFIG_LV_FONT_MONTSERRAT_20=y
+CONFIG_LV_FONT_MONTSERRAT_24=y
+CONFIG_LV_FONT_MONTSERRAT_28=y
+CONFIG_LV_FONT_MONTSERRAT_32=y
+CONFIG_LV_FONT_MONTSERRAT_48=y
+# ==================== 无线共存配置档（WiFi + BT + LVGL，搬上游实测参数） ====================
+# 内存策略：WiFi/BT 控制器与 DMA 必须内部 RAM；host 层/应用数据尽量 PSRAM。
+# 配套代码侧：绘制缓冲 /10（83KB）、LVGL 内部保留线 64KB、WiFi/BT 默认关闭
+# 由首页开关按需初始化/释放（net_infra 控制任务，关闭时回收内部 RAM）。
+# 允许非实时任务栈分配在 PSRAM（IDF 6.1 新名，旧名 SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY）
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
+# esp_netif 必须显式选 LwIP：默认残留 LOOPBACK 旧值时 WiFi 起不来（上游踩过）
+CONFIG_ESP_NETIF_TCPIP_LWIP=y
+# CONFIG_ESP_NETIF_LOOPBACK is not set
+# ---- WiFi：只做 STA，裁剪省内部 RAM（上游实测：静态 ~27KB + 峰值 ~65KB）----
+# WiFi 库从 IRAM 挪回 Flash（XIP 下走 PSRAM），换回约 40KB 内部 RAM
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_ESP_WIFI_EXTRA_IRAM_OPT=n
+CONFIG_ESP_WIFI_SLP_IRAM_OPT=n
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER=y
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=4
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
+CONFIG_LWIP_DHCPS=n
+# ---- 蓝牙：Classic BR/EDR only（上游共存档；BLE 留给将来 FIDO2 app 再开）----
+# S31 控制器走 porting_btdm，模式选项叫 BTDM_CTRL_MODE_*
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_CLASSIC_ENABLED=y
+CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY=y
+CONFIG_BT_BLE_ENABLED=n
+# 核绑定用 choice 符号（直接写 PINNED_TO_CORE=1 会被 choice 默认覆盖回 0）：
+# BT 控制器/host 放 Core1，LVGL 任务放 Core0，互不抢占刷屏
+CONFIG_BT_CTRL_PINNED_TO_CORE_CHOICE_1=y
+CONFIG_BT_BLUEDROID_PINNED_TO_CORE_1=y
+CONFIG_BT_CTRL_TASK_STACK_SIZE=4096
+CONFIG_BT_BTC_TASK_STACK_SIZE=4096
+CONFIG_BT_BTU_TASK_STACK_SIZE=4096
+# host 动态分配优先 PSRAM（控制器实时缓冲仍内部）
+CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST=y
+# 抑制 L2CAP 拥塞提示刷屏（上游实测 300+ 行/秒会拖慢 UI）
+CONFIG_BT_LOG_L2CAP_TRACE_LEVEL_NONE=y
 CONFIG_FATFS_USE_LABEL=y
 CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
 CONFIG_LV_DEF_REFR_PERIOD=16

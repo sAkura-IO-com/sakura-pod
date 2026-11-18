@@ -1,4 +1,5 @@
 #include "core/ui/lvgl_port.h"
+#include "core/ui/lvgl_ppa_accel.h"
 #include "core/hardware/display.h"
 
 #include "esp_heap_caps.h"
@@ -24,6 +25,18 @@ static esp_lcd_touch_handle_t s_touch_handle = NULL;
 
 static uint16_t s_last_touch_x = 0;
 static uint16_t s_last_touch_y = 0;
+
+/* 刷新帧计数（搬上游 s_refr_cnt 模式）：每完成一次屏幕刷新加一，
+   LVGL 任务里每 2s 换算成 fps 打一条串口日志——屏幕角落的 FPS 监视器
+   只能目测，串口日志可以留档对比优化前后。静止时不刷新 → fps=0 属正常。 */
+static volatile uint32_t s_refr_cnt = 0;
+
+static void lvgl_refr_event_cb(lv_event_t *e)
+{
+    if (lv_event_get_code(e) == LV_EVENT_REFR_READY) {
+        s_refr_cnt++;
+    }
+}
 
 /* 触摸读回调：把 CST820 坐标交给 LVGL */
 static void lvgl_touchpad_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
@@ -126,28 +139,54 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
     /* 注意：此处不调用 lv_display_flush_ready(disp)，由 DMA 完成中断 lvgl_port_notify_flush_ready 触发 */
 }
 
-/* 5. 2ms 心跳时钟 */
-static void lvgl_tick_cb(void *arg)
+/* 5. LVGL tick：直接读硬件时间（搬自上游 lvgl_port.c）。
+   ⚠ 不要用"esp_timer 每 2ms 回调 lv_tick_inc(2)"的旧方案：IDF 6.1 的
+   esp_timer 任务派发通道在混用 ISR 派发定时器时可能永久停摆（上游实测
+   整屏定格，见其 ideas_and_exps/DISPLAY_FREEZE_TRIAGE.md），且每秒白耗
+   500 次中断。lv_tick_set_cb 必须在 lv_init() 之后调用（lv_init 会清零
+   tick_get_cb）。 */
+static uint32_t lvgl_port_tick_cb(void)
 {
-    lv_tick_inc(2);
+    return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
-/* 6. LVGL 主循环任务 */
+/* 6. LVGL 主循环任务（延迟钳位取上游值：空闲时最长睡 500ms 省电，
+   忙时最短 1ms——配合 FREERTOS_HZ=1000 才有意义） */
 static void lvgl_port_task(void *arg)
 {
     ESP_LOGI(TAG, "Starting LVGL task");
-    uint32_t task_delay_ms = 10;
+    uint32_t task_delay_ms = 500;
+
+    /* 串口 fps 采样：每 2s 取刷新计数差值换算（见 s_refr_cnt 注释） */
+    int64_t fps_window_start_us = esp_timer_get_time();
+    uint32_t fps_last_cnt = 0;
+    uint32_t fps_last_val = 0;
 
     while (1) {
         if (lvgl_port_lock(0)) {
             task_delay_ms = lv_timer_handler();
             lvgl_port_unlock();
         }
-        if (task_delay_ms > 20) {
-            task_delay_ms = 20;
-        } else if (task_delay_ms < 2) {
-            task_delay_ms = 2;
+        if (task_delay_ms > 500) {
+            task_delay_ms = 500;
+        } else if (task_delay_ms < 1) {
+            task_delay_ms = 1;
         }
+
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - fps_window_start_us >= 2000000) {
+            const uint32_t cnt = s_refr_cnt;
+            const uint32_t fps = (cnt - fps_last_cnt) * 1000000 /
+                                 (uint32_t)(now_us - fps_window_start_us);
+            /* 静止时不打日志刷屏；从动到静的第一条 fps=0 保留，便于看尾帧 */
+            if (fps > 0 || fps_last_val > 0) {
+                ESP_LOGI(TAG, "fps=%u (2s 窗口)", (unsigned)fps);
+            }
+            fps_last_cnt = cnt;
+            fps_last_val = fps;
+            fps_window_start_us = now_us;
+        }
+
         vTaskDelay(pdMS_TO_TICKS(task_delay_ms));
     }
 }
@@ -159,22 +198,66 @@ void lvgl_port_init(void)
 
     lv_init();
 
+    /* tick 必须在 lv_init() 之后注册（lv_init 会清零 lv_global_t） */
+    lv_tick_set_cb(lvgl_port_tick_cb);
+
     /* 创建 460x460 显示实例（必须在 display_init 之前创建，使 s_disp 非空） */
     s_disp = lv_display_create(EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES);
     assert(s_disp != NULL);
 
     lv_display_set_flush_cb(s_disp, lvgl_flush_cb);
     lv_display_add_event_cb(s_disp, lvgl_rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
+    lv_display_add_event_cb(s_disp, lvgl_refr_event_cb, LV_EVENT_REFR_READY, NULL);
 
-    /* 在 512KB 片上内部 SRAM 中申请双缓冲（每次 1/10 屏高度 = 460 * 46 * 2B ≈ 42.3KB × 2） */
-    size_t bytes_per_pixel = LCD_BIT_PER_PIXEL / 8;
-    size_t buf_size_bytes = EXAMPLE_LCD_H_RES * (EXAMPLE_LCD_V_RES / 10) * bytes_per_pixel;
-
-    void *buf1 = heap_caps_malloc(buf_size_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    void *buf2 = heap_caps_malloc(buf_size_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    assert(buf1 != NULL && buf2 != NULL);
+    /* 双缓冲：V_RES/10（460×46×2B ≈ 41KB/块，双缓冲 83KB）——无线共存配置档：
+       WiFi/BT 控制器与 DMA 必须吃内部 RAM（WiFi 峰值 ~65KB、BT ~13KB DMA +
+       >21KB 连续块），/4 的 211KB 会挤死它们；/10 是上游 BT 共存验证档，
+       XIP from PSRAM 下滚动仍 40fps。必须内部 DMA RAM——SPI 直发，否则每块
+       触发 bounce 分配 + memcpy。
+       ⚠ 字节数向上取整到 64B 且按 LV_DRAW_BUF_ALIGN 对齐分配：PPA 要求
+       out.buffer 与 buffer_size 都按 cache line 对齐，否则驱动内部 msync
+       会越过缓冲尾部（搬自上游 d7d6fb0）。
+       ⚠ 分配逐级回退（/10 → /12 → /16）：DMA 连续块不够时降档并打日志，
+       不 assert 挂启动。 */
+    static const uint8_t k_buf_divs[] = { 10, 12, 16 };
+    uint8_t *buf1 = NULL;
+    uint8_t *buf2 = NULL;
+    size_t buf_size_bytes = 0;
+    for (size_t i = 0; i < sizeof(k_buf_divs) / sizeof(k_buf_divs[0]); i++) {
+        const size_t bytes =
+            ((size_t)EXAMPLE_LCD_H_RES * (EXAMPLE_LCD_V_RES / k_buf_divs[i])
+             * LV_COLOR_FORMAT_GET_SIZE(LV_COLOR_FORMAT_RGB565) + 63u)
+            & ~(size_t)63u;
+        buf1 = heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, bytes,
+                                       MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (buf1 == NULL) {
+            ESP_LOGW(TAG, "draw buf1 分配失败（V_RES/%u，%u B），降档重试",
+                     (unsigned)k_buf_divs[i], (unsigned)bytes);
+            continue;
+        }
+        buf2 = heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, bytes,
+                                       MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (buf2 == NULL) {
+            ESP_LOGW(TAG, "draw buf2 分配失败（V_RES/%u），降档重试",
+                     (unsigned)k_buf_divs[i]);
+            heap_caps_free(buf1);
+            buf1 = NULL;
+            continue;
+        }
+        buf_size_bytes = bytes;
+        ESP_LOGI(TAG, "draw buffers: V_RES/%u (%u B/块, 双缓冲 %u B, "
+                      "DMA 余量 %u B, 最大连续块 %u B)",
+                 (unsigned)k_buf_divs[i], (unsigned)bytes, (unsigned)(bytes * 2),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+        break;
+    }
+    assert(buf1 != NULL && buf2 != NULL && buf_size_bytes != 0);
 
     lv_display_set_buffers(s_disp, buf1, buf2, buf_size_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+
+    /* PPA 混合加速：必须在显示对象与绘制缓冲就绪之后、LVGL 任务开始渲染之前 */
+    lvgl_ppa_accel_init(s_disp);
 
     /* 触摸输入设备：句柄未就绪时读回调返回未按下 */
     lv_indev_t *indev = lv_indev_create();
@@ -182,24 +265,16 @@ void lvgl_port_init(void)
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, lvgl_touchpad_read_cb);
 
-    /* 启动 2ms 高精度定时器 */
-    const esp_timer_create_args_t tick_timer_args = {
-        .callback = &lvgl_tick_cb,
-        .arg = NULL,
-        .dispatch_method = ESP_TIMER_TASK,
-        .name = "lvgl_tick",
-        .skip_unhandled_events = true,
-    };
-    esp_timer_handle_t tick_timer = NULL;
-    ESP_ERROR_CHECK(esp_timer_create(&tick_timer_args, &tick_timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(tick_timer, 2000));
+    /* tick 已由 lv_tick_set_cb() 接到硬件时间，不再创建 esp_timer 喂 lv_tick_inc */
 }
 
 void lvgl_port_start(esp_lcd_panel_handle_t panel_handle)
 {
     s_panel_handle = panel_handle;
-    /* 分配 8KB 栈空间，固定在 Core 1 运行 LVGL 渲染 */
-    xTaskCreatePinnedToCore(lvgl_port_task, "lvgl_task", 8192, NULL, 5, NULL, 1);
+    /* 栈 12KB（上游值）：LVGL 9 绘制管线深，8KB 在重页面渲染时有溢出风险；
+       固定 Core 1：WiFi 任务 prio 23 在 Core 0（beacon 每 102ms 抢占），
+       LVGL 躲到 Core 1；BT 也在 Core 1 但未连接时负载极轻 */
+    xTaskCreatePinnedToCore(lvgl_port_task, "lvgl_task", 12 * 1024, NULL, 5, NULL, 1);
 }
 
 bool lvgl_port_lock(uint32_t timeout_ms)
@@ -221,4 +296,31 @@ void lvgl_port_unlock(void)
 void lvgl_port_set_touch_handle(esp_lcd_touch_handle_t tp)
 {
     s_touch_handle = tp;
+}
+
+/* 真实 CPU idle%：LVGL 自带的 lv_os_get_idle_percent 依赖 trace 钩子，
+   ESP-IDF 的 FreeRTOS 没接，恒返回 0 → perf monitor 恒显 CPU 100%。
+   这里改用两核 IDLE 任务的 run-time 计数器（esp_timer 时基，µs）差分。
+   通过 CMake 把 LV_SYSMON_GET_IDLE 宏指到本函数（见 main/CMakeLists.txt）。 */
+uint32_t lvgl_port_idle_percent(void)
+{
+    static uint32_t s_prev_idle, s_prev_us;
+    uint32_t idle = 0;
+    for (int core = 0; core < configNUMBER_OF_CORES; core++) {
+        TaskStatus_t ts;
+        vTaskGetInfo(xTaskGetIdleTaskHandleForCore(core), &ts, pdFALSE, eInvalid);
+        idle += ts.ulRunTimeCounter;
+    }
+    const uint32_t now = (uint32_t)esp_timer_get_time();
+    uint32_t pct = 0;
+    if (s_prev_us != 0 && now > s_prev_us) {
+        const uint64_t dt = (uint64_t)(now - s_prev_us) * configNUMBER_OF_CORES;
+        pct = (uint32_t)((uint64_t)(idle - s_prev_idle) * 100 / dt);
+        if (pct > 100) {
+            pct = 100;
+        }
+    }
+    s_prev_idle = idle;
+    s_prev_us = now;
+    return pct;
 }
