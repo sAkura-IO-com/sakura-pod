@@ -4,3 +4,5 @@
 rm -f sdkconfig sdkconfig.old
 idf.py reconfigure
 
+# 若使用idf.py menuconfig修改了配置：
+记得运行idf.py save-defconfig

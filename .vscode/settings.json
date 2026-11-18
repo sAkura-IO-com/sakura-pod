@@ -27,6 +27,7 @@
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32s31"
   },
+  "idf.flashBaudRate": "2000000",
   "clangd.path": "/home/sakura/.espressif/tools/esp-clangd/esp-21.1.3_20260408/esp-clangd/bin/clangd",
   "clangd.arguments": [
     "--background-index",
