@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
+#include "esp_lcd_touch.h"
 #include "lvgl.h"
 
 #ifdef __cplusplus
@@ -45,6 +46,11 @@ bool lvgl_port_lock(uint32_t timeout_ms);
  * @brief 释放 LVGL 互斥锁
  */
 void lvgl_port_unlock(void);
+
+/**
+ * @brief 设置触摸句柄（异步初始化完成后调用；就绪前读回调返回未按下）
+ */
+void lvgl_port_set_touch_handle(esp_lcd_touch_handle_t tp);
 
 #ifdef __cplusplus
 }

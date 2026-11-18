@@ -2,6 +2,7 @@ idf_component_register(
     SRCS 
         "main.cpp"
         "core/hardware/display.c"
+        "core/hardware/touch.c"
         "core/ui/lvgl_port.c"
     INCLUDE_DIRS 
         "."
@@ -9,6 +10,10 @@ idf_component_register(
         esp_psram
         esp_timer
         esp_lcd
+        esp_driver_gpio
+        esp_driver_i2c
         driver
+        esp_lcd_touch
+        esp_lcd_touch_cst820
         esp_lcd_qspi_amoled
 )

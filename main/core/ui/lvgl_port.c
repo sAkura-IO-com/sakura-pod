@@ -13,6 +13,62 @@ static const char *TAG = "lvgl_port";
 static lv_display_t *s_disp = NULL;
 static esp_lcd_panel_handle_t s_panel_handle = NULL;
 static SemaphoreHandle_t s_lvgl_mux = NULL;
+/* 触摸句柄：异步初始化，就绪前为 NULL */
+static esp_lcd_touch_handle_t s_touch_handle = NULL;
+
+/* 触摸校准：以屏幕中心为锚收缩，30/30 即关闭 */
+#define TOUCH_CAL_NUM  29
+#define TOUCH_CAL_DEN  30
+#define TOUCH_CAL_CX   (EXAMPLE_LCD_H_RES / 2)
+#define TOUCH_CAL_CY   (EXAMPLE_LCD_V_RES / 2)
+
+static uint16_t s_last_touch_x = 0;
+static uint16_t s_last_touch_y = 0;
+
+/* 触摸读回调：把 CST820 坐标交给 LVGL */
+static void lvgl_touchpad_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+
+    data->state = LV_INDEV_STATE_RELEASED;
+    data->point.x = s_last_touch_x;
+    data->point.y = s_last_touch_y;
+    if (s_touch_handle == NULL) {
+        return;
+    }
+
+    uint16_t touchpad_x = 0, touchpad_y = 0;
+    uint8_t touchpad_cnt = 0;
+    esp_lcd_touch_read_data(s_touch_handle);
+
+    esp_lcd_touch_point_data_t tp_data[CONFIG_ESP_LCD_TOUCH_MAX_POINTS];
+    bool touched = esp_lcd_touch_get_data(s_touch_handle, tp_data, &touchpad_cnt,
+                                          CONFIG_ESP_LCD_TOUCH_MAX_POINTS) == ESP_OK &&
+                   touchpad_cnt > 0;
+    if (touched) {
+        touchpad_x = tp_data[0].x;
+        touchpad_y = tp_data[0].y;
+
+        int32_t tx = touchpad_x;
+        int32_t ty = touchpad_y;
+        if (tx > EXAMPLE_LCD_H_RES - 1) tx = EXAMPLE_LCD_H_RES - 1;
+        if (ty > EXAMPLE_LCD_V_RES - 1) ty = EXAMPLE_LCD_V_RES - 1;
+        tx = TOUCH_CAL_CX + (tx - TOUCH_CAL_CX) * TOUCH_CAL_NUM / TOUCH_CAL_DEN;
+        ty = TOUCH_CAL_CY + (ty - TOUCH_CAL_CY) * TOUCH_CAL_NUM / TOUCH_CAL_DEN;
+        touchpad_x = (uint16_t)tx;
+        touchpad_y = (uint16_t)ty;
+
+        s_last_touch_x = touchpad_x;
+        s_last_touch_y = touchpad_y;
+    } else {
+        touchpad_x = s_last_touch_x;
+        touchpad_y = s_last_touch_y;
+    }
+
+    data->state = touched ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    data->point.x = touchpad_x;
+    data->point.y = touchpad_y;
+}
 
 /* 1. SPI DMA 传输完成中断回调（运行在 ISR 上下文） */
 bool lvgl_port_notify_flush_ready(esp_lcd_panel_io_handle_t panel_io,
@@ -120,6 +176,12 @@ void lvgl_port_init(void)
 
     lv_display_set_buffers(s_disp, buf1, buf2, buf_size_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
 
+    /* 触摸输入设备：句柄未就绪时读回调返回未按下 */
+    lv_indev_t *indev = lv_indev_create();
+    assert(indev != NULL);
+    lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(indev, lvgl_touchpad_read_cb);
+
     /* 启动 2ms 高精度定时器 */
     const esp_timer_create_args_t tick_timer_args = {
         .callback = &lvgl_tick_cb,
@@ -154,4 +216,9 @@ void lvgl_port_unlock(void)
     if (s_lvgl_mux != NULL) {
         xSemaphoreGiveRecursive(s_lvgl_mux);
     }
+}
+
+void lvgl_port_set_touch_handle(esp_lcd_touch_handle_t tp)
+{
+    s_touch_handle = tp;
 }

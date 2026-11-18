@@ -2,9 +2,18 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "core/hardware/display.h"
+#include "core/hardware/touch.h"
 #include "core/ui/lvgl_port.h"
 
 static const char *TAG = "main";
+
+/* 触摸异步初始化完成：把句柄交给 LVGL 输入设备 */
+static void on_touch_ready(esp_lcd_touch_handle_t tp, void *ctx)
+{
+    (void)ctx;
+    lvgl_port_set_touch_handle(tp);
+    ESP_LOGI(TAG, "Touch input attached to LVGL");
+}
 
 static void create_demo_ui(void)
 {
@@ -43,7 +52,11 @@ extern "C" void app_main(void)
     /* 3. 绑定面板句柄并启动 LVGL 守护任务 */
     lvgl_port_start(panel);
 
-    /* 4. 在持有 LVGL 锁的情况下构建首帧 UI、立即刷新并点亮屏幕 */
+    /* 4. 触摸：异步初始化（含 400ms 复位），就绪后由回调接入 LVGL */
+    touch_init();
+    touch_register_ready_cb(on_touch_ready, NULL);
+
+    /* 5. 在持有 LVGL 锁的情况下构建首帧 UI、立即刷新并点亮屏幕 */
     if (lvgl_port_lock(0)) {
         create_demo_ui();
 

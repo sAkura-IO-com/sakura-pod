@@ -15,3 +15,5 @@ dependencies:
   #   # All dependencies of `main` are public by default.
   #   public: true
   espressif/esp_lvgl_port: ^2.9.0
+  # 锁定 LVGL：避免构建时自动升级（9.6 改了默认刷新周期/主题，会连带改 sdkconfig）
+  lvgl/lvgl: "9.5.0"

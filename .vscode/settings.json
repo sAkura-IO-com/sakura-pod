@@ -32,5 +32,6 @@
     "--background-index",
     "--query-driver=**",
     "--compile-commands-dir=/home/sakura/sakura-pod/build"
-  ]
+  ],
+  "idf.flashType": "JTAG"
 }

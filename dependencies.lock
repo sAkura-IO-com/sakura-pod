@@ -31,13 +31,14 @@ dependencies:
     component_hash: 184e532558c1c45fefed631f3e235423d22582aafb4630f3e8885c35281a49ae
     dependencies: []
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 9.5.0
 direct_dependencies:
 - espressif/cmake_utilities
 - espressif/esp_lvgl_port
 - idf
-manifest_hash: dff85a80e1a00fcd45e659c5c1b3e1191ddfd4a619f19452d900840f46b2b458
+- lvgl/lvgl
+manifest_hash: d2dec60cb91decf4286c0f424421c5a5ecbb8c566ca7b35c4b82ad4c7cf6fe41
 target: esp32s31
 version: 3.0.0
