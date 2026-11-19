@@ -33,8 +33,12 @@ static const char *TAG = "audio";
 
 /* 音乐环形缓冲（PSRAM）：解耦解码任务与 I2S 写者，~93ms 背压窗口 */
 #define OUT_RING_FRAMES       4096
-/* 空闲多久后 writer 静音（I2S 时钟保持运行，避免 DAC 时钟间隙爆音） */
+/* 空闲多久后 writer 静音（避免 DAC 输出噪声） */
 #define OUT_IDLE_SLEEP_MS     200
+/* 静音后再保持多久关掉 I2S 时钟：静止待机时 MCU 80MHz 已很省电，但 I2S
+   时钟/CS43131 仍会持续发热；旧项目在暂停时直接关时钟，这里留 3s 缓冲，
+   既避免频繁重配，又能让息屏待机真正冷下来。 */
+#define OUT_IDLE_OFF_MS       3000
 #define OUT_TASK_STACK        4096
 #define OUT_TASK_PRIO         10
 #define OUT_TASK_CORE         1
@@ -304,7 +308,7 @@ static void audio_out_task(void *arg)
 {
     (void)arg;
     beep_state_t beep = {0};
-    bool running = false;      /* I2S 已配置并 enable（此后时钟常开，仅静音/取消静音） */
+    bool running = false;      /* I2S 已配置并 enable；长空闲/暂停后会自动关时钟 */
     bool idle_muted = false;
     audio_fs_t run_fs = AUDIO_FS_48000;
     uint32_t idle_ms = 0;
@@ -388,10 +392,22 @@ static void audio_out_task(void *arg)
             if (n == 0) {
                 idle_ms += (AUDIO_BUF_FRAMES * 1000) / (uint32_t)run_fs;
                 if (!idle_muted && (idle_ms >= OUT_IDLE_SLEEP_MS || s_sleep_req)) {
-                    /* 只静音不停时钟：DAC 时钟间隙是"断电上电"电流声的根因 */
+                    /* 先软斜坡静音；保持时钟到 3s 再关，避免刚静音就抽时钟爆音 */
                     cs43131_set_mute(true);
                     idle_muted = true;
                     s_sleep_req = false;
+                }
+                if (idle_ms >= OUT_IDLE_OFF_MS && !s_beep_req) {
+                    /* 静音已保持足够久：关 I2S 时钟，进入真正的待机功耗 */
+                    if (i2s_enabled) {
+                        i2s_channel_disable(tx_chan);
+                        i2s_enabled = false;
+                    }
+                    running = false;
+                    idle_muted = false;
+                    idle_ms = 0;
+                    ESP_LOGI(TAG, "audio idle: I2S off (standby)");
+                    continue;
                 }
                 memset(out_chunk, 0, sizeof(out_chunk));
                 n = AUDIO_BUF_FRAMES;
@@ -520,7 +536,7 @@ esp_err_t audio_pcm_stop(void)
     xSemaphoreTake(s_ring_lock, portMAX_DELAY);
     s_head = s_tail = s_count = 0;
     xSemaphoreGive(s_ring_lock);
-    s_sleep_req = true;   /* writer 播完在手 beep 后静音待命（时钟保持运行） */
+    s_sleep_req = true;   /* writer 播完在手 beep 后静音；3s 无新数据则关 I2S 待命 */
     xSemaphoreGive(s_wake);
     return ESP_OK;
 }

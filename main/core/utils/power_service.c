@@ -13,6 +13,7 @@
 #include "core/utils/deep_worker.h"
 #include "core/utils/task_psram.h"
 
+#include "esp_private/esp_clk.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_pm.h"
@@ -41,7 +42,6 @@ static const char *TAG = "power_service";
 /* 息屏状态与状态切换互斥锁：screen_off/screen_on 可能来自不同任务（按键任务/守护任务）… */
 static bool s_screen_off = false;
 static SemaphoreHandle_t s_mux = NULL;
-static volatile int s_cur_freq_mhz = 0;
 
 /* 最近一次用户活动时刻（esp_timer，us）：按键/触摸时刷新；守护任务读取… */
 static volatile int64_t s_last_activity_us = 0;
@@ -52,19 +52,14 @@ static volatile bool s_hold_awake = false;
 /* 固定 CPU 频率（esp_pm_configure 强制 max=min=目标值）：返回 ESP_OK 成功… */
 static esp_err_t power_service_set_cpu_freq(int mhz)
 {
-    if (mhz == s_cur_freq_mhz) {
-        return ESP_OK;
-    }
+    /* 不要缓存“上次设置值”：任何别的路径（失败的亮屏回滚、库内部调频）
+       都可能让实际频率与缓存不一致，缓存会直接跳过息屏降频。 */
     const esp_pm_config_t pm_cfg = {
         .max_freq_mhz = mhz,
         .min_freq_mhz = mhz,
         .light_sleep_enable = false,   /* 息屏不是睡眠：只固定频率，不 light sleep */
     };
-    esp_err_t err = esp_pm_configure(&pm_cfg);
-    if (err == ESP_OK) {
-        s_cur_freq_mhz = mhz;
-    }
-    return err;
+    return esp_pm_configure(&pm_cfg);
 }
 
 /* 触摸活动回调（LVGL 任务上下文，已持锁）：按下即视为一次用户活动 */
@@ -89,6 +84,17 @@ static void power_service_task(void *arg)
 
         /* 电池健康保护（4.0V 软件限充）：每秒检查一次，达到 4.0V 停充、降到 3.9V 恢复；保护关闭时几乎零开销（快速返回） */
         battery_health_protection_tick();
+
+        /* 兜底：息屏状态必须锁在 80MHz。若某次亮屏失败/库内部调频把 CPU
+           留在 320MHz，这里在一秒内纠正并留下日志（发热问题现场证据）。 */
+        if (s_screen_off) {
+            const int actual_mhz = (int)(esp_clk_cpu_freq() / 1000000);
+            if (actual_mhz > PM_CPU_FREQ_OFF_MHZ) {
+                ESP_LOGW(TAG, "screen off but CPU=%d MHz, force %d MHz",
+                         actual_mhz, PM_CPU_FREQ_OFF_MHZ);
+                power_service_set_cpu_freq(PM_CPU_FREQ_OFF_MHZ);
+            }
+        }
 
         /* 息屏超时：仅亮屏时检查（息屏期间只允许按键唤醒）；被 hold_awake 抑制时（网络对时/长流程）跳过，避免进度界面中途黑屏 */
         if (!s_screen_off && !s_hold_awake) {
@@ -174,8 +180,10 @@ static void power_service_do_screen_off(void *arg)
         ESP_LOGW(TAG, "esp_pm_configure(%dMHz) failed, freq unchanged", off_mhz);
     }
 
-    ESP_LOGI(TAG, "screen off: AMOLED sleep in, LVGL suspended, CPU fixed %d MHz",
-             off_mhz);
+    ESP_LOGI(TAG, "screen off: AMOLED sleep in, LVGL %s, CPU %d MHz "
+                  "(actual %d MHz)",
+             lvgl_port_is_suspended() ? "suspended" : "RUNNING", off_mhz,
+             (int)(esp_clk_cpu_freq() / 1000000));
 
     /* 4. 盲操模式：只有 LVGL 确实挂起时才启动独立触摸轮询，
           否则会和仍在运行的 LVGL 抢触摸控制器。 */
@@ -210,6 +218,8 @@ static void power_service_do_screen_on(void *arg)
         lvgl_port_unlock();
     } else {
         ESP_LOGE(TAG, "screen on: LVGL lock timeout, display stays asleep");
+        /* 面板没亮就保持息屏功耗，绝不能把 CPU 留在 320MHz 待机 */
+        power_service_set_cpu_freq(PM_CPU_FREQ_OFF_MHZ);
         return;
     }
 
@@ -221,8 +231,10 @@ static void power_service_do_screen_on(void *arg)
         config_store_flush_pending(true);
     }
 
-    ESP_LOGI(TAG, "screen on: LVGL resumed, brightness %u restored, CPU fixed %d MHz",
-             (unsigned)config_store_get_brightness(), PM_CPU_FREQ_ON_MHZ);
+    ESP_LOGI(TAG, "screen on: LVGL resumed, brightness %u restored, CPU fixed %d MHz "
+                  "(actual %d MHz)",
+             (unsigned)config_store_get_brightness(), PM_CPU_FREQ_ON_MHZ,
+             (int)(esp_clk_cpu_freq() / 1000000));
 }
 
 void power_service_screen_off(void)
@@ -264,7 +276,9 @@ void power_service_screen_on(void)
        下一次按键还能重试，避免出现“状态是亮屏、面板却黑着”的假状态。 */
     if (lvgl_port_is_suspended() && !s_screen_off) {
         s_screen_off = true;
-        ESP_LOGE(TAG, "screen on incomplete, keep screen state OFF for retry");
+        power_service_set_cpu_freq(PM_CPU_FREQ_OFF_MHZ);
+        ESP_LOGE(TAG, "screen on incomplete, keep screen OFF + CPU %d MHz for retry",
+                 PM_CPU_FREQ_OFF_MHZ);
     }
 
     /* 重置活动计时：刚亮屏，避免立刻再次自动息屏 */
