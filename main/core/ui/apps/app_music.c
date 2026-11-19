@@ -1410,8 +1410,9 @@ static void page_changed(uint32_t page, void *ctx)
         if (prev == MUSIC_PAGE_HOME && !s_dir_click_pending && st.has_song) {
             s_selected_dir = st.cur_dir;
         }
-        if (!st.has_song && !s_user_selected_dir) {
-            /* 无播放且没有手动选过文件夹：首页右滑先到文件夹页 */
+        if (!st.has_song && !s_dir_click_pending) {
+            /* 无播放时首页右滑必须先到文件夹页；只有刚点击文件夹
+               进入歌曲页时才允许无播放展示该文件夹。 */
             ui_gesture_pager_scroll_to(MUSIC_PAGE_FOLDERS, false);
             return;
         }
