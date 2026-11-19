@@ -18,6 +18,9 @@ lv_obj_t *ui_header_create(lv_obj_t *parent, const char *title);
 /** 运行中修改左侧标题。 */
 void ui_header_set_title(lv_obj_t *header, const char *title);
 
+/* 动态标题（文件夹名等）：切到带 TinyTTF 缺字回退的内容字体 */
+void ui_header_set_title_font(lv_obj_t *header, const lv_font_t *font);
+
 #ifdef __cplusplus
 }
 #endif

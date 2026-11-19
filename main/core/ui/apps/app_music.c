@@ -1259,6 +1259,7 @@ static void build_song_page(void)
         list_page_create(s_root, "音乐", &s_song_status, &s_song_v,
                          song_bind, song_click, true);
     s_song_header = lv_obj_get_child(s_page[MUSIC_PAGE_SONGS], 0);
+    ui_header_set_title_font(s_song_header, ui_font_content_title());
     index_build(s_page[MUSIC_PAGE_SONGS]);
     build_song_overlays(s_page[MUSIC_PAGE_SONGS]);
 }
@@ -1397,13 +1398,16 @@ static void music_rescan(void)
 static void page_changed(uint32_t page, void *ctx)
 {
     (void)ctx;
+    const uint32_t prev = s_page_idx;
     s_page_idx = page;
     if (page == MUSIC_PAGE_FOLDERS) {
         music_refresh_dirs();
     } else if (page == MUSIC_PAGE_SONGS) {
         player_controller_status_t st;
         player_controller_get_status(&st);
-        if (!s_dir_click_pending && st.has_song) {
+        /* 只有“从首页右滑”才切到当前播放文件夹；从文件夹页进入时
+           保留用户刚选中的文件夹（记住最后一次选择）。 */
+        if (prev == MUSIC_PAGE_HOME && !s_dir_click_pending && st.has_song) {
             s_selected_dir = st.cur_dir;
         }
         if (!st.has_song && !s_user_selected_dir) {

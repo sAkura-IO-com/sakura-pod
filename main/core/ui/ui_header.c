@@ -65,6 +65,15 @@ lv_obj_t *ui_header_create(lv_obj_t *parent, const char *title)
     return header;
 }
 
+void ui_header_set_title_font(lv_obj_t *header, const lv_font_t *font)
+{
+    if (header == NULL || font == NULL) return;
+    lv_obj_t *label = lv_obj_get_child(header, 0);
+    if (label != NULL) {
+        lv_obj_set_style_text_font(label, font, 0);
+    }
+}
+
 void ui_header_set_title(lv_obj_t *header, const char *title)
 {
     if (header == NULL) {
