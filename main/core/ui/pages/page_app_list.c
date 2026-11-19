@@ -9,6 +9,8 @@
  */
 #include "core/ui/pages/page_app_list.h"
 
+#include <string.h>
+
 #include "core/ui/ui_font.h"
 #include "core/ui/ui_gesture.h"
 #include "core/ui/ui_header.h"
@@ -125,14 +127,22 @@ static void build_content(void)
     lv_obj_set_style_pad_top(s_content, 14, 0);
     lv_obj_set_style_pad_bottom(s_content, 30, 0);
 
+    size_t built = 0;
     for (size_t i = 0; i < total; i++) {
+        /* WiFi/蓝牙已在设置页有入口，应用列表不再重复展示；
+           注册表保留条目，控制中心/设置仍可通过 pod_ui_open_app 打开。 */
+        if (strcmp(apps[i].id, "wifi") == 0 ||
+            strcmp(apps[i].id, "bluetooth") == 0) {
+            continue;
+        }
         cell_create(s_content, &apps[i], s_layout == UI_APP_LAYOUT_GRID);
+        built++;
     }
     /* 重建后必须重新给新格子加 EVENT_BUBBLE：否则抽屉手势收不到按下事件，
        ui_gesture_did_drag 会一直是 true，所有点击被误抑制。 */
     ui_gesture_bubble_events(s_content);
 
-    ESP_LOGI(TAG, "app list built: %u apps (%s)", (unsigned)total,
+    ESP_LOGI(TAG, "app list built: %u apps (%s)", (unsigned)built,
              s_layout == UI_APP_LAYOUT_GRID ? "grid" : "list");
 }
 
