@@ -107,7 +107,7 @@ const ui_page_desc_t foo_page_desc = {
 ## 曲库缓存 / 标签 / 读音
 
 - `playlist_song_entry_t` = 16B：name/path/title/artist/index_letter；
-  `PLAYLIST_STORE_VERSION=5`，版本不匹配自动重建一次。
+  `PLAYLIST_STORE_VERSION=6`，版本不匹配自动重建一次。
 - 扫描期由 `core/music/tag_reader.c` 解析 MP3 ID3v2/ID3v1、FLAC/OGG Vorbis
   Comment 的 TITLE/ARTIST；无标签 title=去扩展名文件名、artist 空。
 - 不再读取 `.npd`；`song_meta` 模块已删除。

@@ -25,6 +25,7 @@
 #include "core/ui/lvgl_port.h"
 #include "core/ui/ui_font.h"
 #include "core/ui/ui_gesture.h"
+#include "core/ui/ui_status_bar.h"
 #include "core/ui/ui_header.h"
 #include "core/ui/ui_theme.h"
 #include "core/ui/ui_toast.h"
@@ -1576,6 +1577,29 @@ static void music_selftest_task(void *arg)
     label_set_if_changed(s_m.home_title, "SELFTEST", mcache, sizeof(mcache));
     ESP_LOGI("music_selftest", "marquee sets_delta=%u",
              (unsigned)(s_marquee_sets - sets0));
+
+    lv_obj_t *row0 = ui_vlist_row(s_song_v, 0);
+    if (row0 != NULL) {
+        ui_vlist_set_text2(row0, "NoArtist", NULL, NULL);
+        lv_obj_t *col = lv_obj_get_child(row0, 0);
+        lv_obj_t *sub = (col != NULL) ? lv_obj_get_child(col, 1) : NULL;
+        ESP_LOGI("music_selftest", "no_artist_sub_hidden=%d",
+                 (int)(sub != NULL && lv_obj_has_flag(sub, LV_OBJ_FLAG_HIDDEN)));
+    }
+    uint32_t tagless = 0;
+    for (uint32_t i = 0; i < playlist_song_count(); i++) {
+        const playlist_song_entry_t *ps = playlist_song_at(i);
+        if (ps->artist_str == 0 ||
+            playlist_get_string(ps->artist_str)[0] == '\0') {
+            if (tagless == 0) {
+                ESP_LOGI("music_selftest", "tagless sample title='%s'",
+                         playlist_get_string(ps->title_str));
+            }
+            tagless++;
+        }
+    }
+    ESP_LOGI("music_selftest", "tagless_count=%u", (unsigned)tagless);
+    ui_status_bar_flash_volume(10);
 
     player_controller_deinit();
     lvgl_port_unlock();

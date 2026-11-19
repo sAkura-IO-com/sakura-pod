@@ -383,3 +383,9 @@ bool ui_vlist_is_scrolling(const ui_vlist_t *v)
     return v->scrolling ||
            (v->scroll_end_tick != 0 && lv_tick_elaps(v->scroll_end_tick) < 300);
 }
+
+lv_obj_t *ui_vlist_row(ui_vlist_t *v, uint32_t i)
+{
+    if (v == NULL || i >= v->pool) return NULL;
+    return v->rows[i];
+}

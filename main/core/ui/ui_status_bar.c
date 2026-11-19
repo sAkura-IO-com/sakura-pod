@@ -155,6 +155,7 @@ void ui_status_bar_flash_volume(uint8_t level)
         if (level == 0) snprintf(msg, sizeof(msg), "%s 静音", LV_SYMBOL_MUTE);
         else snprintf(msg, sizeof(msg), "%s %u", LV_SYMBOL_VOLUME_MID,
                       (unsigned)level);
+        ESP_LOGI(TAG, "volume toast: %s", msg);
         ui_toast_show_ms(msg, 1200);
         return;
     }

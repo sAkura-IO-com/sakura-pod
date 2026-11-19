@@ -50,6 +50,9 @@ uint32_t ui_vlist_first_index(const ui_vlist_t *v);
 void ui_vlist_scroll_by(ui_vlist_t *v, int32_t dy);
 bool ui_vlist_is_scrolling(const ui_vlist_t *v);
 
+/* 调试/自测：返回池中第 i 个行对象（0..pool-1） */
+lv_obj_t *ui_vlist_row(ui_vlist_t *v, uint32_t i);
+
 #ifdef __cplusplus
 }
 #endif
