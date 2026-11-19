@@ -23,7 +23,8 @@ typedef enum {
 typedef struct {
     mp3_player_state_t playing;   /* IDLE / PLAYING / PAUSED */
     player_loop_mode_t loop_mode; /* 当前循环模式 */
-    bool has_song;                /* 是否有可播放的歌曲（已就绪且有歌） */
+    bool has_song;                /* 曲库是否就绪且有歌 */
+    bool has_current;             /* 是否已选定当前歌曲（未播放过为 false） */
     uint32_t cur_global;          /* 当前歌曲全局下标（0..total_song_count-1） */
     uint32_t cur_dir;             /* 当前目录/歌单下标 */
     uint32_t cur_song_in_dir;     /* 当前歌曲在目录内的序号（0 起） */

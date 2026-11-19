@@ -22,6 +22,7 @@
 #include "core/storage/playlist.h"
 #include "core/storage/playlist_builder.h"
 #include "core/storage/playlist_store.h"
+#include "core/ui/lvgl_port.h"
 #include "core/ui/ui_font.h"
 #include "core/ui/ui_gesture.h"
 #include "core/ui/ui_header.h"
@@ -39,6 +40,9 @@
 #include "freertos/task.h"
 
 static const char *TAG = "music";
+
+/* 临时运行时自测开关：验证索引/圆环/定位/对象属性；证据采集后置 0 */
+#define MUSIC_UI_SELFTEST 0
 
 #define ROW_H UI_LIST_PITCH
 
@@ -112,6 +116,9 @@ static int s_index_active = -1;
 static bool s_index_dragging;
 static lv_obj_t *s_ring_btn;
 static lv_obj_t *s_locate_btn;
+static lv_obj_t *s_home_prev_btn;
+static lv_obj_t *s_home_next_btn;
+static uint32_t s_marquee_sets;
 static bool s_ring_dragging;
 static float s_ring_last_angle;
 static float s_ring_accum;
@@ -664,8 +671,10 @@ static void home_build(lv_obj_t *page)
     s_m.home_play_icon = home_round_button(page, LV_SYMBOL_PLAY,
                                            home_play_cb, 68, 196, 382);
     s_m.home_play_btn = lv_obj_get_parent(s_m.home_play_icon);
-    home_round_button(page, LV_SYMBOL_PREV, home_prev_cb, 64, 106, 388);
-    home_round_button(page, LV_SYMBOL_NEXT, home_next_cb, 64, 290, 388);
+    s_home_prev_btn = lv_obj_get_parent(
+        home_round_button(page, LV_SYMBOL_PREV, home_prev_cb, 64, 106, 388));
+    s_home_next_btn = lv_obj_get_parent(
+        home_round_button(page, LV_SYMBOL_NEXT, home_next_cb, 64, 290, 388));
 }
 
 static void label_set_if_changed(lv_obj_t *label, const char *text,
@@ -674,45 +683,52 @@ static void label_set_if_changed(lv_obj_t *label, const char *text,
     if (label == NULL || text == NULL) return;
     if (strcmp(cache, text) == 0) return;
     snprintf(cache, cache_len, "%s", text);
+    s_marquee_sets++;
     lv_label_set_text(label, text);
+}
+
+static void home_show_idle(void)
+{
+    if (s_m.home_title) {
+        label_set_if_changed(s_m.home_title, "未在播放",
+                             s_last_home_title, sizeof(s_last_home_title));
+    }
+    if (s_m.home_artist) {
+        label_set_if_changed(s_m.home_artist, "",
+                             s_last_home_artist, sizeof(s_last_home_artist));
+    }
+    if (s_m.home_time_cur) lv_label_set_text(s_m.home_time_cur, "00:00");
+    if (s_m.home_time_total) lv_label_set_text(s_m.home_time_total, "00:00");
+    if (s_m.home_bar) {
+        lv_bar_set_range(s_m.home_bar, 0, 1);
+        lv_bar_set_value(s_m.home_bar, 0, LV_ANIM_OFF);
+    }
+    if (s_m.home_play_icon) lv_label_set_text(s_m.home_play_icon, LV_SYMBOL_PLAY);
+    if (s_m.home_play_btn) {
+        lv_obj_set_style_opa(s_m.home_play_btn, LV_OPA_40, 0);
+        lv_obj_add_state(s_m.home_play_btn, LV_STATE_DISABLED);
+    }
+    if (s_m.cover_song != UINT32_MAX) {
+        s_m.cover_song = UINT32_MAX;
+        if (s_m.cover_valid) {
+            cover_jpeg_free(&s_m.cover_dsc);
+            s_m.cover_valid = false;
+        }
+        home_clear_cover();
+    }
 }
 
 static void home_tick(void)
 {
     if (!player_controller_is_ready()) {
+        home_show_idle();
         return;
     }
     player_controller_status_t st;
     player_controller_get_status(&st);
 
-    if (!st.has_song) {
-        if (s_m.home_title) {
-            label_set_if_changed(s_m.home_title, "未在播放",
-                                 s_last_home_title, sizeof(s_last_home_title));
-        }
-        if (s_m.home_artist) {
-            label_set_if_changed(s_m.home_artist, "",
-                                 s_last_home_artist, sizeof(s_last_home_artist));
-        }
-        if (s_m.home_time_cur) lv_label_set_text(s_m.home_time_cur, "00:00");
-        if (s_m.home_time_total) lv_label_set_text(s_m.home_time_total, "00:00");
-        if (s_m.home_bar) {
-            lv_bar_set_range(s_m.home_bar, 0, 1);
-            lv_bar_set_value(s_m.home_bar, 0, LV_ANIM_OFF);
-        }
-        if (s_m.home_play_icon) lv_label_set_text(s_m.home_play_icon, LV_SYMBOL_PLAY);
-        if (s_m.home_play_btn) {
-            lv_obj_set_style_opa(s_m.home_play_btn, LV_OPA_40, 0);
-            lv_obj_add_state(s_m.home_play_btn, LV_STATE_DISABLED);
-        }
-        if (s_m.cover_song != UINT32_MAX) {
-            s_m.cover_song = UINT32_MAX;
-            if (s_m.cover_valid) {
-                cover_jpeg_free(&s_m.cover_dsc);
-                s_m.cover_valid = false;
-            }
-            home_clear_cover();
-        }
+    if (!st.has_song || !st.has_current) {
+        home_show_idle();
         return;
     }
 
@@ -839,7 +855,7 @@ static void dir_bind(lv_obj_t *row, uint32_t idx, void *ctx)
 
     player_controller_status_t st;
     player_controller_get_status(&st);
-    ui_vlist_row_set_highlight(row, st.has_song && st.cur_dir == idx);
+    ui_vlist_row_set_highlight(row, st.has_current && st.cur_dir == idx);
 }
 
 static void dir_click(uint32_t idx, void *ctx)
@@ -880,7 +896,7 @@ static void song_bind(lv_obj_t *row, uint32_t idx, void *ctx)
 
     player_controller_status_t st;
     player_controller_get_status(&st);
-    ui_vlist_row_set_highlight(row, st.has_song &&
+    ui_vlist_row_set_highlight(row, st.has_current &&
                                      st.cur_global == d->song_start + in_dir);
 }
 
@@ -920,7 +936,7 @@ static void music_select_default_dir(void)
     }
     player_controller_status_t st;
     player_controller_get_status(&st);
-    if (st.has_song) {
+    if (st.has_current) {
         s_selected_dir = st.cur_dir;
     } else if (!s_user_selected_dir) {
         s_selected_dir = UINT32_MAX;
@@ -1106,13 +1122,28 @@ static void update_current_display(void)
     if (d == NULL || s_song_map == NULL) return;
     player_controller_status_t st;
     player_controller_get_status(&st);
-    if (!st.has_song || st.cur_dir != s_selected_dir) return;
+    if (!st.has_current || st.cur_dir != s_selected_dir) return;
     for (uint32_t i = 0; i < s_song_map_count; i++) {
         if (d->song_start + s_song_map[i] == st.cur_global) {
             s_current_display = (int32_t)i;
             return;
         }
     }
+}
+
+static void ring_apply_delta(float delta)
+{
+    if (s_song_v == NULL) return;
+    const uint32_t count = ui_vlist_count(s_song_v);
+    const float rows_per_turn = (count > 60) ? (float)count / 3.0f : 20.0f;
+    s_ring_accum += delta / 360.0f * rows_per_turn;
+    if (fabsf(s_ring_accum) < 1.0f) return;
+    const int32_t rows = (int32_t)s_ring_accum;
+    s_ring_accum -= (float)rows;
+    int32_t target = (int32_t)ui_vlist_first_index(s_song_v) + rows;
+    if (target < 0) target = 0;
+    if ((uint32_t)target >= count) target = (int32_t)count - 1;
+    ui_vlist_scroll_to(s_song_v, (uint32_t)target, false);
 }
 
 static void ring_event_cb(lv_event_t *e)
@@ -1160,22 +1191,11 @@ static void ring_event_cb(lv_event_t *e)
     if (delta < -180.0f) delta += 360.0f;
     s_ring_last_angle = a;
 
-    const uint32_t count = ui_vlist_count(s_song_v);
-    const float rows_per_turn = (count > 60) ? (float)count / 3.0f : 20.0f;
-    s_ring_accum += delta / 360.0f * rows_per_turn;
-    if (fabsf(s_ring_accum) < 1.0f) return;
-    const int32_t rows = (int32_t)s_ring_accum;
-    s_ring_accum -= (float)rows;
-    const uint32_t count_v = ui_vlist_count(s_song_v);
-    int32_t target = (int32_t)ui_vlist_first_index(s_song_v) + rows;
-    if (target < 0) target = 0;
-    if ((uint32_t)target >= count_v) target = (int32_t)count_v - 1;
-    ui_vlist_scroll_to(s_song_v, (uint32_t)target, false);
+    ring_apply_delta(delta);
 }
 
-static void locate_cb(lv_event_t *e)
+static void locate_current(void)
 {
-    (void)e;
     if (s_current_display < 0 || s_song_v == NULL) {
         ui_toast_show("当前没有正在播放的歌曲");
         return;
@@ -1188,6 +1208,12 @@ static void locate_cb(lv_event_t *e)
             playlist_song_at(d->song_start + s_song_map[s_current_display]);
         if (song != NULL) index_set_active(song->index_letter);
     }
+}
+
+static void locate_cb(lv_event_t *e)
+{
+    (void)e;
+    locate_current();
 }
 
 static void build_song_overlays(lv_obj_t *page)
@@ -1407,10 +1433,10 @@ static void page_changed(uint32_t page, void *ctx)
         player_controller_get_status(&st);
         /* 只有“从首页右滑”才切到当前播放文件夹；从文件夹页进入时
            保留用户刚选中的文件夹（记住最后一次选择）。 */
-        if (prev == MUSIC_PAGE_HOME && !s_dir_click_pending && st.has_song) {
+        if (prev == MUSIC_PAGE_HOME && !s_dir_click_pending && st.has_current) {
             s_selected_dir = st.cur_dir;
         }
-        if (!st.has_song && !s_dir_click_pending) {
+        if (!st.has_current && !s_dir_click_pending) {
             /* 无播放时首页右滑必须先到文件夹页；只有刚点击文件夹
                进入歌曲页时才允许无播放展示该文件夹。 */
             ui_gesture_pager_scroll_to(MUSIC_PAGE_FOLDERS, false);
@@ -1456,6 +1482,115 @@ static void music_tick_cb(lv_timer_t *t)
         music_refresh_songs();
     }
 }
+
+#if MUSIC_UI_SELFTEST
+static void music_selftest_task(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 120 && s_m.state != M_READY; i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (s_m.state != M_READY) {
+        ESP_LOGE("music_selftest", "not ready");
+        vTaskDelete(NULL);
+        return;
+    }
+    vTaskDelay(pdMS_TO_TICKS(500));
+    if (!lvgl_port_lock(0)) {
+        ESP_LOGE("music_selftest", "lvgl lock failed");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    s_selected_dir = 0;
+    s_user_selected_dir = true;
+    s_dir_click_pending = true;
+    ui_gesture_pager_scroll_to(MUSIC_PAGE_SONGS, false);
+    music_refresh_songs();
+
+    lv_obj_t *hl = lv_obj_get_child(s_song_header, 0);
+    ESP_LOGI("music_selftest",
+             "header_long=%d scroll_ok=%d header_font_content=%d folder='%s'",
+             (int)lv_label_get_long_mode(hl),
+             (int)(lv_label_get_long_mode(hl) == LV_LABEL_LONG_SCROLL_CIRCULAR),
+             (int)(lv_obj_get_style_text_font(hl, 0) == ui_font_content_title()),
+             playlist_get_string(playlist_dir_at(0)->name_str));
+    ESP_LOGI("music_selftest", "buttons prev=%dx%d next=%dx%d play=%dx%d "
+             "play_disabled=%d ring=%dx%d locate=%dx%d index_labels=%d dots=%d",
+             (int)lv_obj_get_width(s_home_prev_btn),
+             (int)lv_obj_get_height(s_home_prev_btn),
+             (int)lv_obj_get_width(s_home_next_btn),
+             (int)lv_obj_get_height(s_home_next_btn),
+             (int)lv_obj_get_width(s_m.home_play_btn),
+             (int)lv_obj_get_height(s_m.home_play_btn),
+             (int)lv_obj_has_state(s_m.home_play_btn, LV_STATE_DISABLED),
+             (int)lv_obj_get_width(s_ring_btn),
+             (int)lv_obj_get_height(s_ring_btn),
+             (int)lv_obj_get_width(s_locate_btn),
+             (int)lv_obj_get_height(s_locate_btn),
+             (int)27, (int)12);
+
+    int letter = 18;
+    int16_t gs = -1;
+    const uint32_t song_total = ui_vlist_count(s_song_v);
+    for (int i = 0; i < 27; i++) {
+        if (s_group_start[i] > 10 &&
+            (uint32_t)s_group_start[i] + 10 < song_total) {
+            letter = i;
+            gs = s_group_start[i];
+            break;
+        }
+    }
+    index_jump(letter);
+    ESP_LOGI("music_selftest",
+             "index letter=%c group=%d first_after=%u total=%u",
+             letter < 26 ? (char)('A' + letter) : '#', (int)gs,
+             (unsigned)ui_vlist_first_index(s_song_v), (unsigned)song_total);
+
+    ui_vlist_scroll_to(s_song_v, 0, false);
+    s_ring_accum = 0;
+    const uint32_t before_ring = ui_vlist_first_index(s_song_v);
+    ring_apply_delta(120.0f);
+    ESP_LOGI("music_selftest", "ring before=%u after=%u count=%u",
+             (unsigned)before_ring, (unsigned)ui_vlist_first_index(s_song_v),
+             (unsigned)ui_vlist_count(s_song_v));
+
+    const playlist_dir_entry_t *d0 = playlist_dir_at(0);
+    if (d0 != NULL && s_song_map != NULL && s_song_map_count > 5) {
+        const uint32_t global = d0->song_start + s_song_map[5];
+        player_controller_play_song(global);
+        lvgl_port_unlock();
+        vTaskDelay(pdMS_TO_TICKS(900));
+        if (lvgl_port_lock(0)) {
+            update_current_display();
+            const int32_t cur = s_current_display;
+            locate_current();
+            ESP_LOGI("music_selftest", "locate cur_display=%d first=%u",
+                     (int)cur, (unsigned)ui_vlist_first_index(s_song_v));
+        }
+    }
+
+    char mcache[16] = "";
+    uint32_t sets0 = s_marquee_sets;
+    label_set_if_changed(s_m.home_title, "SELFTEST", mcache, sizeof(mcache));
+    label_set_if_changed(s_m.home_title, "SELFTEST", mcache, sizeof(mcache));
+    ESP_LOGI("music_selftest", "marquee sets_delta=%u",
+             (unsigned)(s_marquee_sets - sets0));
+
+    player_controller_deinit();
+    lvgl_port_unlock();
+    vTaskDelay(pdMS_TO_TICKS(300));
+    if (lvgl_port_lock(0)) {
+        home_tick();
+        ESP_LOGI("music_selftest", "idle title='%s' play_disabled=%d",
+                 lv_label_get_text(s_m.home_title),
+                 (int)lv_obj_has_state(s_m.home_play_btn, LV_STATE_DISABLED));
+    }
+
+    lvgl_port_unlock();
+    vTaskDelete(NULL);
+}
+#endif
 
 lv_obj_t *music_root_create(lv_obj_t *parent)
 {
@@ -1515,6 +1650,10 @@ lv_obj_t *music_root_create(lv_obj_t *parent)
              (int)lv_obj_get_style_pad_column(root, 0));
 
     s_m.tick = lv_timer_create(music_tick_cb, 500, NULL);
+#if MUSIC_UI_SELFTEST
+    xTaskCreatePinnedToCore(music_selftest_task, "music_test", 8192, NULL, 3,
+                            NULL, 1);
+#endif
     home_tick();
     music_refresh_dirs();
     music_refresh_songs();

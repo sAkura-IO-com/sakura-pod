@@ -90,6 +90,7 @@ static uint32_t s_song_count = 0;
 
 /* 当前播放位置（由控制器任务在切歌时更新，UI 只读） */
 static volatile uint32_t s_cur_global = 0;      /* 当前歌曲全局下标 */
+static volatile bool s_has_current = false;     /* 是否已经选定过当前歌曲 */
 
 /* 开机续播：歌曲 + 秒数位置（只在 init 时设置，play_global 消费一次） */
 static uint32_t s_resume_global;
@@ -318,6 +319,7 @@ static uint32_t player_auto_next(void)
 static void player_update_meta(uint32_t global)
 {
     s_cur_global = global;
+    s_has_current = true;
     s_cur_dir = player_find_dir(global);
     const playlist_dir_entry_t *dir = playlist_dir_at(s_cur_dir);
     const playlist_song_entry_t *song = playlist_song_at(global);
@@ -750,6 +752,7 @@ void player_controller_deinit(void)
     playlist_deinit();
 
     s_ready = false;
+    s_has_current = false;
     ESP_LOGI(TAG, "player controller released (playback stopped, task suspended, "
                   "queue deleted, playlist unmapped)");
 }
@@ -852,6 +855,7 @@ void player_controller_get_status(player_controller_status_t *out)
     out->position_s = mp3_player_get_position_s();
     out->duration_s = mp3_player_get_duration_s();
     out->has_song = (s_ready && s_song_count > 0);
+    out->has_current = s_ready && s_has_current;
 
 
     snprintf(out->dir_name, sizeof(out->dir_name), "%s", s_dir_name);
