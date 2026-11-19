@@ -13,6 +13,7 @@
 #include "core/utils/power_service.h"
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lvgl.h"
@@ -65,9 +66,11 @@ static void fake_shutdown_ui_build(const char *msg)
 /* 显示/更新关机提示（内部自动加锁） */
 static void fake_shutdown_ui_show(const char *msg)
 {
-    if (lvgl_port_lock(0)) {
+    if (lvgl_port_lock(1000)) {
         fake_shutdown_ui_build(msg);
         lvgl_port_unlock();
+    } else {
+        ESP_LOGE(TAG, "shutdown UI: LVGL lock timeout, continue without overlay");
     }
 }
 
@@ -76,8 +79,9 @@ static void fake_shutdown_run(void *arg)
 {
     const char *msg = (arg != NULL) ? (const char *)arg : "正在关机...";
 
-    /* 1. 提示并同步刷出 */
+    /* 1. 提示并同步刷出；记下上屏时刻，后面补足最少可见时长 */
     fake_shutdown_ui_show(msg);
+    const int64_t t_shown_us = esp_timer_get_time();
     ESP_LOGI(TAG, "shutdown: UI shown \"%s\", saving data", msg);
 
     /* 2. 保存现场：先存播放位置（内部会写 NVS 配置），再补写 "延迟落盘"的亮度/音量（顺序同旧版：反过来会多写一次 4KB 页） */
@@ -106,7 +110,14 @@ static void fake_shutdown_run(void *arg)
         ESP_LOGW(TAG, "sd_card_deinit failed: %s", esp_err_to_name(sd_err));
     }
 
-    /* 6. 发送 PMU 软关机命令：0x10[0]=1，PMU 关掉除 RTCLDO 外所有电源
+    /* 6. 补足提示最少可见时长（旧版行为）：保存快时也让用户看清；
+       同时给 PMU IRQ/电池任务留出完成 I²C 事务的时间，降低关机写竞争。 */
+    int64_t shown_ms = (esp_timer_get_time() - t_shown_us) / 1000;
+    if (shown_ms < 500) {
+        vTaskDelay(pdMS_TO_TICKS(500 - shown_ms));
+    }
+
+    /* 7. 发送 PMU 软关机命令：0x10[0]=1，PMU 关掉除 RTCLDO 外所有电源
        ⚠ 此时不能再调用 touch_power_off/删 I2C 总线——PMU 还在 I²C0 上 */
     ESP_LOGW(TAG, "shutdown: sending PMU power-off (0x10[0]=1)");
     esp_err_t err = axp2101_power_off();
@@ -114,7 +125,7 @@ static void fake_shutdown_run(void *arg)
         ESP_LOGE(TAG, "PMU power-off write failed: %s", esp_err_to_name(err));
     }
 
-    /* 7. PMU 正常会在几十 ms 内断电；仍存活说明关机失败，恢复 LVGL 并把失败原因显示出来… */
+    /* 8. PMU 正常会在几十 ms 内断电；仍存活说明关机失败，恢复 LVGL 并显示原因… */
     vTaskDelay(pdMS_TO_TICKS(FS_POWER_OFF_WAIT_MS));
     ESP_LOGE(TAG, "PMU power-off did not cut power (write %s); still running",
              esp_err_to_name(err));

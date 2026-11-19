@@ -16,6 +16,7 @@ static lv_display_t *s_disp = NULL;
 static esp_lcd_panel_handle_t s_panel_handle = NULL;
 static SemaphoreHandle_t s_lvgl_mux = NULL;
 static TaskHandle_t s_lvgl_task = NULL;
+static volatile bool s_suspended = false;
 /* 触摸句柄：异步初始化，就绪前为 NULL */
 static esp_lcd_touch_handle_t s_touch_handle = NULL;
 
@@ -403,13 +404,39 @@ void lvgl_port_unregister_touch_cb(lvgl_port_touch_cb_t cb, void *user_ctx)
 
 void lvgl_port_suspend(void)
 {
-    if (s_tick_pause_start_us < 0) {
+    if (s_lvgl_task == NULL || s_suspended) {
+        return;
+    }
+    /* 绝不能在 LVGL 任务自身上调用 vTaskSuspend，否则整条 UI 链路直接冻死 */
+    if (xTaskGetCurrentTaskHandle() == s_lvgl_task) {
+        ESP_LOGW(TAG, "lvgl_port_suspend called from LVGL task, ignored");
+        return;
+    }
+
+    const bool was_paused = (s_tick_pause_start_us >= 0);
+    if (!was_paused) {
         s_tick_pause_start_us = esp_timer_get_time();
     }
-    if (s_lvgl_task != NULL) {
-        vTaskSuspend(s_lvgl_task);
-        ESP_LOGI(TAG, "LVGL task suspended");
+
+    /* ⚠ 关键：先拿 LVGL 递归锁，等当前 lv_timer_handler 结束。
+       LVGL 任务在 handler 里会读触摸（I2C0，和 AXP2101 共用）并刷屏；
+       若直接 vTaskSuspend，任务会带着 s_lvgl_mux 和 I2C 总线锁一起冻住：
+         · 息屏后 PMU 中断任务读不到按键 → 双键亮屏偶发失效；
+         · 亮屏时 lvgl_port_lock 永久阻塞 → 屏幕不亮、按键任务卡死；
+         · 关机时 axp2101_power_off 等 I2C 锁超时 → 关不了机。 */
+    if (s_lvgl_mux == NULL ||
+        xSemaphoreTakeRecursive(s_lvgl_mux, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ESP_LOGE(TAG, "LVGL busy >1000ms, refuse to suspend (would deadlock I2C/LVGL)");
+        if (!was_paused) {
+            s_tick_pause_start_us = -1;
+        }
+        return;
     }
+
+    vTaskSuspend(s_lvgl_task);
+    xSemaphoreGiveRecursive(s_lvgl_mux);
+    s_suspended = true;
+    ESP_LOGI(TAG, "LVGL task suspended (handler idle, buses released)");
 }
 
 void lvgl_port_resume(void)
@@ -418,10 +445,16 @@ void lvgl_port_resume(void)
         s_tick_paused_total_us += esp_timer_get_time() - s_tick_pause_start_us;
         s_tick_pause_start_us = -1;
     }
-    if (s_lvgl_task != NULL) {
+    if (s_lvgl_task != NULL && s_suspended) {
+        s_suspended = false;
         vTaskResume(s_lvgl_task);
         ESP_LOGI(TAG, "LVGL task resumed");
     }
+}
+
+bool lvgl_port_is_suspended(void)
+{
+    return s_suspended;
 }
 
 bool lvgl_port_lock(uint32_t timeout_ms)

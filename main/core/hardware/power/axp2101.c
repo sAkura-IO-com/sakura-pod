@@ -16,6 +16,10 @@ static const char *TAG = "axp2101";
 static i2c_master_dev_handle_t s_dev = NULL;
 static bool s_ready = false;
 
+/* AXP2101 寄存器访问总线锁：触摸/LVGL、PMU IRQ、电池轮询、关机共用 I²C0，
+   不加锁时关机写 0x10 可能在别的任务事务期间超时（实测 ESP_ERR_TIMEOUT）。 */
+static SemaphoreHandle_t s_bus_lock = NULL;
+
 /* 中断状态"读 + 写 1 清"需要跨事务互斥：事件任务与其它调用方都会用到，若不串行，后一次读会把前一次已读到的位再读一遍（重复上报）… */
 static SemaphoreHandle_t s_irq_lock = NULL;
 
@@ -27,7 +31,15 @@ static esp_err_t axp2101_write_reg(uint8_t reg, uint8_t value)
         return ESP_ERR_INVALID_STATE;
     }
     uint8_t buf[2] = { reg, value };
-    return i2c_master_transmit(s_dev, buf, sizeof(buf), AXP2101_I2C_TIMEOUT_MS);
+    if (s_bus_lock != NULL) {
+        xSemaphoreTake(s_bus_lock, portMAX_DELAY);
+    }
+    const esp_err_t err =
+        i2c_master_transmit(s_dev, buf, sizeof(buf), AXP2101_I2C_TIMEOUT_MS);
+    if (s_bus_lock != NULL) {
+        xSemaphoreGive(s_bus_lock);
+    }
+    return err;
 }
 
 static esp_err_t axp2101_write_masked(uint8_t reg, uint8_t mask, uint8_t value)
@@ -45,7 +57,15 @@ static esp_err_t axp2101_read_burst(uint8_t reg, uint8_t *buf, size_t len)
     if (s_dev == NULL || buf == NULL || len == 0) {
         return ESP_ERR_INVALID_STATE;
     }
-    return i2c_master_transmit_receive(s_dev, &reg, 1, buf, len, AXP2101_I2C_TIMEOUT_MS);
+    if (s_bus_lock != NULL) {
+        xSemaphoreTake(s_bus_lock, portMAX_DELAY);
+    }
+    const esp_err_t err = i2c_master_transmit_receive(
+        s_dev, &reg, 1, buf, len, AXP2101_I2C_TIMEOUT_MS);
+    if (s_bus_lock != NULL) {
+        xSemaphoreGive(s_bus_lock);
+    }
+    return err;
 }
 
 esp_err_t axp2101_read_reg(uint8_t reg, uint8_t *value)
@@ -260,6 +280,17 @@ static TaskHandle_t    s_irq_task  = NULL;
 /* 电源键当前是否按住：由 0x49 的 DOWN/UP 边沿事件维护，供按键服务做双键同时按下判定（读写都是单字节，跨任务安全） */
 static volatile bool s_pwr_key_pressed = false;
 
+/* 只更新“按住”状态；短按/长按业务交给 button_service，避免两套阈值 */
+static void axp2101_update_key_held(uint8_t irq1)
+{
+    if (irq1 & AXP2101_IRQ_KEY_DOWN) {
+        s_pwr_key_pressed = true;
+    }
+    if (irq1 & AXP2101_IRQ_KEY_UP) {
+        s_pwr_key_pressed = false;
+    }
+}
+
 /* GPIO49 下降沿 ISR：只做"投递事件"，绝不做 I²C（新驱动会阻塞/拿互斥锁） */
 static void IRAM_ATTR axp2101_int_isr(void *arg)
 {
@@ -280,7 +311,16 @@ static void axp2101_irq_task(void *arg)
     uint8_t evt = 0;
 
     while (1) {
-        if (xQueueReceive(s_irq_queue, &evt, portMAX_DELAY) != pdTRUE) {
+        /* 100ms 超时：即使漏掉一次边沿、或 IRQ 线持续低电平，也能重新读取
+           0x49 恢复按键按住状态（原实现会永久禁用按键中断，双键直到重启才恢复）。 */
+        if (xQueueReceive(s_irq_queue, &evt, pdMS_TO_TICKS(100)) != pdTRUE) {
+            if (gpio_get_level(AXP2101_INT_GPIO) == 0) {
+                uint8_t poll[3] = { 0 };
+                bool poll_any = false;
+                if (axp2101_read_irq_status(poll, &poll_any) == ESP_OK && poll_any) {
+                    axp2101_update_key_held(poll[1]);
+                }
+            }
             continue;
         }
         /* 等 IRQ 线稳定：一次按键可能在极短时间内产生多个边沿 */
@@ -295,12 +335,7 @@ static void axp2101_irq_task(void *arg)
 
         if (any) {
             /* 0x49（st[1]）：电源键四类事件 */
-            if (st[1] & AXP2101_IRQ_KEY_DOWN) {
-                s_pwr_key_pressed = true;
-            }
-            if (st[1] & AXP2101_IRQ_KEY_UP) {
-                s_pwr_key_pressed = false;
-            }
+            axp2101_update_key_held(st[1]);
             if (st[1] & (AXP2101_IRQ_KEY_DOWN | AXP2101_IRQ_KEY_UP
                          | AXP2101_IRQ_KEY_SHORT | AXP2101_IRQ_KEY_LONG)) {
                 ESP_LOGI(TAG, "PWRON IRQ 0x49=0x%02x, held=%d",
@@ -328,17 +363,15 @@ static void axp2101_irq_task(void *arg)
                 break;
             }
             if (any_again) {
+                axp2101_update_key_held(again[1]);
                 ESP_LOGD(TAG, "IRQ retry %d: 0x48=%02X 0x49=%02X 0x4A=%02X",
                          retry, again[0], again[1], again[2]);
             }
         }
         if (gpio_get_level(AXP2101_INT_GPIO) == 0) {
-            ESP_LOGE(TAG, "PMU IRQ stuck low after clearing, disabling key IRQ");
-            gpio_intr_disable(AXP2101_INT_GPIO);
-            gpio_isr_handler_remove(AXP2101_INT_GPIO);
-            axp2101_write_reg(AXP2101_REG_IRQ_EN1, 0);
-            s_irq_task = NULL;
-            vTaskDelete(NULL);
+            /* 不要禁用/删除中断任务：一次 I²C 超时就永久失去双键，
+               与“重启后自动恢复”的现象一致。保持使能，靠 100ms 轮询恢复。 */
+            ESP_LOGW(TAG, "PMU IRQ still low after clearing; keep polling");
         }
     }
 }
@@ -553,9 +586,21 @@ esp_err_t axp2101_power_off(void)
     if (s_dev == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    /* 0x10[0] = 1：PMU 关掉除 RTCLDO 外全部电源轨… */
+    /* 0x10[0] = 1：PMU 关掉除 RTCLDO 外全部电源轨…
+       关机时 PMU IRQ/电池任务也可能在访问 I²C，单次 100ms 超时不代表失败；
+       串行锁 + 多次重试，避免“关机没反应、设备继续运行”。 */
     ESP_LOGW(TAG, "PMU soft power off (0x10[0]=1)");
-    return axp2101_write_masked(AXP2101_REG_COMMON_CFG, 0x01, 0x01);
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        err = axp2101_write_masked(AXP2101_REG_COMMON_CFG, 0x01, 0x01);
+        if (err == ESP_OK) {
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "PMU power-off attempt %d failed: %s", attempt + 1,
+                 esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+    return err;
 }
 
 /* ------------------------------------------------------------------ */
@@ -707,6 +752,9 @@ esp_err_t axp2101_init(i2c_master_bus_handle_t bus)
 
     if (s_irq_lock == NULL) {
         s_irq_lock = xSemaphoreCreateMutex();
+    }
+    if (s_bus_lock == NULL) {
+        s_bus_lock = xSemaphoreCreateMutex();
     }
 
     const i2c_device_config_t dev_cfg = {

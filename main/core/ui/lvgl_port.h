@@ -68,6 +68,9 @@ void lvgl_port_suspend(void);
 /** 恢复 LVGL：解冻时间轴 + 恢复任务 */
 void lvgl_port_resume(void);
 
+/* LVGL 任务当前是否确实处于挂起状态（suspend 因忙被拒绝时返回 false） */
+bool lvgl_port_is_suspended(void);
+
 #ifdef __cplusplus
 }
 #endif

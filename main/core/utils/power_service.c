@@ -158,9 +158,11 @@ static void power_service_do_screen_off(void *arg)
 
     /* 1. AMOLED 休眠（DISPOFF + SLEEP IN）：驱动 IC 停止 DC/DC/振荡器/扫描…
        必须持 LVGL 锁 */
-    if (lvgl_port_lock(0)) {
+    if (lvgl_port_lock(1000)) {
         display_sleep_enter();
         lvgl_port_unlock();
+    } else {
+        ESP_LOGE(TAG, "screen off: LVGL lock timeout, skip AMOLED sleep");
     }
 
     /* 2. 挂起 LVGL：停止 tick（LVGL 时间冻结）+ 挂起任务（停止刷屏与触摸轮询） */
@@ -175,8 +177,9 @@ static void power_service_do_screen_off(void *arg)
     ESP_LOGI(TAG, "screen off: AMOLED sleep in, LVGL suspended, CPU fixed %d MHz",
              off_mhz);
 
-    /* 4. 盲操模式：独立触摸轮询任务接管手势（LVGL 已挂起，触摸不进 UI） */
-    if (config_store_get_blind_op()) {
+    /* 4. 盲操模式：只有 LVGL 确实挂起时才启动独立触摸轮询，
+          否则会和仍在运行的 LVGL 抢触摸控制器。 */
+    if (lvgl_port_is_suspended() && config_store_get_blind_op()) {
         blind_op_start();
     }
 }
@@ -193,7 +196,7 @@ static void power_service_do_screen_on(void *arg)
     }
 
     /* 2. 唤醒 AMOLED（SLEEP OUT + 重发完整初始化）并恢复显示 */
-    if (lvgl_port_lock(0)) {
+    if (lvgl_port_lock(1000)) {
         /* 息屏落在跟手拖拽中间：先把页面吸附到端点，避免中间态上屏 */
         ui_gesture_force_finish();
         /* 盲操期间音量走 deferred（纯内存）：亮屏同步回 config，UI 标签即新值 */
@@ -205,6 +208,9 @@ static void power_service_do_screen_on(void *arg)
         lv_refr_now(NULL);                 /* 同步刷出整屏（黑屏中完成） */
         display_set_brightness(config_store_get_brightness());  /* 刷完再点亮 */
         lvgl_port_unlock();
+    } else {
+        ESP_LOGE(TAG, "screen on: LVGL lock timeout, display stays asleep");
+        return;
     }
 
     /* 3. 恢复 LVGL 任务与 tick（LVGL 时间从挂起时刻继续，无跳变） */
@@ -252,6 +258,13 @@ void power_service_screen_on(void)
     /* 同 screen_off：深链交给 deep_worker 执行（含全屏重刷），失败就地兜底 */
     if (!deep_worker_call(power_service_do_screen_on, (void *)1)) {
         power_service_do_screen_on(NULL);
+    }
+
+    /* 亮屏链没有真正解除挂起（锁超时/显示唤醒失败）：把状态翻回“息屏”，
+       下一次按键还能重试，避免出现“状态是亮屏、面板却黑着”的假状态。 */
+    if (lvgl_port_is_suspended() && !s_screen_off) {
+        s_screen_off = true;
+        ESP_LOGE(TAG, "screen on incomplete, keep screen state OFF for retry");
     }
 
     /* 重置活动计时：刚亮屏，避免立刻再次自动息屏 */
