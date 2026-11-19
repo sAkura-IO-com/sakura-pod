@@ -1,12 +1,66 @@
 idf_component_register(
     SRCS 
         "main.cpp"
+        "core/diag/mem_log.c"
         "core/hardware/display.c"
         "core/hardware/touch.c"
+        "core/hardware/rtc.c"
+        "core/hardware/sd_card.c"
+        "core/hardware/pldata.c"
+        "core/hardware/power/axp2101.c"
+        "core/hardware/power/battery.c"
+        "core/hardware/power/boot_reason.c"
+        "core/hardware/power/button_service.c"
+        "core/hardware/audio/audio.c"
+        "core/hardware/audio/cs43131.c"
+        "core/hardware/audio/mp3_player.c"
+        "core/audio_decoders/audio_decoder.c"
+        "core/audio_decoders/minimp3_impl.c"
+        "core/audio_decoders/dr_flac_impl.c"
         "core/net/net_infra.c"
+        "core/storage/assets.c"
+        "core/storage/config_store.c"
+        "core/storage/fs_scan.c"
+        "core/storage/playlist.c"
+        "core/storage/playlist_builder.c"
+        "core/storage/playlist_store.c"
+        "core/player/player_controller.c"
+        "core/player/shuffle_player.c"
+        "core/music/song_meta.c"
+        "core/music/cover_art.c"
+        "core/image/cover_jpeg.c"
+        "core/image/default_cover.c"
+        "core/utils/task_psram.c"
+        "core/utils/deep_worker.c"
+        "core/api/pod_audio.c"
+        "core/api/pod_fs.c"
+        "core/api/pod_power.c"
+        "core/api/pod_time.c"
+        "core/api/pod_ui.c"
         "core/ui/lvgl_port.c"
         "core/ui/lvgl_ppa_accel.c"
         "core/ui/lvgl_mem.c"
+        "core/ui/ui_font.c"
+        "core/ui/fonts/ui_font_20.c"
+        "core/ui/fonts/ui_font_24.c"
+        "core/ui/fonts/ui_font_32.c"
+        "core/ui/fonts/ui_font_display.c"
+        "core/ui/ui_theme.c"
+        "core/ui/ui_widget.c"
+        "core/ui/ui_gesture.c"
+        "core/ui/ui_page.c"
+        "core/ui/ui_app.c"
+        "core/ui/ui_toast.c"
+        "core/ui/ui_status_bar.c"
+        "core/ui/ui_vlist.c"
+        "core/ui/ui_shell.c"
+        "core/ui/ui_core.c"
+        "core/ui/pages/page_home.c"
+        "core/ui/pages/page_control_center.c"
+        "core/ui/pages/page_app_list.c"
+        "core/ui/apps/app_settings.c"
+        "core/ui/apps/app_about.c"
+        "core/ui/apps/app_music.c"
     INCLUDE_DIRS 
         "."
     REQUIRES 
@@ -15,6 +69,8 @@ idf_component_register(
         esp_lcd
         esp_driver_gpio
         esp_driver_i2c
+        esp_driver_i2s
+        esp_driver_jpeg
         esp_driver_ppa
         esp_mm
         driver
@@ -26,6 +82,13 @@ idf_component_register(
         esp_event
         nvs_flash
         bt
+        esp_partition
+        fatfs
+        vfs
+        sdmmc
+        esp_driver_sdmmc
+        tremor
+        esp_jpeg
 )
 
 # CUSTOM 分配器链接顺序修正（搬自上游）：链接顺序是 liblvgl → libmain → liblvgl，
@@ -87,3 +150,24 @@ foreach(_set ${_patch_sets})
         message(STATUS "构建期补丁：已是最新，无需回写（${_set_name}）")
     endif()
 endforeach()
+
+# 第三方解码库：单文件实现，关告警并固定 -O2
+set_source_files_properties(
+    "core/audio_decoders/audio_decoder.c"
+    "core/audio_decoders/minimp3_impl.c"
+    "core/audio_decoders/dr_flac_impl.c"
+    PROPERTIES COMPILE_OPTIONS "-O2;-fno-strict-aliasing;-w")
+
+# 旧项目移植代码：路径拼接用 snprintf 故意允许截断，GCC 15 的
+# -Wformat-truncation 在 IDF 默认 -Werror 下会误报。
+set_source_files_properties(
+    "core/player/player_controller.c"
+    "core/storage/playlist.c"
+    "core/storage/playlist_builder.c"
+    "core/storage/playlist_store.c"
+    "core/music/song_meta.c"
+    "core/music/cover_art.c"
+    "core/utils/deep_worker.c"
+    "core/hardware/audio/mp3_player.c"
+    "core/api/pod_fs.c"
+    PROPERTIES COMPILE_OPTIONS "-Wno-error=format-truncation;-Wno-error=stringop-truncation")

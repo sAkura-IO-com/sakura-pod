@@ -45,8 +45,11 @@ static const char *TAG = "lvgl_mem";
 #define LVGL_SMALL_ALLOC_MAX   2048
 /* DMA 池护栏：WiFi 动态 RX 缓冲要从 DMA 池拿连续块。重渲染场景下小对象
    churn 会把 DMA 池切碎（实测 largest 31KB→124B）；最大连续块低于护栏时
-   小分配也溢出 PSRAM，让 WiFi 的分配/释放把池子重新合并出大块 */
-#define LVGL_DMA_POOL_GUARD    (8 * 1024)
+   小分配也溢出 PSRAM，让 WiFi 的分配/释放把池子重新合并出大块。
+   2026-11 实测：8KB 护栏下，字体预栅格化/SD 挂载后 largest 掉到 7.8KB，
+   WiFi 起不来；提到 32KB 后预栅格化的缓存节点全部走 PSRAM，保留住
+   BT 所需的 >21KB 连续块。 */
+#define LVGL_DMA_POOL_GUARD    (32 * 1024)
 
 static bool s_spill_logged = false;
 

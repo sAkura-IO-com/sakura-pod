@@ -1,6 +1,7 @@
 #pragma once
 
 #include "driver/gpio.h"
+#include "core/hardware/board_pins.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_qspi_amoled.h"
 
@@ -33,18 +34,18 @@ extern "C" {
 
 /* ESP32-S31 / FakePodNano Pro V1 的 QSPI AMOLED 引脚
    （来源：ideas_and_exps/reference_docs/hardware_v1.md §2） */
-#define EXAMPLE_PIN_NUM_LCD_CS            (GPIO_NUM_37)
-#define EXAMPLE_PIN_NUM_LCD_PCLK          (GPIO_NUM_38)
-#define EXAMPLE_PIN_NUM_LCD_DATA0         (GPIO_NUM_39)
-#define EXAMPLE_PIN_NUM_LCD_DATA1         (GPIO_NUM_40)
-#define EXAMPLE_PIN_NUM_LCD_DATA2         (GPIO_NUM_42)
-#define EXAMPLE_PIN_NUM_LCD_DATA3         (GPIO_NUM_43)
-#define EXAMPLE_PIN_NUM_LCD_RST           (GPIO_NUM_36)
+#define EXAMPLE_PIN_NUM_LCD_CS            (BOARD_LCD_CS)
+#define EXAMPLE_PIN_NUM_LCD_PCLK          (BOARD_LCD_PCLK)
+#define EXAMPLE_PIN_NUM_LCD_DATA0         (BOARD_LCD_DATA0)
+#define EXAMPLE_PIN_NUM_LCD_DATA1         (BOARD_LCD_DATA1)
+#define EXAMPLE_PIN_NUM_LCD_DATA2         (BOARD_LCD_DATA2)
+#define EXAMPLE_PIN_NUM_LCD_DATA3         (BOARD_LCD_DATA3)
+#define EXAMPLE_PIN_NUM_LCD_RST           (BOARD_LCD_RST)
 /* AMOLED 电源使能（高有效）。S31 板把屏幕供电改成受 GPIO 控制，必须在
    SPI 初始化/发命令之前拉高，否则面板无供电、命令全部无响应。 */
-#define EXAMPLE_PIN_NUM_LCD_VCI_EN        (GPIO_NUM_44)
+#define EXAMPLE_PIN_NUM_LCD_VCI_EN        (BOARD_LCD_VCI_EN)
 /* 屏幕刷新同步（TE），硬件参考文档列出但当前固件未使用（保留定义备查） */
-#define EXAMPLE_PIN_NUM_LCD_TE            (GPIO_NUM_35)
+#define EXAMPLE_PIN_NUM_LCD_TE            (BOARD_LCD_TE)
 
 #define CST816_ID   1
 #define CST820_ID   2
@@ -74,9 +75,16 @@ extern "C" {
      ⚠ 只在这块屏的排线过长 / 杜邦线飞线时才需要再降（症状是花屏/噪点）。 */
   /* 2026-11 S31 实测：40MHz 滚动约 30fps；LVGL 刷新周期改 16ms 保留。
      ⚠ 80MHz 实测**复现了 S3 的"局部 1px 黑竖线"**（对象重绘区域左边缘、
-     随宽度累积），退回 40MHz 即消失——结论与 S3 一致：这块 AMOLED 的 QSPI
-     时序在 80MHz 处于边际，**保持 40MHz**，不要再为帧率往上调。 */
-  #define AMOLED_QSPI_MAX_PCLK           40 * 1000 * 1000
+     随宽度累积），退回 40MHz 即消失。
+     时钟由 Kconfig（DISPLAY_QSPI_CLK）选择：40MHz 最稳；60MHz 写屏更快、
+     撕裂更轻，需确认无黑线；80MHz 有黑线，不推荐。 */
+  #if CONFIG_DISPLAY_QSPI_80M
+    #define AMOLED_QSPI_MAX_PCLK         (80 * 1000 * 1000)
+  #elif CONFIG_DISPLAY_QSPI_60M
+    #define AMOLED_QSPI_MAX_PCLK         (60 * 1000 * 1000)
+  #else
+    #define AMOLED_QSPI_MAX_PCLK         (40 * 1000 * 1000)
+  #endif
 #else
   #error "Unsupported screen size"
 #endif

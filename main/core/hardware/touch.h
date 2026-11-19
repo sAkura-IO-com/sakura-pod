@@ -1,6 +1,7 @@
 #pragma once
 
 #include "driver/gpio.h"
+#include "core/hardware/board_pins.h"
 #include "driver/i2c_master.h"
 #include "esp_lcd_touch.h"
 
@@ -12,10 +13,10 @@ extern "C" {
 
 #define EXAMPLE_USE_TOUCH               1
 
-#define EXAMPLE_PIN_NUM_TOUCH_SCL         (GPIO_NUM_47)
-#define EXAMPLE_PIN_NUM_TOUCH_SDA         (GPIO_NUM_48)
-#define EXAMPLE_PIN_NUM_TOUCH_RST         (GPIO_NUM_46)
-#define EXAMPLE_PIN_NUM_TOUCH_INT         (GPIO_NUM_45)
+#define EXAMPLE_PIN_NUM_TOUCH_SCL         (BOARD_TOUCH_SCL)
+#define EXAMPLE_PIN_NUM_TOUCH_SDA         (BOARD_TOUCH_SDA)
+#define EXAMPLE_PIN_NUM_TOUCH_RST         (BOARD_TOUCH_RST)
+#define EXAMPLE_PIN_NUM_TOUCH_INT         (BOARD_TOUCH_INT)
 
 /** 初始化 I2C 总线并异步启动触摸控制器，成功返回 NULL（就绪后走回调/查询） */
 esp_lcd_touch_handle_t touch_init(void);

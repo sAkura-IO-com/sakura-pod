@@ -1,4 +1,5 @@
 #include "core/ui/lvgl_port.h"
+#include "core/diag/mem_log.h"
 #include "core/ui/lvgl_ppa_accel.h"
 #include "core/hardware/display.h"
 
@@ -26,16 +27,38 @@ static esp_lcd_touch_handle_t s_touch_handle = NULL;
 static uint16_t s_last_touch_x = 0;
 static uint16_t s_last_touch_y = 0;
 
-/* 刷新帧计数（搬上游 s_refr_cnt 模式）：每完成一次屏幕刷新加一，
-   LVGL 任务里每 2s 换算成 fps 打一条串口日志——屏幕角落的 FPS 监视器
-   只能目测，串口日志可以留档对比优化前后。静止时不刷新 → fps=0 属正常。 */
+/* 刷新帧计数（搬上游 s_refr_cnt 模式）：每真正绘制一次加一。
+   ⚠ 不能数 LV_EVENT_REFR_READY：那个事件每个刷新定时器周期都发，静止时
+   也会给出 ~62fps 的假值。LV_EVENT_RENDER_START 只在有无效区域、真正
+   进入绘制时触发，静止时为 0。LVGL 任务里每 2s 换算成 fps 打日志。 */
 static volatile uint32_t s_refr_cnt = 0;
+static volatile int64_t s_last_render_us = 0;
+static volatile uint32_t s_min_delta_us = 0xFFFFFFFFu;
 
-static void lvgl_refr_event_cb(lv_event_t *e)
+/* 临时性能计数：定位 CPU 绘制 vs DMA 提交 */
+static volatile uint32_t s_handler_us_sum = 0;
+static volatile uint32_t s_handler_us_max = 0;
+static volatile uint32_t s_handler_cnt = 0;
+static volatile uint32_t s_flush_us_sum = 0;
+static volatile uint32_t s_flush_us_max = 0;
+static volatile uint32_t s_flush_cnt = 0;
+
+static void lvgl_render_event_cb(lv_event_t *e)
 {
-    if (lv_event_get_code(e) == LV_EVENT_REFR_READY) {
-        s_refr_cnt++;
+    if (lv_event_get_code(e) != LV_EVENT_RENDER_START) {
+        return;
     }
+    s_refr_cnt++;
+    const int64_t now = esp_timer_get_time();
+    const int64_t last = s_last_render_us;
+    if (last != 0 && now > last) {
+        const uint32_t delta = (uint32_t)(now - last);
+        /* >1ms 过滤同一帧内多个无效区域的连续 RENDER_START */
+        if (delta > 1000 && delta < s_min_delta_us) {
+            s_min_delta_us = delta;
+        }
+    }
+    s_last_render_us = now;
 }
 
 /* 触摸读回调：把 CST820 坐标交给 LVGL */
@@ -127,6 +150,7 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
     int y1 = area->y1;
     int x2 = area->x2;
     int y2 = area->y2;
+    const int64_t flush_t0 = esp_timer_get_time();
 
 #if LCD_BIT_PER_PIXEL == 16
     /* QSPI SPI 主机发送 RGB565 需要交换高低字节 */
@@ -136,6 +160,12 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
 
     /* 启动异步 DMA 传输，注意 esp_lcd_panel_draw_bitmap 的 x_end/y_end 为开区间 (+1) */
     esp_lcd_panel_draw_bitmap(s_panel_handle, x1, y1, x2 + 1, y2 + 1, px_map);
+    const uint32_t flush_dt = (uint32_t)(esp_timer_get_time() - flush_t0);
+    s_flush_us_sum += flush_dt;
+    s_flush_cnt++;
+    if (flush_dt > s_flush_us_max) {
+        s_flush_us_max = flush_dt;
+    }
     /* 注意：此处不调用 lv_display_flush_ready(disp)，由 DMA 完成中断 lvgl_port_notify_flush_ready 触发 */
 }
 
@@ -164,8 +194,15 @@ static void lvgl_port_task(void *arg)
 
     while (1) {
         if (lvgl_port_lock(0)) {
+            const int64_t h0 = esp_timer_get_time();
             task_delay_ms = lv_timer_handler();
+            const uint32_t hd = (uint32_t)(esp_timer_get_time() - h0);
             lvgl_port_unlock();
+            s_handler_us_sum += hd;
+            s_handler_cnt++;
+            if (hd > s_handler_us_max) {
+                s_handler_us_max = hd;
+            }
         }
         if (task_delay_ms > 500) {
             task_delay_ms = 500;
@@ -176,14 +213,35 @@ static void lvgl_port_task(void *arg)
         const int64_t now_us = esp_timer_get_time();
         if (now_us - fps_window_start_us >= 2000000) {
             const uint32_t cnt = s_refr_cnt;
-            const uint32_t fps = (cnt - fps_last_cnt) * 1000000 /
-                                 (uint32_t)(now_us - fps_window_start_us);
+            const uint32_t dt_us = (uint32_t)(now_us - fps_window_start_us);
+            const uint32_t fps = (cnt - fps_last_cnt) * 1000000 / dt_us;
+            const uint32_t min_d = s_min_delta_us;
+            const uint32_t peak = (min_d != 0 && min_d != 0xFFFFFFFFu)
+                                      ? (1000000u / min_d)
+                                      : 0;
+            s_min_delta_us = 0xFFFFFFFFu;
             /* 静止时不打日志刷屏；从动到静的第一条 fps=0 保留，便于看尾帧 */
             if (fps > 0 || fps_last_val > 0) {
-                ESP_LOGI(TAG, "fps=%u (2s 窗口)", (unsigned)fps);
+                const uint32_t hc = s_handler_cnt ? s_handler_cnt : 1;
+                const uint32_t fc = s_flush_cnt ? s_flush_cnt : 1;
+                ESP_LOGI(TAG,
+                         "fps=%u peak=%u anim=%u | handler avg=%u max=%u us "
+                         "(%u) | flush avg=%u max=%u us (%u bands)",
+                         (unsigned)fps, (unsigned)peak,
+                         (unsigned)lv_anim_count_running(),
+                         (unsigned)(s_handler_us_sum / hc),
+                         (unsigned)s_handler_us_max, (unsigned)s_handler_cnt,
+                         (unsigned)(s_flush_us_sum / fc),
+                         (unsigned)s_flush_us_max, (unsigned)s_flush_cnt);
             }
             fps_last_cnt = cnt;
             fps_last_val = fps;
+            s_handler_us_sum = 0;
+            s_handler_us_max = 0;
+            s_handler_cnt = 0;
+            s_flush_us_sum = 0;
+            s_flush_us_max = 0;
+            s_flush_cnt = 0;
             fps_window_start_us = now_us;
         }
 
@@ -200,6 +258,7 @@ void lvgl_port_init(void)
 
     /* tick 必须在 lv_init() 之后注册（lv_init 会清零 lv_global_t） */
     lv_tick_set_cb(lvgl_port_tick_cb);
+    mem_log_mark("lv_init");
 
     /* 创建 460x460 显示实例（必须在 display_init 之前创建，使 s_disp 非空） */
     s_disp = lv_display_create(EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES);
@@ -207,7 +266,7 @@ void lvgl_port_init(void)
 
     lv_display_set_flush_cb(s_disp, lvgl_flush_cb);
     lv_display_add_event_cb(s_disp, lvgl_rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
-    lv_display_add_event_cb(s_disp, lvgl_refr_event_cb, LV_EVENT_REFR_READY, NULL);
+    lv_display_add_event_cb(s_disp, lvgl_render_event_cb, LV_EVENT_RENDER_START, NULL);
 
     /* 双缓冲：V_RES/10（460×46×2B ≈ 41KB/块，双缓冲 83KB）——无线共存配置档：
        WiFi/BT 控制器与 DMA 必须吃内部 RAM（WiFi 峰值 ~65KB、BT ~13KB DMA +
@@ -255,6 +314,7 @@ void lvgl_port_init(void)
     assert(buf1 != NULL && buf2 != NULL && buf_size_bytes != 0);
 
     lv_display_set_buffers(s_disp, buf1, buf2, buf_size_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    mem_log_mark("draw_bufs");
 
     /* PPA 混合加速：必须在显示对象与绘制缓冲就绪之后、LVGL 任务开始渲染之前 */
     lvgl_ppa_accel_init(s_disp);
@@ -264,8 +324,13 @@ void lvgl_port_init(void)
     assert(indev != NULL);
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, lvgl_touchpad_read_cb);
+    /* 手表上要"一碰就走"：死区从默认 10px 收到 4px；
+       throw 从默认 10 降到 5，松手惯性更大，快甩能可靠跨页而不是回弹。 */
+    lv_indev_set_scroll_limit(indev, 4);
+    lv_indev_set_scroll_throw(indev, 5);
 
     /* tick 已由 lv_tick_set_cb() 接到硬件时间，不再创建 esp_timer 喂 lv_tick_inc */
+    mem_log_mark("lvgl_port");
 }
 
 void lvgl_port_start(esp_lcd_panel_handle_t panel_handle)

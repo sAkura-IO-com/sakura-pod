@@ -49,4 +49,70 @@ menu "SakuraPod 应用配置"
             CPU 填充 / PPA 填充 / CPU 混合 / PPA 混合的计时对比并打印。
             仅用于确定 UI_PPA_BLEND_MIN_PX，正式固件关闭。
 
+    config UI_AUTO_DEMO
+        bool "启动后自动遍历页面做冒烟测试（调试用）"
+        default n
+        help
+            开机 2s 后每隔 1s 自动执行：下拉控制中心 → 上滑应用列表 →
+            回首页 → 切换 3 个首页 → 打开设置应用 → 返回，并打印步骤日志。
+            用于无人值守验证导航与惰性构建路径；正式固件关闭。
+
+    config RTC_AUTO_INIT_PROJECT_EPOCH
+        bool "RTC 首次上电写入项目诞生日（2026-08-30）"
+        default y
+        help
+            PCF85063A 掉电/首次上电（OS=1）时写入 2026-08-30 13:45:41，
+            避免表盘显示 2000-01-01。之后由 RTC 备用电池走时；WiFi 连上后
+            NTP 会校正一次。
+
+    config UI_SCROLL_BENCH
+        bool "开机 3s 后持续全屏滚动 4s（性能基准，调试用）"
+        default n
+        help
+            用线性动画把首页 pager 从第 0 页滚到第 3 页，强制每帧全屏重绘，
+            串口 fps=avg peak= 给出可对比的持续帧率。正式固件关闭。
+
+    config PMU_KEY_IRQ
+        bool "AXP2101 电源键中断（GPIO49）"
+        default n
+        help
+            启用后创建 pmu_irq 任务读取 AXP2101 中断状态并维护电源键按下状态。
+            首次移植阶段默认关闭，确认 I2C0 与 GPIO49 正常后再开启。
+
+    config PMU_CHARGE_CONFIG
+        bool "AXP2101 下发充电参数（ICC/ITERM/CV）"
+        default y
+        help
+            初始化时写充电电流/截止电流/恒压 4.2V。关闭则使用 PMU 出厂默认。
+
+    config UI_COVER_HW_JPEG
+        bool "封面使用 ESP32-S31 硬件 JPEG 解码"
+        default y
+        depends on SOC_JPEG_DECODE_SUPPORTED
+        help
+            优先走 esp_driver_jpeg 硬件解码，失败自动回退 esp_jpeg 软件解码。
+
+    config POD_LOW_BATT_PERCENT
+        int "低电量提醒阈值（百分比）"
+        default 15
+        range 5 40
+        help
+            状态栏在放电且低于该值时弹一次"电量低"提示。
+
+    choice DISPLAY_QSPI_CLK
+        prompt "AMOLED QSPI 时钟（帧率/撕裂 与 黑线取舍）"
+        default DISPLAY_QSPI_60M
+        help
+            40MHz：稳定无黑线；全屏动画写屏 21ms，慢于一帧 16.7ms，撕裂明显。
+            60MHz：写屏约 14ms，撕裂明显减轻、动画更快；需确认无 1px 黑竖线。
+            80MHz：实测会复现 1px 黑竖线，不推荐。
+
+        config DISPLAY_QSPI_40M
+            bool "40MHz（最稳）"
+        config DISPLAY_QSPI_60M
+            bool "60MHz（推荐，兼顾稳定与撕裂）"
+        config DISPLAY_QSPI_80M
+            bool "80MHz（有黑线，不推荐）"
+    endchoice
+
 endmenu

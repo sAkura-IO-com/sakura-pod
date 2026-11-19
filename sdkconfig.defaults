@@ -33,17 +33,14 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # 否则 PPA 驱动内部 msync 会越过缓冲尾部
 CONFIG_LV_ATTRIBUTE_MEM_ALIGN_SIZE=64
 CONFIG_LV_DRAW_BUF_ALIGN=64
-# ==================== 第二轮提速（下游特有，上游因内存压力没开的） ====================
-# ① 双核并行渲染：LVGL 9 的多 SW draw unit 需要 OS 抽象层。S31 双核 320MHz，
-#    demo 的渐变/图表/文字是 CPU 密集绘制，两核分 draw task 可近似翻倍渲染吞吐。
-#    PPA 驱动自带 mutex/spinlock（esp_driver_ppa/src/ppa_core.c），两线程并发
-#    调 ppa_do_blend 安全。绘制线程栈 8KB×2 走内部 RAM（余量充足）。
-CONFIG_LV_OS_FREERTOS=y
-CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2
-CONFIG_LV_DRAW_THREAD_STACK_SIZE=8192
-# ② LVGL 混合函数进 IRAM：上游关它是为了给蓝牙腾内部 RAM（IRAM 与 DRAM 同块
-#    SRAM），下游无蓝牙、内部 RAM 空闲 330KB，开回来换 1~2fps（上游实测差值）。
-#    配合下面的颜色格式裁剪，IRAM 开销从 ~82KB 压到 ~25KB。
+# ==================== 渲染核心：对齐旧项目 sakura-io-player ====================
+# 旧项目在这块板上是流畅的，核心差异不是"少开优化"，而是这几项：
+#   LV_OS_NONE + 单绘制单元 + 不开 PSRAM XIP + 混合函数不进 IRAM。
+# 我们之前的 FreeRTOS + 2 个 SW draw unit 会让 LVGL 把每帧拆成两个绘制任务、
+# 两个线程同步 + 抢 PSRAM/cache，实测全屏滑动反而更慢；先回退到单线程绘制。
+CONFIG_LV_OS_NONE=y
+CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=1
+# ② LVGL 混合函数进 IRAM（先保留，后续 A/B）
 CONFIG_LV_ATTRIBUTE_FAST_MEM_USE_IRAM=y
 # ③ 颜色格式裁剪（照搬上游验证过的清单）：本机 RGB565 屏，真正用到的只有
 #    RGB565 / ARGB8888（圆角、alpha 图层）/ RGB565A8（图片旋转缩放）/
@@ -119,5 +116,36 @@ CONFIG_LV_DEF_REFR_PERIOD=16
 CONFIG_LV_USE_LOG=y
 CONFIG_LV_LOG_PRINTF=y
 CONFIG_LV_USE_SYSMON=y
-CONFIG_LV_USE_PERF_MONITOR=y
-CONFIG_LV_USE_DEMO_WIDGETS=y
+# 关闭屏幕角落的 FPS/CPU 覆盖层：它每 300ms 刷新一次文本，既造成空闲时持续
+# 分配/重绘（实测 ~32 笔/秒、3fps 空闲刷新），也破坏纯黑表盘的观感。
+# fps 走串口日志（lvgl_port.c 的 fps=avg peak=...）。
+CONFIG_LV_USE_PERF_MONITOR=n
+# 不再引用 widgets demo（已由 UI 框架替代），关掉省构建时间与镜像
+CONFIG_LV_USE_DEMO_WIDGETS=n
+# ==================== UI 字体：TinyTTF 动态中日韩（Phase 1） ====================
+# 运行时从 assets 分区 mmap 的 Noto Sans CJK 子集（约 5.9MB，常用汉字 + 全部
+# 假名 + 全部韩文音节）渲染任意文本；字形缓存走 PSRAM。LVGL 9.5 的 TinyTTF
+# 自带 CFF 解析，不需要外挂 FreeType 库。
+CONFIG_LV_USE_TINY_TTF=y
+# 每字号字形缓存条数上限；ui_font.c 用 _ex 按字号覆盖（16/64/96/64）
+CONFIG_LV_TINY_TTF_CACHE_GLYPH_CNT=96
+# 不做字距调整：省缓存与 CPU，中文排版无影响
+CONFIG_LV_TINY_TTF_CACHE_KERNING_CNT=0
+# 安全网：assets 分区缺失/损坏时仍能显示 1433 个常用汉字（16px，仅兜底）
+CONFIG_LV_FONT_SOURCE_HAN_SANS_SC_16_CJK=y
+# 系统 UI 改用 lv_font_conv 预烘焙的 2bpp 位图字体（见 tools/gen_ui_fonts.sh）；
+# TinyTTF 只保留给将来的内容类应用，系统 UI 不再走运行时字形路径。
+
+# ==================== 音乐 / 文件系统（v1.0 底座） ====================
+# 中文长文件名（曲库几乎全是中文）：堆上 LFN + GBK 码页 + UTF-8 API
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_CODEPAGE_936=y
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+CONFIG_FATFS_SECTOR_4096=y
+CONFIG_FATFS_VOLUME_COUNT=2
+# FATFS 内部缓冲优先 PSRAM，避免挤占内部 DMA 池
+CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y
+# 解码/UI 需要满频
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_320=y
+
+

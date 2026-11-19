@@ -76,3 +76,10 @@ Desktop.ini
 *.workspace # General workspace files, can be from various tools
 *.suo       # Visual Studio Solution User Options
 *.sln.docstates # Visual Studio
+
+# Runtime capture logs (tools/bootlog.py)
+logs/
+
+# Font master files (generate assets/fonts/ui-cjk.otf with
+# tools/make_font_subset.py); only the subset is committed.
+assets/fonts/src/

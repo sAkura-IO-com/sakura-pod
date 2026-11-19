@@ -12,14 +12,18 @@
  */
 
 #include "core/net/net_infra.h"
+#include "core/hardware/rtc.h"
 #include "core/ui/lvgl_mem.h"
 
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
@@ -46,6 +50,9 @@ static volatile bool s_bt_on = false;
 static bool s_wifi_active = false;
 static bool s_bt_active = false;
 static bool s_ble_released = false;
+static bool s_ntp_started = false;
+
+static void ntp_sync_task(void *arg);
 
 /* ------------------------------------------------------------------ */
 /* WiFi                                                                */
@@ -80,6 +87,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         ESP_LOGI(TAG, "wifi connected, ip=" IPSTR ", gw=" IPSTR ", mask=" IPSTR,
                  IP2STR(&e->ip_info.ip), IP2STR(&e->ip_info.gw),
                  IP2STR(&e->ip_info.netmask));
+        /* 每次开机只在首次拿到 IP 时对一次时；RTC 芯片负责之后走时 */
+        if (!s_ntp_started) {
+            s_ntp_started = true;
+            if (xTaskCreate(ntp_sync_task, "ntp_sync", 4096, NULL, 3, NULL) != pdPASS) {
+                ESP_LOGW(TAG, "ntp task create failed");
+            }
+        }
     }
 }
 
@@ -132,6 +146,39 @@ static void wifi_down(void)
     esp_wifi_deinit();
     s_wifi_connected = false;
     ESP_LOGI(TAG, "wifi off (memory released)");
+}
+
+/* NTP 对时：拿到 IP 后跑一次，把本地时间写进 RTC（PCF85063A）。
+   之后断网/重启都靠 RTC 走时，不需要频繁对时。 */
+static void ntp_sync_task(void *arg)
+{
+    (void)arg;
+    setenv("TZ", "CST-8", 1);   /* 中国标准时间 UTC+8 */
+    tzset();
+
+    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+    esp_err_t err = esp_netif_sntp_init(&cfg);
+    if (err == ESP_OK) {
+        if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(15000)) == ESP_OK) {
+            const time_t now = time(NULL);
+            struct tm tm_local;
+            localtime_r(&now, &tm_local);
+            rtc_time_t rt;
+            rtc_time_from_tm(&tm_local, &rt);
+            if (rtc_set_time(&rt) == ESP_OK) {
+                ESP_LOGI(TAG, "ntp synced: RTC = %04u-%02u-%02u %02u:%02u",
+                         rt.year, rt.month, rt.day, rt.hour, rt.minute);
+            } else {
+                ESP_LOGW(TAG, "ntp synced but RTC write failed");
+            }
+        } else {
+            ESP_LOGW(TAG, "ntp sync timeout");
+        }
+        esp_netif_sntp_deinit();
+    } else {
+        ESP_LOGW(TAG, "esp_netif_sntp_init: %s", esp_err_to_name(err));
+    }
+    vTaskDelete(NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -244,16 +291,34 @@ static void net_ctrl_task(void *arg)
             continue;
         }
         if (m.is_bt) {
-            if (m.on && !s_bt_active) {
-                s_bt_active = bt_enable();
-            } else if (!m.on && s_bt_active) {
+            if (m.on) {
+                /* WiFi 与蓝牙互斥（硬件 RAM 只够同时开一个；先开 WiFi 再开
+                   BT 会初始化失败/崩溃）。开 BT 前先彻底关 WiFi。 */
+                if (s_wifi_active) {
+                    ESP_LOGW(TAG, "BT on: WiFi off first (mutually exclusive)");
+                    s_wifi_on = false;
+                    wifi_down();
+                    s_wifi_active = false;
+                }
+                if (!s_bt_active) {
+                    s_bt_active = bt_enable();
+                }
+            } else if (s_bt_active) {
                 bt_disable();
                 s_bt_active = false;
             }
         } else {
-            if (m.on && !s_wifi_active) {
-                s_wifi_active = wifi_up();
-            } else if (!m.on && s_wifi_active) {
+            if (m.on) {
+                if (s_bt_active) {
+                    ESP_LOGW(TAG, "WiFi on: BT off first (mutually exclusive)");
+                    s_bt_on = false;
+                    bt_disable();
+                    s_bt_active = false;
+                }
+                if (!s_wifi_active) {
+                    s_wifi_active = wifi_up();
+                }
+            } else if (s_wifi_active) {
                 wifi_down();
                 s_wifi_active = false;
             }
@@ -396,6 +461,10 @@ static void net_ctrl_start(void)
 
 void net_infra_init(void)
 {
+    /* WiFi 库的速率/功率 WARN 在连接阶段刷屏，UART 输出本身拖 UI 帧率；
+       连接状态由本模块日志负责。尽早压到 ERROR。 */
+    esp_log_level_set("wifi", ESP_LOG_ERROR);
+
     /* NVS：WiFi PHY 校准数据需要；损坏时擦除重建 */
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
