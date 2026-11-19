@@ -411,13 +411,15 @@ static void build_hero(lv_obj_t *parent)
     memset(&s_m.cover_dsc, 0, sizeof(s_m.cover_dsc));
     s_m.cover_song = UINT32_MAX;
 
-    s_m.np_title = ui_label(card, "未在播放", ui_font_body(), UI_COLOR_TEXT);
+    /* 歌曲名/歌手是动态文本：必须用带 TinyTTF 缺字回退的内容字体，
+       系统 24px 烘焙字体只覆盖固定 UI 字符集，生僻字/假名会直接不显示。 */
+    s_m.np_title = ui_label(card, "未在播放", ui_font_content(), UI_COLOR_TEXT);
     lv_obj_set_width(s_m.np_title, 380);
     lv_obj_set_style_text_align(s_m.np_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_m.np_title, LV_LABEL_LONG_SCROLL_CIRCULAR);
 
     s_m.np_sub = ui_label(card, "进入音乐 → 下滑选择音乐列表",
-                          ui_font_caption(), UI_COLOR_TEXT_2);
+                          ui_font_content(), UI_COLOR_TEXT_2);
     lv_obj_set_width(s_m.np_sub, 380);
     lv_obj_set_style_text_align(s_m.np_sub, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_m.np_sub, LV_LABEL_LONG_CLIP);
