@@ -4,7 +4,6 @@
 #include <string.h>
 
 #include "core/hardware/audio/audio.h"
-#include "core/music/song_meta.h"
 #include "core/player/shuffle_player.h"
 #include "core/storage/config_store.h"
 #include "core/storage/playlist.h"
@@ -331,19 +330,13 @@ static void player_update_meta(uint32_t global)
     snprintf(s_song_name, sizeof(s_song_name), "%s", sn ? sn : "");
     playlist_build_path(global, s_path_buf, sizeof(s_path_buf));
 
-    /* 解析歌曲元数据（.npd）：标题/副标题入静态缓冲 */
-    s_meta_title[0] = '\0';
-    s_meta_subtitle[0] = '\0';
-    song_meta_t meta;
-    if (song_meta_load(s_path_buf, &meta) == ESP_OK) {
-        if (meta.title != NULL) {
-            snprintf(s_meta_title, sizeof(s_meta_title), "%s", meta.title);
-        }
-        if (meta.subtitle != NULL) {
-            snprintf(s_meta_subtitle, sizeof(s_meta_subtitle), "%s", meta.subtitle);
-        }
-        song_meta_free(&meta);
-    }
+    /* 曲库缓存里的内嵌标签（不再读 .npd）：title/artist */
+    const char *mt = playlist_get_string(song->title_str);
+    const char *ma = playlist_get_string(song->artist_str);
+    snprintf(s_meta_title, sizeof(s_meta_title), "%s",
+             (mt != NULL && mt[0]) ? mt : (sn ? sn : ""));
+    snprintf(s_meta_subtitle, sizeof(s_meta_subtitle), "%s",
+             (ma != NULL && ma[0]) ? ma : "");
 }
 
 /* 播放指定全局下标歌曲（更新元信息并调用播放引擎） */
@@ -863,11 +856,10 @@ void player_controller_get_status(player_controller_status_t *out)
 
     snprintf(out->dir_name, sizeof(out->dir_name), "%s", s_dir_name);
     snprintf(out->song_name, sizeof(out->song_name), "%s", s_song_name);
-    /* 标题/副标题：有元数据用元数据，否则回退文件名/目录名 */
+    /* 标题回退文件名；无作曲家时留空（不再用目录名冒充） */
     snprintf(out->title, sizeof(out->title), "%s",
              s_meta_title[0] ? s_meta_title : s_song_name);
-    snprintf(out->subtitle, sizeof(out->subtitle), "%s",
-             s_meta_subtitle[0] ? s_meta_subtitle : s_dir_name);
+    snprintf(out->subtitle, sizeof(out->subtitle), "%s", s_meta_subtitle);
 }
 
 const char *player_controller_get_current_path(void)

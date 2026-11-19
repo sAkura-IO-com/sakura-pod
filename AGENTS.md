@@ -38,8 +38,8 @@ main/main.cpp         唯一装配入口
 |---|---|
 | `ui_gesture` | **唯一**触摸仲裁：横向翻页 / 纵向抽屉 / 左边缘返回 / 点击抑制 |
 | `ui_page` | 页面栈（screen + 内容容器 + 生命周期），push/pop 过渡 |
-| `ui_shell` | 主屏壳：首页 pager + 控制中心/应用列表抽屉 |
-| `ui_status_bar` | 时间 / 标题 / 电量；顶部下拉打开控制中心 |
+| `ui_shell` | 主屏壳：音乐首页（系统唯一首页）+ 控制中心/应用列表抽屉 |
+| `ui_status_bar` | 旧全局状态栏（已不再创建；音量改用 toast） |
 | `ui_app` | 应用入口注册表（id/名称/图标/渐变色/页面） |
 | `ui_widget` | card/tile/row/button/slider/switch/label/dots/渐变圆图标 |
 | `ui_vlist` | 窗口化滚动列表（几千条也只用 ~10 个行对象） |
@@ -53,9 +53,10 @@ main/main.cpp         唯一装配入口
 2. 挂载对象必须加 `LV_OBJ_FLAG_PRESS_LOCK`（`ui_gesture` 内部已做）。
 3. 横向翻页跟手位置必须夹在 `[(page-1)*w, (page+1)*w]`；松手目标只能是
    `start_page ± 1`，**不允许用当前位置反算页号**（会跳页）。
-4. 任何位移 > 10px 都置 `ui_gesture_did_drag()`；可点击回调必须先判
-   `if (ui_gesture_did_drag()) return;`，否则拖动抽屉会误触。
-5. 返回统一为**屏幕左边缘（x ≤ 24px）向右滑**；**不要添加左上角返回按钮**。
+4. 任何位移 > 10px 都置 `ui_gesture_did_drag()`；抽屉/分页里的可点击回调必须
+   先判 `if (ui_gesture_did_drag()) return;`，否则拖动会误触。普通页面行/按钮
+   不要用它，避免中止的边缘滑动永久抑制点击。
+5. 返回统一为**屏幕左边缘（x ≤ 32px）向右滑**；**不要添加左上角返回按钮**。
    抽屉同样支持左边缘右滑关闭。
 6. 竖向抽屉只在列表已经滚到边界时才接管拖动（列表优先）。
 7. 抽屉打开触发区绑定到 `ui_gesture_drawer_bind_open()`；面板自动绑定关闭。
@@ -91,6 +92,32 @@ const ui_page_desc_t foo_page_desc = {
 - 文件/解码/扫描放到 `task_create_psram_stack()` 创建的后台任务。
 - `on_exit` 释放定时器；`on_destroy(arg)` 释放 `arg`，不要依赖控件。
 
+## 音乐 App / 首页
+
+- 音乐首页是系统唯一首页（无表盘），全屏、无 header：封面 240、标题 32px
+  内容字体、作者 24px、进度条在按钮上方、左右时间、透明控制按钮。
+- 仅首页允许下拉控制中心/上滑应用列表；其他音乐子页上下滑不打开抽屉。
+- 应用列表只剩设置/关于/小说/密钥/文件（WiFi/蓝牙/音乐入口已移除）。
+- 文件夹/歌曲页均 100px 双行；歌曲第二行是内嵌 ARTIST，缺失时隐藏。
+- 歌曲显示顺序按首字母分组排序，只生成显示映射；播放/文件夹顺序不变。
+- 右侧索引栏仅歌曲页：A-Z/#，按下/拖动跳转；当前字母只高亮文字色。
+- 右下圆钮 72：按住画圈快速翻页（12 点灰环指示）；下中“当前播放”胶囊定位。
+- `ui_vlist` 已带滚动防误触：滚动中/结束后 300ms 内的点击忽略。
+
+## 曲库缓存 / 标签 / 读音
+
+- `playlist_song_entry_t` = 16B：name/path/title/artist/index_letter；
+  `PLAYLIST_STORE_VERSION=5`，版本不匹配自动重建一次。
+- 扫描期由 `core/music/tag_reader.c` 解析 MP3 ID3v2/ID3v1、FLAC/OGG Vorbis
+  Comment 的 TITLE/ARTIST；无标签 title=去扩展名文件名、artist 空。
+- 不再读取 `.npd`；`song_meta` 模块已删除。
+- `core/text/translit.c`：英文首字母、韩文罗马字算法 + 姓氏表、日文假名/
+  Unihan 汉字读音 + 常见姓氏/地名、中文拼音表 + 多音字姓氏覆盖；
+  `translit_han_data.c` 由 pypinyin + Unihan 生成（约 0.2MB flash）。
+- 扫描/标签缓冲、目录指针数组必须放 PSRAM，内部 RAM 留给 SDMMC DMA；
+  标签缓冲有长度上限，ID3 帧长为 0 要立即退出。
+- 首次升级扫描约 3~4 分钟（2000 首逐文件读标签），之后直接 mmap 复用。
+
 ## 硬件与统一 API
 
 - 引脚集中在 `core/hardware/board_pins.h`（新增驱动必须引用它，不要再散落 `GPIO_NUM_x`）。
@@ -115,7 +142,8 @@ const ui_page_desc_t foo_page_desc = {
 - **背景纯黑 + 灰阶层级**：`BG #000000`、`SURFACE #141414`、
   `SURFACE_2 #232323`、`ACTIVE #333333`、`TEXT #FFFFFF`、`TEXT_2 #A0A0A0`、
   `TEXT_3 #6C6C6C`。图标、强调色、状态色可以用彩色（背景不要用彩色）。
-- **禁止渐变色**：图标圆、封面占位、按钮一律纯色。
+- **禁止渐变色**：图标圆、封面占位、按钮一律纯色。唯一例外是音乐首页
+  背景：按封面主色生成的抖动渐变图（460×460，一次生成，不逐帧计算）。
 - **页面左右边距**：所有页面内容区左右边距统一用 `UI_PAGE_PAD_X`（16px）。
   页面最外层滚动/列表容器设置 `pad_left/pad_right = UI_PAGE_PAD_X`，
   内容宽度用 `UI_SCREEN_W - 2 * UI_PAGE_PAD_X`；**禁止写死 2/20/24 等自定义值**。
@@ -128,13 +156,15 @@ const ui_page_desc_t foo_page_desc = {
   32px 标题 + 右侧箭头（`ui_menu_row`）。
 - **配置行**：100 高、圆角 24；第一行 32px 标题，第二行 20px 数值
   （`ui_config_row`）；开关用 `ui_toggle_row`。
-- **页面切换**：进入/返回**不要平移动画**，直接切换；
-  只有首页横向 pager、控制中心/应用列表抽屉保留滑动动画。
+- **页面切换**：进入/返回**不要平移动画**，直接切换；音乐 4 页容器拖动时
+  画面不跟手，松手直接跳页（`LV_ANIM_OFF`）；只有控制中心/应用列表抽屉保留动画。
 - **页面关闭必须异步删 screen**（`lv_obj_delete_async`）：边缘返回回调运行在
   screen 自己的事件里，同步 `lv_obj_delete` 会 use-after-free 导致重启。
 - **返回路径**：从应用列表进入的页面，返回时回到应用列表（`ui_page`
   记录 base screen），不是永远回首页。
-- 应用内不要再做横向分页（音乐 App 已改成单页 + 下一级页面）。
+- 音乐 App 是系统首页：`文件夹(0) ← 歌曲(1) ← 首页(2) → 播放设置(3)`；
+  首页右滑进歌曲、再右滑进文件夹，左滑进设置；无播放时首页右滑先到文件夹。
+  旧的音乐下滑菜单已移除，重新扫描在播放设置页。
 - 控制中心：WiFi/蓝牙**长按进入对应页面**，短按开关；开启瓷砖文字为白色；
   每秒刷新真实 WiFi/蓝牙/音量/亮度/电量状态。
 
@@ -208,8 +238,9 @@ const ui_page_desc_t foo_page_desc = {
 - 音乐列表：`bash tools/gen_content_font.sh`，输入是
   `assets/fonts/playlist_charset.txt`（由 `CONFIG_POD_FONT_CHARSET_DUMP`
   从 pldata 导出）+ UI 文案；生成 `ui_font_content_24.c`（约 2160 字，+290KB）。
-- 系统字体 fallback 保持 Montserrat；生僻字用 `ui_font_content()` 的 TinyTTF
-  回退。**不要**把 TinyTTF 设为全局 fallback（图标会逐帧栅格化，帧率暴跌）。
+- 动态内容字体：`ui_font_content()` 24px、`ui_font_content_small()` 20px、
+  `ui_font_content_title()` 32px，均由 assets 的 TinyTTF 提供缺字回退。
+  系统字体 fallback 保持 Montserrat；**不要**把 TinyTTF 设为全局 fallback。
 
 ## 音乐曲库缓存 / 封面
 
@@ -224,6 +255,8 @@ const ui_page_desc_t foo_page_desc = {
 - PSRAM：LVGL 对象溢出、音频 PCM 环形、解码任务栈（64KB）、扫描缓冲、封面。
 - 内部 RAM：DMA 缓冲、I2S DMA、LVGL 绘制缓冲、实时任务栈。
 - 大列表必须用 `ui_vlist`，不要为每条数据创建一个 `lv_obj`。
+- 扫描期标签缓冲/目录指针/文件名放 PSRAM，避免挤占 SDMMC DMA 所需的内部大块；
+  发现 `allocate_dma_buf: not enough mem` 优先查这里。
 - 播放列表 4MB 分区 **mmap**，不要读进堆。
 - 系统 UI 只用 `tools/gen_ui_fonts.sh` 生成的 2bpp 位图字体；动态内容
   （歌名/小说）用 `ui_font_content()`（assets 分区的 TinyTTF）。

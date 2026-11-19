@@ -1,9 +1,9 @@
 /**
  * @file ui_shell.c
- * @brief 主屏（首页横向 pager）+ 覆盖式控制中心/应用列表
+ * @brief 主屏（音乐首页）+ 覆盖式控制中心/应用列表
  *
  * 布局：
- *   主屏：横向 pager（-1 / 表盘 / 活动 / 快捷），保持不动；
+ *   主屏：音乐 4 页容器（文件夹/歌曲/首页/设置），首页为系统首页；
  *   控制中心：独立 screen + 460×460 面板，closed_y = -460，从顶部盖下来；
  *   应用列表：独立 screen + 460×460 面板，closed_y = +460，从底部盖上来。
  *
@@ -16,7 +16,7 @@
 
 #include "core/ui/pages/page_app_list.h"
 #include "core/ui/pages/page_control_center.h"
-#include "core/ui/pages/page_home.h"
+#include "core/ui/apps/app_music.h"
 #include "core/ui/ui_gesture.h"
 #include "core/ui/ui_theme.h"
 #include "core/ui/ui_widget.h"
@@ -31,25 +31,8 @@ static ui_drawer_t *s_apps = NULL;
 
 static lv_obj_t *home_pager_create(lv_obj_t *screen)
 {
-    lv_obj_t *pager = lv_obj_create(screen);
-    lv_obj_set_size(pager, UI_SCREEN_W, UI_SCREEN_H);
-    lv_obj_set_pos(pager, 0, 0);
-    lv_obj_set_style_bg_opa(pager, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(pager, 0, 0);
-    lv_obj_set_style_radius(pager, 0, 0);
-    lv_obj_set_style_pad_all(pager, 0, 0);
-    lv_obj_set_style_pad_column(pager, 0, 0);
-    lv_obj_set_scroll_snap_x(pager, LV_SCROLL_SNAP_NONE);
-    lv_obj_remove_flag(pager, LV_OBJ_FLAG_SCROLL_ELASTIC);
-    lv_obj_remove_flag(pager, LV_OBJ_FLAG_SCROLL_MOMENTUM);
-    lv_obj_set_scrollbar_mode(pager, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_flex_flow(pager, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(pager, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_START);
-
-    page_home_build(pager);
-    ui_gesture_attach_pager(pager, UI_SCREEN_W, 4);
-    return pager;
+    /* 音乐首页即系统首页；音乐模块内部创建 4 页容器并挂手势 */
+    return music_root_create(screen);
 }
 
 /* 创建一个覆盖页：独立 screen + 全屏黑面板 + 内容 + 抽屉注册 */
@@ -120,6 +103,7 @@ void ui_shell_goto_control_center(void)
 void ui_shell_goto_home(void)
 {
     ui_gesture_close_open_drawer();
+    music_root_go_home();
 }
 
 void ui_shell_goto_app_list(void)

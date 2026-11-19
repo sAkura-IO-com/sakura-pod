@@ -85,6 +85,12 @@ static ui_drawer_t *s_edge_drawer;
 static lv_obj_t *s_pager;
 static int32_t s_page_w = 1;
 static uint32_t s_page_count = 1;
+static bool s_pager_instant = false;
+static int32_t s_pager_drawer_page = -1;
+static void (*s_pager_page_cb)(uint32_t page, void *ctx) = NULL;
+static void *s_pager_page_ctx = NULL;
+
+static void pager_page_changed(void);
 static int32_t s_start_scroll;
 static int32_t s_start_page;
 
@@ -263,6 +269,7 @@ static void pager_anim_done(lv_anim_t *a)
         s_phase = PH_IDLE;
     }
     s_anim_is_pager = false;
+    pager_page_changed();
 }
 
 static void drawer_anim_exec(void *var, int32_t value)
@@ -382,6 +389,14 @@ static bool establish_v(ui_drawer_t *d, bool opening, const lv_point_t *p)
 /* 松手吸附                                                            */
 /* ------------------------------------------------------------------ */
 
+static void pager_page_changed(void)
+{
+    if (s_pager_page_cb != NULL && s_pager != NULL) {
+        s_pager_page_cb((uint32_t)page_at(lv_obj_get_scroll_x(s_pager)),
+                        s_pager_page_ctx);
+    }
+}
+
 static void snap_h(int32_t dx, int32_t vx)
 {
     const int32_t ring = vel_get();
@@ -403,7 +418,14 @@ static void snap_h(int32_t dx, int32_t vx)
     target = clamp_i32(target, 0, (int32_t)s_page_count - 1);
     ESP_LOGI(TAG, "H swipe end: page %d -> %d (dx=%d vx=%d ring=%d)",
              (int)s_start_page, (int)target, (int)dx, (int)vx, (int)ring);
-    pager_anim_start(target * s_page_w);
+    if (s_pager_instant) {
+        s_phase = PH_IDLE;
+        lv_anim_del(s_pager, pager_anim_exec);
+        lv_obj_scroll_to_x(s_pager, target * s_page_w, LV_ANIM_OFF);
+        pager_page_changed();
+    } else {
+        pager_anim_start(target * s_page_w);
+    }
 }
 
 static void snap_v(int32_t dx, int32_t dy, int32_t vx, int32_t vy)
@@ -504,8 +526,17 @@ static bool adjudicate(bool quick, lv_indev_t *indev, const lv_point_t *p)
             }
             return false;
         }
-        if (s_role == ROLE_PAGER && !scroll_obj_h(so)) {
-            return establish_h();
+        if (s_role == ROLE_PAGER) {
+            /* 音乐页容器的左边缘右滑 = 返回，不走翻页 */
+            if (s_x0 <= G_EDGE_PX && dx > 0 && edge_by_screen(s_src_obj) != NULL) {
+                s_phase = PH_EDGE;
+                s_did_drag = true;
+                s_edge_drawer = NULL;
+                return true;
+            }
+            if (!scroll_obj_h(so)) {
+                return establish_h();
+            }
         }
         return false;
     }
@@ -517,6 +548,11 @@ static bool adjudicate(bool quick, lv_indev_t *indev, const lv_point_t *p)
         return establish_v(d, false, p);
     }
     if (s_role == ROLE_PAGER || s_role == ROLE_DRAWER_OPEN) {
+        /* 只允许在指定页（音乐首页）上下拉抽屉 */
+        if (s_role == ROLE_PAGER && s_pager_drawer_page >= 0 &&
+            page_at(lv_obj_get_scroll_x(s_pager)) != s_pager_drawer_page) {
+            return false;
+        }
         ui_drawer_t *d = drawer_by_direction(dy);
         if (d == NULL) return false;
         if (scroll_obj_can_v(so, dy)) return false;
@@ -532,6 +568,8 @@ static bool adjudicate(bool quick, lv_indev_t *indev, const lv_point_t *p)
 static void consume_h(lv_indev_t *indev, const lv_point_t *p)
 {
     (void)indev;
+    /* 音乐首页模式：拖动期间画面完全不动，松手才直接切到相邻页 */
+    if (s_pager_instant) return;
     const int32_t dx = p->x - s_x0;
     const int32_t min_x =
         ((s_start_page > 0) ? (s_start_page - 1) : 0) * s_page_w;
@@ -669,8 +707,17 @@ void ui_gesture_force_finish(void)
     switch (s_phase) {
     case PH_H: {
         if (s_pager != NULL) {
-            const int32_t cur = page_at(lv_obj_get_scroll_x(s_pager));
-            pager_anim_start(cur * s_page_w);
+            if (s_pager_instant) {
+                s_phase = PH_IDLE;
+                lv_anim_del(s_pager, pager_anim_exec);
+                lv_obj_scroll_to_x(
+                    s_pager,
+                    page_at(lv_obj_get_scroll_x(s_pager)) * s_page_w,
+                    LV_ANIM_OFF);
+            } else {
+                const int32_t cur = page_at(lv_obj_get_scroll_x(s_pager));
+                pager_anim_start(cur * s_page_w);
+            }
         } else {
             s_phase = PH_IDLE;
         }
@@ -787,12 +834,31 @@ void ui_gesture_pager_scroll_to(uint32_t page, bool anim)
     if (s_pager == NULL) return;
     if (page >= s_page_count) page = s_page_count - 1;
     const int32_t target = (int32_t)page * s_page_w;
-    if (anim) {
+    if (anim && !s_pager_instant) {
         pager_anim_start(target);
     } else {
         lv_anim_del(s_pager, pager_anim_exec);
         lv_obj_scroll_to_x(s_pager, target, LV_ANIM_OFF);
+        s_phase = PH_IDLE;
+        pager_page_changed();
     }
+}
+
+void ui_gesture_pager_set_instant(bool instant)
+{
+    s_pager_instant = instant;
+}
+
+void ui_gesture_pager_set_drawer_page(int32_t page)
+{
+    s_pager_drawer_page = page;
+}
+
+void ui_gesture_pager_set_page_cb(void (*cb)(uint32_t page, void *ctx),
+                                  void *ctx)
+{
+    s_pager_page_cb = cb;
+    s_pager_page_ctx = ctx;
 }
 
 ui_drawer_t *ui_gesture_drawer_create(lv_obj_t *screen, lv_obj_t *panel,

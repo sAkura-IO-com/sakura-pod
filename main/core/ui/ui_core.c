@@ -9,7 +9,7 @@
 #include "core/ui/ui_gesture.h"
 #include "core/ui/ui_page.h"
 #include "core/ui/ui_shell.h"
-#include "core/ui/ui_status_bar.h"
+#include "core/ui/apps/app_music.h"
 #include "core/player/player_controller.h"
 #include "core/ui/ui_theme.h"
 
@@ -21,11 +21,6 @@ static const char *TAG = "ui_core";
 /* 无人工冒烟测试：按秒推进，覆盖三页壳、首页横向 pager、应用 push/pop。
    定时器在 LVGL 任务里跑（已持锁），与触摸事件同线程。 */
 static uint32_t s_demo_step = 0;
-
-static void demo_home_page(uint32_t idx)
-{
-    ui_gesture_pager_scroll_to(idx, true);
-}
 
 static void autodemo_tick(lv_timer_t *timer)
 {
@@ -45,21 +40,14 @@ static void autodemo_tick(lv_timer_t *timer)
         ui_shell_goto_home();
         break;
     case 10:
-        demo_home_page(2);
+        ui_gesture_pager_scroll_to(1, false);
         break;
     case 12:
-        demo_home_page(3);
+        ui_gesture_pager_scroll_to(0, false);
         break;
     case 14:
-        demo_home_page(1);
+        music_root_go_home();
         break;
-    case 16: {
-        const ui_app_entry_t *app = ui_app_find("music");
-        if (app != NULL) {
-            ui_app_open(app);
-        }
-        break;
-    }
     case 17:
 #if CONFIG_UI_AUTO_DEMO
         /* 测试用：关随机并固定播第 0 首，验证解码稳定性 */
@@ -72,11 +60,9 @@ static void autodemo_tick(lv_timer_t *timer)
     case 18:
         ui_page_close();
         break;
-    case 20: {
-        const ui_app_entry_t *app = ui_app_find("music");
-        if (app != NULL) ui_app_open(app);
+    case 20:
+        music_root_go_home();
         break;
-    }
     case 22:
         ui_page_close();
         break;
@@ -123,7 +109,7 @@ void ui_init(void)
     ui_gesture_init(screen);
     ui_page_init(screen);
     ui_shell_create(screen);
-    ui_status_bar_create(screen);
+    /* 音乐首页全屏显示，不再叠加全局状态栏；时间在控制中心/页面 header */
 
 #if CONFIG_UI_AUTO_DEMO
     lv_timer_create(autodemo_tick, 1000, NULL);

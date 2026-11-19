@@ -37,6 +37,12 @@ void ui_gesture_attach_pager(lv_obj_t *pager, int32_t page_w, uint32_t page_coun
 /** 程序化翻页（0 基），供自动演示/应用调用。 */
 void ui_gesture_pager_scroll_to(uint32_t page, bool anim);
 
+/* 音乐首页容器：无动画整页切换 / 只允许指定页上下拉抽屉 / 页变化回调 */
+void ui_gesture_pager_set_instant(bool instant);
+void ui_gesture_pager_set_drawer_page(int32_t page);
+void ui_gesture_pager_set_page_cb(void (*cb)(uint32_t page, void *ctx),
+                                  void *ctx);
+
 /* ------------------------------ 抽屉 ------------------------------- */
 
 /**

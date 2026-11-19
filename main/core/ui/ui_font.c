@@ -26,6 +26,8 @@ LV_FONT_DECLARE(font_ui_20);
 LV_FONT_DECLARE(font_ui_content_24);
 
 static lv_font_t *s_content_ttf;
+static lv_font_t *s_content_ttf_32;
+static lv_font_t *s_content_ttf_20;
 static lv_font_t s_content_baked;
 static bool s_has_baked;
 
@@ -46,6 +48,18 @@ void ui_font_init(void)
                 data, len, 24, LV_FONT_KERNING_NONE, 256);
             if (s_content_ttf != NULL) {
                 s_content_ttf->fallback = (lv_font_t *)&lv_font_montserrat_24;
+                s_content_ttf_32 = lv_tiny_ttf_create_data_ex(
+                    data, len, 32, LV_FONT_KERNING_NONE, 256);
+                if (s_content_ttf_32 != NULL) {
+                    s_content_ttf_32->fallback =
+                        (lv_font_t *)&lv_font_montserrat_32;
+                }
+                s_content_ttf_20 = lv_tiny_ttf_create_data_ex(
+                    data, len, 20, LV_FONT_KERNING_NONE, 256);
+                if (s_content_ttf_20 != NULL) {
+                    s_content_ttf_20->fallback =
+                        (lv_font_t *)&lv_font_montserrat_20;
+                }
                 ESP_LOGI(TAG, "rare-glyph fallback ready (TinyTTF %u B)",
                          (unsigned)len);
             } else {
@@ -99,4 +113,23 @@ lv_font_t *ui_font_content(void)
         return &s_content_baked;
     }
     return s_content_ttf;
+}
+
+lv_font_t *ui_font_content_small(void)
+{
+    if (s_content_ttf_20 != NULL) {
+        return s_content_ttf_20;
+    }
+    return ui_font_caption();
+}
+
+lv_font_t *ui_font_content_title(void)
+{
+    if (s_content_ttf_32 != NULL) {
+        return s_content_ttf_32;
+    }
+    if (s_has_baked) {
+        return &s_content_baked;
+    }
+    return ui_font_title();
 }

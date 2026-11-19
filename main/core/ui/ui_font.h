@@ -32,6 +32,12 @@ lv_font_t *ui_font_caption(void);   /* 20px：次要信息（最小字号） */
  * assets 不可用时返回 NULL。 */
 lv_font_t *ui_font_content(void);
 
+/* 32px 动态内容标题（TinyTTF，缺字回退 Montserrat 32）：音乐首页歌名 */
+lv_font_t *ui_font_content_title(void);
+
+/* 20px 动态内容小字（作者/次要信息，TinyTTF 缺字回退） */
+lv_font_t *ui_font_content_small(void);
+
 #ifdef __cplusplus
 }
 #endif

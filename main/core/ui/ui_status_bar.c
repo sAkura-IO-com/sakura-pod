@@ -150,6 +150,12 @@ void ui_status_bar_create(lv_obj_t *parent)
 void ui_status_bar_flash_volume(uint8_t level)
 {
     if (s_time == NULL) {
+        /* 音乐首页没有全局状态栏：用短 toast 代替音量浮层 */
+        char msg[32];
+        if (level == 0) snprintf(msg, sizeof(msg), "%s 静音", LV_SYMBOL_MUTE);
+        else snprintf(msg, sizeof(msg), "%s %u", LV_SYMBOL_VOLUME_MID,
+                      (unsigned)level);
+        ui_toast_show_ms(msg, 1200);
         return;
     }
     char buf[16];

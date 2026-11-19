@@ -44,11 +44,17 @@ typedef struct __attribute__((packed)) {
     uint32_t song_count;  /* 目录内歌曲数量 */
 } playlist_dir_entry_t;
 
-/* 歌曲条目（8 字节） */
+/* 歌曲条目（16 字节）：name/path + 标签 title/artist + 读音首字母 */
 typedef struct __attribute__((packed)) {
     uint32_t name_str;    /* 歌曲文件名（含扩展名）在字符串池的位置 */
     uint32_t path_str;    /* 父目录路径（不含 /sdcard）在字符串池的位置 */
+    uint32_t title_str;   /* 内嵌 TITLE；无标签时为去扩展名文件名 */
+    uint32_t artist_str;  /* 内嵌 ARTIST；无标签时为 0（空串） */
+    uint8_t  index_letter;/* 0..25 = A..Z，TRANSLIT_OTHER(26) = # */
+    uint8_t  reserved[3];
 } playlist_song_entry_t;
+
+#define PLS_INDEX_OTHER  26u
 
 #ifdef __cplusplus
 }

@@ -11,7 +11,7 @@ static const char *TAG = "playlist_store";
 /* 头部魔数："PLTK"，用于 is_valid 快速判断 */
 #define PLAYLIST_STORE_MAGIC 0x504C544Bu
 /* v3：头部新增 SD 卡 ID 与曲库指纹，开机自动判断换卡/增删歌曲；旧 v2 库在首次启动时自动重扫一次 */
-#define PLAYLIST_STORE_VERSION 3u
+#define PLAYLIST_STORE_VERSION 5u
 
 /** 分区头部（占数据区之前的一个扇区，offset 0） */
 typedef struct {

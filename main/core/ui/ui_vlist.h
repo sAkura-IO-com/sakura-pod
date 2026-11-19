@@ -29,12 +29,26 @@ void ui_vlist_set_count(ui_vlist_t *v, uint32_t count);
 void ui_vlist_refresh(ui_vlist_t *v);
 void ui_vlist_scroll_to(ui_vlist_t *v, uint32_t index, bool anim);
 
-/* 行内文本设置：left = 主文本，right = 右侧次要文本（可为 NULL） */
-void ui_vlist_set_text(lv_obj_t *row, const char *left, const char *right);
+/* 单行文本：title = 主文本，right = 右侧次要文本（可为 NULL） */
+void ui_vlist_set_text(lv_obj_t *row, const char *title, const char *right);
+
+/* 双行文本：第一行 title，第二行 sub（NULL/空则隐藏第二行），right 可空 */
+void ui_vlist_set_text2(lv_obj_t *row, const char *title, const char *sub,
+                        const char *right);
+
+/* 当前播放高亮：整行背景 + 标题/副标题文字一起换色 */
+void ui_vlist_row_set_highlight(lv_obj_t *row, bool on);
 
 /* 设置所有行的文本字体（例如动态内容字体 ui_font_content()）。
  * 传 NULL 恢复默认的 body/caption 字体。 */
 void ui_vlist_set_text_font(ui_vlist_t *v, const lv_font_t *font);
+
+/* 供索引栏/圆环/定位胶囊使用 */
+int32_t ui_vlist_row_height(const ui_vlist_t *v);
+uint32_t ui_vlist_count(const ui_vlist_t *v);
+uint32_t ui_vlist_first_index(const ui_vlist_t *v);
+void ui_vlist_scroll_by(ui_vlist_t *v, int32_t dy);
+bool ui_vlist_is_scrolling(const ui_vlist_t *v);
 
 #ifdef __cplusplus
 }

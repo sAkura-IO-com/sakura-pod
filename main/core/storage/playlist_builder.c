@@ -9,6 +9,8 @@
 
 #include "core/storage/playlist_format.h"
 #include "core/storage/playlist_store.h"
+#include "core/music/tag_reader.h"
+#include "core/text/translit.h"
 #include "core/hardware/sd_card.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -29,6 +31,23 @@ static const char *TAG = "playlist_builder";
 
 /* 无效的字符串池索引 */
 #define PLS_STR_INVALID UINT32_MAX
+
+/* 扫描期的目录名/指针数组放 PSRAM：SDMMC DMA 需要内部 RAM 的大块连续内存 */
+static char *dup_psram(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == NULL) p = malloc(n);
+    if (p != NULL) memcpy(p, s, n);
+    return p;
+}
+
+static void *calloc_psram(size_t n, size_t size)
+{
+    void *p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == NULL) p = calloc(n, size);
+    return p;
+}
 
 /* 显式栈节点：一个待处理目录 */
 typedef struct {
@@ -109,6 +128,35 @@ static void make_full_path(const char *rel, char *out, size_t outsz)
     } else {
         snprintf(out, outsz, PLS_SD_ROOT);
     }
+}
+
+static void strip_ext_name(const char *name, char *out, size_t out_len)
+{
+    snprintf(out, out_len, "%s", name != NULL ? name : "");
+    char *dot = strrchr(out, '.');
+    if (dot != NULL && dot != out) *dot = '\0';
+}
+
+/* 读取标签 → title/artist/index；标签空时 title=去扩展名文件名 */
+static bool song_meta_add(build_ctx_t *ctx, const char *full_path,
+                          const char *name, uint32_t *title_idx,
+                          uint32_t *artist_idx, uint8_t *index_letter)
+{
+    char title[192];
+    char artist[192];
+    tag_reader_read(full_path, title, sizeof(title), artist, sizeof(artist));
+    if (title[0] == '\0') {
+        strip_ext_name(name, title, sizeof(title));
+    }
+    const uint32_t t = str_add(ctx, title);
+    const uint32_t a = artist[0] ? str_add(ctx, artist) : 0;
+    if (t == PLS_STR_INVALID || a == PLS_STR_INVALID) {
+        return false;
+    }
+    *title_idx = t;
+    *artist_idx = a;
+    *index_letter = translit_first_letter(title);
+    return true;
 }
 
 /* ---------------- 音频扩展名判断（播放引擎支持 MP3/FLAC/OGG Vorbis） ---------------- */
@@ -224,8 +272,20 @@ static void scan_pl_file(build_ctx_t *ctx, const char *dir_full, const char *pl_
             ctx->truncated = true;
             break;
         }
+        char full_song[PLS_PATH_MAX + 64];
+        make_full_path(line, full_song, sizeof(full_song));
+        uint32_t title_idx = 0, artist_idx = 0;
+        uint8_t letter = PLS_INDEX_OTHER;
+        if (!song_meta_add(ctx, full_song, fname, &title_idx, &artist_idx,
+                           &letter)) {
+            ctx->truncated = true;
+            break;
+        }
         songs[ctx->song_count].name_str = name_idx;
         songs[ctx->song_count].path_str = path_idx;
+        songs[ctx->song_count].title_str = title_idx;
+        songs[ctx->song_count].artist_str = artist_idx;
+        songs[ctx->song_count].index_letter = letter;
         ctx->song_count++;
         pl_songs++;
     }
@@ -329,12 +389,12 @@ static void collect_dir(const char *full_path, const char *rel_dir,
         }
 
         if (is_dir) {
-            subs[(*ns)++] = strdup(name);
+            subs[(*ns)++] = dup_psram(name);
         } else if (is_reg) {
             if (is_audio_file(name)) {
                 /* 音频文件只按路径进指纹，不需要 stat */
                 sig_add_file(ctx, rel_dir, name, 'A', have_stat ? &st : NULL);
-                files[(*nf)++] = strdup(name);
+                files[(*nf)++] = dup_psram(name);
             } else if (is_pl_file(name)) {
                 if (!have_stat) {
                     if (full_path[strlen(full_path) - 1] == '/') {
@@ -349,7 +409,7 @@ static void collect_dir(const char *full_path, const char *rel_dir,
                     }
                 }
                 sig_add_file(ctx, rel_dir, name, 'P', &st);
-                pls[(*npl)++] = strdup(name);
+                pls[(*npl)++] = dup_psram(name);
             }
         }
     }
@@ -410,9 +470,9 @@ static esp_err_t playlist_build_core(playlist_build_stats_t *stats, bool save,
 
     /* 每目录收集用的指针数组（heap 分配，扫描完释放） */
     int cap = PLS_MAX_ENTRIES;
-    char **files = calloc((size_t)cap, sizeof(char *));
-    char **pls = calloc((size_t)cap, sizeof(char *));
-    char **subs = calloc((size_t)cap, sizeof(char *));
+    char **files = calloc_psram((size_t)cap, sizeof(char *));
+    char **pls = calloc_psram((size_t)cap, sizeof(char *));
+    char **subs = calloc_psram((size_t)cap, sizeof(char *));
     if (!files || !pls || !subs) {
         free(files); free(pls); free(subs); free(s_stack); free(ctx.buf);
         ESP_LOGE(TAG, "alloc entry arrays failed");
@@ -452,8 +512,28 @@ static esp_err_t playlist_build_core(playlist_build_stats_t *stats, bool save,
                     if (name_idx == PLS_STR_INVALID) {
                         break;
                     }
+                    char full_song[PLS_PATH_MAX + 64];
+                    make_full_path(node->path, full_song, sizeof(full_song));
+                    if (node->path[0]) {
+                        size_t fl = strlen(full_song);
+                        snprintf(full_song + fl, sizeof(full_song) - fl,
+                                 "/%s", files[i]);
+                    } else {
+                        snprintf(full_song, sizeof(full_song), "%s/%s",
+                                 PLS_SD_ROOT, files[i]);
+                    }
+                    uint32_t title_idx = 0, artist_idx = 0;
+                    uint8_t letter = PLS_INDEX_OTHER;
+                    if (!song_meta_add(&ctx, full_song, files[i], &title_idx,
+                                       &artist_idx, &letter)) {
+                        ctx.truncated = true;
+                        break;
+                    }
                     songs[ctx.song_count].name_str = name_idx;
                     songs[ctx.song_count].path_str = node->path_idx; /* 同目录共享路径 */
+                    songs[ctx.song_count].title_str = title_idx;
+                    songs[ctx.song_count].artist_str = artist_idx;
+                    songs[ctx.song_count].index_letter = letter;
                     ctx.song_count++;
                 }
                 /* 写目录条目（指向本目录歌曲区间） */
@@ -586,7 +666,7 @@ esp_err_t playlist_builder_probe_signature(uint64_t *signature,
 
     int cap = PLS_MAX_ENTRIES;
     /* 只需子目录名；文件/播放列表只计数（用于与构建器的遍历上限保持一致） */
-    char **subs = calloc((size_t)cap, sizeof(char *));
+    char **subs = calloc_psram((size_t)cap, sizeof(char *));
     if (subs == NULL) {
         free(stack);
         return ESP_ERR_NO_MEM;
@@ -639,7 +719,7 @@ esp_err_t playlist_builder_probe_signature(uint64_t *signature,
             }
 
             if (is_dir) {
-                subs[ns++] = strdup(name);
+                subs[ns++] = dup_psram(name);
             } else if (is_reg) {
                 if (is_audio_file(name)) {
                     sig_add_file(&ctx, node->path, name, 'A',
