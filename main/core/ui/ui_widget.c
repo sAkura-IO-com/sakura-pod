@@ -247,7 +247,7 @@ lv_obj_t *ui_menu_row(lv_obj_t *parent, const char *icon,
 
     ui_icon_circle(row, icon, 56, color_a, color_b, ui_font_title());
 
-    lv_obj_t *label = ui_label(row, title, ui_font_title(), UI_COLOR_TEXT);
+    lv_obj_t *label = ui_label(row, title, ui_font_row_title(), UI_COLOR_TEXT);
     lv_obj_set_flex_grow(label, 1);
     lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
 
@@ -274,7 +274,7 @@ lv_obj_t *ui_config_row(lv_obj_t *parent, const char *title,
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_START);
 
-    lv_obj_t *t = ui_label(row, title, ui_font_title(), UI_COLOR_TEXT);
+    lv_obj_t *t = ui_label(row, title, ui_font_row_title(), UI_COLOR_TEXT);
     lv_obj_set_width(t, LV_PCT(100));
     lv_label_set_long_mode(t, LV_LABEL_LONG_CLIP);
     lv_obj_t *v = ui_label(row, value != NULL ? value : "",
@@ -313,7 +313,7 @@ lv_obj_t *ui_toggle_row(lv_obj_t *parent, const char *title,
     lv_obj_set_flex_align(left, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_START);
 
-    lv_obj_t *t = ui_label(left, title, ui_font_title(), UI_COLOR_TEXT);
+    lv_obj_t *t = ui_label(left, title, ui_font_row_title(), UI_COLOR_TEXT);
     lv_obj_set_width(t, LV_PCT(100));
     lv_label_set_long_mode(t, LV_LABEL_LONG_CLIP);
     lv_obj_t *v = ui_label(left, value != NULL ? value : "",

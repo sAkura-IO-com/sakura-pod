@@ -2,8 +2,8 @@
  * @file page_app_list.c
  * @brief 应用列表：旧项目样式，网格/列表两种布局可切换
  *
- * 网格：3 列 × 152px，图标 96px 渐变圆，pad_row 22；
- * 列表：88px 行，图标 64px，左图标右文字；
+ * 网格：3 列等分（图标 96px 纯色圆），左右边距 UI_PAGE_PAD_X，pad_row 22；
+ * 列表：100px 行，图标 64px，左图标右文字；
  * 外层统一竖向滚动，4px 滚动条；标题栏 64px，无返回按钮
  * （返回统一走“左边缘右滑”，抽屉通过下拉标题栏或手势关闭）。
  */
@@ -20,7 +20,10 @@
 static const char *TAG = "page_apps";
 
 #define APPS_HEADER_H   UI_HEADER_H
-#define APPS_CELL_W     152
+/* 网格可用宽度 = 屏宽 - 页面左右边距；3 列等分后余数作为列间距 */
+#define APPS_GRID_W     (UI_SCREEN_W - 2 * UI_PAGE_PAD_X)
+#define APPS_CELL_W     (APPS_GRID_W / 3)
+#define APPS_CELL_GAP   ((APPS_GRID_W - APPS_CELL_W * 3) / 2)
 #define APPS_ICON_BIG   96
 #define APPS_ICON_SMALL 64
 
@@ -76,7 +79,8 @@ static lv_obj_t *cell_create(lv_obj_t *parent, const ui_app_entry_t *app,
                    app->color_a, app->color_b,
                    grid ? ui_font_title() : ui_font_body());
 
-    lv_obj_t *name = ui_label(cell, app->name, ui_font_body(), UI_COLOR_TEXT);
+    lv_obj_t *name = ui_label(cell, app->name, ui_font_row_title(),
+                              UI_COLOR_TEXT);
     if (grid) {
         lv_obj_set_style_pad_top(name, 10, 0);
     }
@@ -105,16 +109,16 @@ static void build_content(void)
         lv_obj_set_flex_flow(s_content, LV_FLEX_FLOW_ROW_WRAP);
         lv_obj_set_flex_align(s_content, LV_FLEX_ALIGN_START,
                               LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_left(s_content, 2, 0);
-        lv_obj_set_style_pad_right(s_content, 2, 0);
+        lv_obj_set_style_pad_left(s_content, UI_PAGE_PAD_X, 0);
+        lv_obj_set_style_pad_right(s_content, UI_PAGE_PAD_X, 0);
         lv_obj_set_style_pad_row(s_content, 22, 0);
-        lv_obj_set_style_pad_column(s_content, 0, 0);
+        lv_obj_set_style_pad_column(s_content, APPS_CELL_GAP, 0);
     } else {
         lv_obj_set_flex_flow(s_content, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_flex_align(s_content, LV_FLEX_ALIGN_START,
                               LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-        lv_obj_set_style_pad_left(s_content, 24, 0);
-        lv_obj_set_style_pad_right(s_content, 24, 0);
+        lv_obj_set_style_pad_left(s_content, UI_PAGE_PAD_X, 0);
+        lv_obj_set_style_pad_right(s_content, UI_PAGE_PAD_X, 0);
         lv_obj_set_style_pad_row(s_content, 10, 0);
         lv_obj_set_style_pad_column(s_content, 0, 0);
     }

@@ -78,6 +78,11 @@ lv_font_t *ui_font_title(void)
     return (lv_font_t *)&font_ui_32;
 }
 
+lv_font_t *ui_font_row_title(void)
+{
+    return (lv_font_t *)&font_ui_32;
+}
+
 lv_font_t *ui_font_body(void)
 {
     return (lv_font_t *)&font_ui_24;

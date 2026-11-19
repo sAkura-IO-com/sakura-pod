@@ -104,8 +104,8 @@ static void settings_build(ui_page_t *page, void *arg)
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(list, 0, 0);
     lv_obj_set_style_radius(list, 0, 0);
-    lv_obj_set_style_pad_left(list, 16, 0);
-    lv_obj_set_style_pad_right(list, 16, 0);
+    lv_obj_set_style_pad_left(list, UI_PAGE_PAD_X, 0);
+    lv_obj_set_style_pad_right(list, UI_PAGE_PAD_X, 0);
     lv_obj_set_style_pad_top(list, 4, 0);
     lv_obj_set_style_pad_bottom(list, 16, 0);
     lv_obj_set_style_pad_row(list, UI_ROW_GAP, 0);

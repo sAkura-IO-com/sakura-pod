@@ -52,11 +52,11 @@ lv_obj_t *ui_header_create(lv_obj_t *parent, const char *title)
                                      ui_font_title(), UI_COLOR_TEXT);
     lv_obj_set_width(title_label, 320);
     lv_label_set_long_mode(title_label, LV_LABEL_LONG_CLIP);
-    lv_obj_align(title_label, LV_ALIGN_LEFT_MID, 16, 0);
+    lv_obj_align(title_label, LV_ALIGN_LEFT_MID, UI_PAGE_PAD_X, 0);
 
     lv_obj_t *time_label = ui_label(header, "--:--", ui_font_title(),
                                     UI_COLOR_TEXT);
-    lv_obj_align(time_label, LV_ALIGN_RIGHT_MID, -16, 0);
+    lv_obj_align(time_label, LV_ALIGN_RIGHT_MID, -UI_PAGE_PAD_X, 0);
 
     lv_timer_t *timer = lv_timer_create(time_tick_cb, 1000, time_label);
     lv_obj_set_user_data(header, timer);

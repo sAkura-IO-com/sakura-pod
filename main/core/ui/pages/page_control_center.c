@@ -269,7 +269,7 @@ void page_control_center_ensure(lv_obj_t *page)
     s_info_label = ui_label(root, "电量 --", ui_font_caption(),
                             UI_COLOR_TEXT_2);
 
-    lv_obj_t *grid = clear_container(root, 428, 100);
+    lv_obj_t *grid = clear_container(root, UI_SCREEN_W - 2 * UI_PAGE_PAD_X, 100);
     lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
     lv_obj_set_style_pad_column(grid, 10, 0);
     lv_obj_set_style_pad_row(grid, 10, 0);
@@ -287,7 +287,7 @@ void page_control_center_ensure(lv_obj_t *page)
     lv_obj_add_event_cb(s_bt_tile, bt_long_cb, LV_EVENT_LONG_PRESSED, NULL);
 
     ui_label(root, "亮度", ui_font_caption(), UI_COLOR_TEXT_2);
-    s_bright_slider = ui_slider(root, 428, 0, 255,
+    s_bright_slider = ui_slider(root, UI_SCREEN_W - 2 * UI_PAGE_PAD_X, 0, 255,
                                 display_get_brightness(), bright_cb);
     if (s_bright_timer == NULL) {
         s_bright_pending = display_get_brightness();
@@ -296,7 +296,8 @@ void page_control_center_ensure(lv_obj_t *page)
     }
 
     ui_label(root, "音量", ui_font_caption(), UI_COLOR_TEXT_2);
-    s_vol_slider = ui_slider(root, 428, POD_AUDIO_VOLUME_MIN,
+    s_vol_slider = ui_slider(root, UI_SCREEN_W - 2 * UI_PAGE_PAD_X,
+                             POD_AUDIO_VOLUME_MIN,
                              POD_AUDIO_VOLUME_MAX, pod_audio_volume(),
                              volume_cb);
 

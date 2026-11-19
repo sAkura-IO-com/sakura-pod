@@ -72,7 +72,7 @@ static void build_widgets(lv_obj_t *page)
     lv_obj_t *grid = lv_obj_create(page);
     lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_pos(grid, UI_PAGE_PAD_X, 24);
-    lv_obj_set_size(grid, 428, 400);
+    lv_obj_set_size(grid, UI_SCREEN_W - 2 * UI_PAGE_PAD_X, 400);
     lv_obj_set_style_bg_opa(grid, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(grid, 0, 0);
     lv_obj_set_style_radius(grid, 0, 0);

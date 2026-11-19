@@ -380,7 +380,7 @@ static lv_obj_t *hero_button(lv_obj_t *parent, const char *symbol,
 
 static void build_hero(lv_obj_t *parent)
 {
-    lv_obj_t *card = ui_card(parent, 428, 360);
+    lv_obj_t *card = ui_card(parent, UI_SCREEN_W - 2 * UI_PAGE_PAD_X, 360);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
@@ -565,8 +565,8 @@ static void music_build(ui_page_t *page, void *arg)
     lv_obj_set_style_bg_opa(scroll, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(scroll, 0, 0);
     lv_obj_set_style_radius(scroll, 0, 0);
-    lv_obj_set_style_pad_left(scroll, 16, 0);
-    lv_obj_set_style_pad_right(scroll, 16, 0);
+    lv_obj_set_style_pad_left(scroll, UI_PAGE_PAD_X, 0);
+    lv_obj_set_style_pad_right(scroll, UI_PAGE_PAD_X, 0);
     lv_obj_set_style_pad_top(scroll, 2, 0);
     lv_obj_set_style_pad_bottom(scroll, 16, 0);
     lv_obj_set_style_pad_row(scroll, 12, 0);
@@ -696,21 +696,22 @@ static void music_list_build(ui_page_t *page, void *arg)
 
     s_list_status = ui_label(parent, "曲库：--", ui_font_caption(),
                              UI_COLOR_TEXT_2);
-    lv_obj_set_width(s_list_status, 440);
+    lv_obj_set_width(s_list_status, UI_SCREEN_W - 2 * UI_PAGE_PAD_X);
     lv_obj_set_style_text_align(s_list_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_list_status, LV_ALIGN_TOP_MID, 0, 0);
 
     lv_obj_t *host = lv_obj_create(parent);
     lv_obj_remove_flag(host, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(host, UI_SCREEN_W, UI_SCREEN_H - UI_HEADER_H - 24);
-    lv_obj_set_pos(host, 0, 24);
+    lv_obj_set_size(host, UI_SCREEN_W - 2 * UI_PAGE_PAD_X,
+                    UI_SCREEN_H - UI_HEADER_H - 24);
+    lv_obj_set_pos(host, UI_PAGE_PAD_X, 24);
     lv_obj_set_style_bg_opa(host, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(host, 0, 0);
     lv_obj_set_style_radius(host, 0, 0);
     lv_obj_set_style_pad_all(host, 0, 0);
 
     s_list_count = (s_m.state == M_READY) ? s_m.song_count : 0;
-    s_list = ui_vlist_create(host, UI_SCREEN_W,
+    s_list = ui_vlist_create(host, UI_SCREEN_W - 2 * UI_PAGE_PAD_X,
                              UI_SCREEN_H - UI_HEADER_H - 24, ROW_H,
                              s_list_count, list_bind, list_click, NULL);
     if (s_list != NULL) {
@@ -796,8 +797,8 @@ static void music_settings_build(ui_page_t *page, void *arg)
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(list, 0, 0);
     lv_obj_set_style_radius(list, 0, 0);
-    lv_obj_set_style_pad_left(list, 16, 0);
-    lv_obj_set_style_pad_right(list, 16, 0);
+    lv_obj_set_style_pad_left(list, UI_PAGE_PAD_X, 0);
+    lv_obj_set_style_pad_right(list, UI_PAGE_PAD_X, 0);
     lv_obj_set_style_pad_top(list, 4, 0);
     lv_obj_set_style_pad_row(list, UI_ROW_GAP, 0);
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
@@ -816,7 +817,8 @@ static void music_settings_build(ui_page_t *page, void *arg)
                                   set_shuffle_row_cb);
 
     ui_section_label(list, "音量");
-    s_vol_slider = ui_slider(list, 428, POD_AUDIO_VOLUME_MIN,
+    s_vol_slider = ui_slider(list, UI_SCREEN_W - 2 * UI_PAGE_PAD_X,
+                             POD_AUDIO_VOLUME_MIN,
                              POD_AUDIO_VOLUME_MAX, pod_audio_volume(),
                              settings_volume_cb);
 

@@ -18,6 +18,11 @@ void ui_font_init(void);
 
 lv_font_t *ui_font_display(void);   /* 112px：表盘时间 */
 lv_font_t *ui_font_title(void);     /* 32px：页面标题/瓷砖主文字 */
+
+/* 32px：菜单/列表主标题（设置页「关于本机」、应用列表应用名等）。
+ * 全局统一使用这个语义字体，不要用 ui_font_body() 代替。 */
+lv_font_t *ui_font_row_title(void);
+
 lv_font_t *ui_font_body(void);      /* 24px：正文/列表/设置项 */
 lv_font_t *ui_font_caption(void);   /* 20px：次要信息（最小字号） */
 

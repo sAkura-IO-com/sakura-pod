@@ -116,6 +116,12 @@ const ui_page_desc_t foo_page_desc = {
   `SURFACE_2 #232323`、`ACTIVE #333333`、`TEXT #FFFFFF`、`TEXT_2 #A0A0A0`、
   `TEXT_3 #6C6C6C`。图标、强调色、状态色可以用彩色（背景不要用彩色）。
 - **禁止渐变色**：图标圆、封面占位、按钮一律纯色。
+- **页面左右边距**：所有页面内容区左右边距统一用 `UI_PAGE_PAD_X`（16px）。
+  页面最外层滚动/列表容器设置 `pad_left/pad_right = UI_PAGE_PAD_X`，
+  内容宽度用 `UI_SCREEN_W - 2 * UI_PAGE_PAD_X`；**禁止写死 2/20/24 等自定义值**。
+- **列表/菜单主标题字体**：统一用 `ui_font_row_title()`（32px，等同
+  `ui_font_title()`）；设置页「关于本机」、应用列表应用名等都用它，
+  **不要退回 `ui_font_body()`**；正文/副文本仍用 body/caption。
 - **页面标题栏**：高 56，左上页面名，右上时间（`ui_header_create`）。
   `ui_page_open` 会自动加；应用列表、控制中心也使用同一个组件。
 - **菜单行**：100 高、圆角 24、左右 16、间距 12；左侧 56 圆形图标 +
