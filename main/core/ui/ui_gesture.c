@@ -19,7 +19,7 @@ static const char *TAG = "ui_gesture";
 #define G_DEAD_ZONE_PX   12
 #define G_FLICK_PX       40
 #define G_VEL_THRESH     400    /* px/s */
-#define G_EDGE_PX        24     /* 左边缘热区 */
+#define G_EDGE_PX        32     /* 左边缘热区 */
 #define G_EDGE_FLICK_PX  64
 #define G_EDGE_VEL       300    /* px/s */
 #define G_ANIM_MS        200
@@ -75,6 +75,7 @@ static lv_obj_t *s_src_obj;
 static ui_drawer_t *s_drawer;
 static bool s_drawer_opening;
 static bool s_did_drag;
+static uint32_t s_drag_end_tick;
 static bool s_anim_is_pager;
 static ui_drawer_t *s_anim_drawer;
 static bool s_anim_drawer_open;
@@ -567,6 +568,8 @@ static void handle_release(lv_indev_t *indev, const lv_point_t *p)
     if (s_phase == PH_PENDING) {
         if (!adjudicate(true, indev, p)) {
             s_phase = PH_IDLE;
+            s_drawer = NULL;
+            s_drag_end_tick = lv_tick_get();
             return;
         }
     }
@@ -585,6 +588,7 @@ static void handle_release(lv_indev_t *indev, const lv_point_t *p)
         break;
     }
     s_drawer = NULL;
+    s_drag_end_tick = lv_tick_get();
 }
 
 static void gesture_cb(lv_event_t *e)
@@ -926,5 +930,11 @@ bool ui_gesture_is_active(void)
 
 bool ui_gesture_did_drag(void)
 {
+    /* 动态重建的控件可能没有 EVENT_BUBBLE，导致 PRESSED 没被路由器看到；
+       拖拽结束后超过 400ms 自动失效，避免永久抑制点击。 */
+    if (s_did_drag &&
+        (s_drag_end_tick == 0 || lv_tick_get() - s_drag_end_tick > 400)) {
+        s_did_drag = false;
+    }
     return s_did_drag;
 }

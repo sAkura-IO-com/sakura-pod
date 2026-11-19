@@ -23,33 +23,49 @@ LV_FONT_DECLARE(font_ui_display);
 LV_FONT_DECLARE(font_ui_32);
 LV_FONT_DECLARE(font_ui_24);
 LV_FONT_DECLARE(font_ui_20);
+LV_FONT_DECLARE(font_ui_content_24);
 
-static lv_font_t *s_content;
+static lv_font_t *s_content_ttf;
+static lv_font_t s_content_baked;
+static bool s_has_baked;
 
 void ui_font_init(void)
 {
-    if (s_content != NULL) {
+    if (s_content_ttf != NULL || s_has_baked) {
         return;
     }
     if (assets_init() != ESP_OK) {
-        ESP_LOGW(TAG, "assets partition unavailable, dynamic content font off");
-        return;
+        ESP_LOGW(TAG, "assets partition unavailable, rare-glyph fallback off");
+    } else {
+        size_t len = 0;
+        const void *data = assets_font_get(&len);
+        if (data != NULL && len > 0) {
+            /* 只作为烘焙内容字体的缺字回退：常见歌名字符走位图，生僻字才走
+               TinyTTF，避免整页运行时栅格化拖慢滚动。 */
+            s_content_ttf = lv_tiny_ttf_create_data_ex(
+                data, len, 24, LV_FONT_KERNING_NONE, 256);
+            if (s_content_ttf != NULL) {
+                s_content_ttf->fallback = (lv_font_t *)&lv_font_montserrat_24;
+                ESP_LOGI(TAG, "rare-glyph fallback ready (TinyTTF %u B)",
+                         (unsigned)len);
+            } else {
+                ESP_LOGW(TAG, "TinyTTF create failed (assets %u B)",
+                         (unsigned)len);
+            }
+        }
     }
-    size_t len = 0;
-    const void *data = assets_font_get(&len);
-    if (data == NULL || len == 0) {
-        return;
-    }
-    /* 256 个字形缓存：一屏歌词/歌名约 150 字，减少滚动时的重复栅格化 */
-    s_content = lv_tiny_ttf_create_data_ex(data, len, 24,
-                                           LV_FONT_KERNING_NONE, 256);
-    if (s_content == NULL) {
-        ESP_LOGW(TAG, "TinyTTF create failed (assets %u B)", (unsigned)len);
-        return;
-    }
-    s_content->fallback = (lv_font_t *)&lv_font_montserrat_24;
-    ESP_LOGI(TAG, "content font ready (TinyTTF %u B, cache 256)",
-             (unsigned)len);
+
+    /* 曲库常用字符集（tools/gen_content_font.sh 生成）：2160 字，24px/2bpp。
+       拷到 RAM 后挂 fallback（const 字体数据不能原地改）。 */
+    memcpy(&s_content_baked, &font_ui_content_24, sizeof(lv_font_t));
+    s_content_baked.fallback = (s_content_ttf != NULL)
+                                   ? s_content_ttf
+                                   : (lv_font_t *)&lv_font_montserrat_24;
+    s_has_baked = true;
+
+    ESP_LOGI(TAG, "bitmap fonts ready: 160/32/24/20px + content 24px "
+                  "(baked playlist charset, ttf fallback=%s)",
+             s_content_ttf != NULL ? "yes" : "no");
 }
 
 lv_font_t *ui_font_display(void)
@@ -74,5 +90,8 @@ lv_font_t *ui_font_caption(void)
 
 lv_font_t *ui_font_content(void)
 {
-    return s_content;
+    if (s_has_baked) {
+        return &s_content_baked;
+    }
+    return s_content_ttf;
 }

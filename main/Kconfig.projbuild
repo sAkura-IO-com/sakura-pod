@@ -74,10 +74,11 @@ menu "SakuraPod 应用配置"
 
     config PMU_KEY_IRQ
         bool "AXP2101 电源键中断（GPIO49）"
-        default n
+        default y
         help
             启用后创建 pmu_irq 任务读取 AXP2101 中断状态并维护电源键按下状态。
-            首次移植阶段默认关闭，确认 I2C0 与 GPIO49 正常后再开启。
+            ⚠ 必须开启：上键（PMU PWRON）的短按/长按/双键判定都依赖它；
+            关闭后 axp2101_is_power_key_pressed() 恒为 false。
 
     config PMU_CHARGE_CONFIG
         bool "AXP2101 下发充电参数（ICC/ITERM/CV）"
@@ -98,6 +99,27 @@ menu "SakuraPod 应用配置"
         range 5 40
         help
             状态栏在放电且低于该值时弹一次"电量低"提示。
+
+    config POD_FONT_CHARSET_DUMP
+        bool "开机导出曲库字符集（生成烘焙字体用，调试）"
+        default n
+        help
+            读取 pldata 播放列表，把实际用到的 Unicode 字符分块打印到串口，
+            格式为 CHARSET_BEGIN / CHARSET ... / CHARSET_END。
+            用于 tools/gen_content_font.sh 生成音乐列表专用字体。
+
+    config POD_UI_SELFTEST
+        bool "开机打开 WiFi 页 + 滑动键盘（调试用）"
+        default n
+        help
+            用于无人值守验证新页面和定制键盘能否正常构建。
+
+    config POD_POWER_SELFTEST
+        bool "开机自测：息屏/亮屏 + 盲操任务（调试用）"
+        default n
+        help
+            开机 8 秒后自动执行：固定 80MHz 息屏 → 启动盲操任务 →
+            亮屏恢复 320MHz。用于无人值守验证电源服务，正式固件关闭。
 
     choice DISPLAY_QSPI_CLK
         prompt "AMOLED QSPI 时钟（帧率/撕裂 与 黑线取舍）"

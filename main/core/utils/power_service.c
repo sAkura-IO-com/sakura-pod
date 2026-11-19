@@ -1,0 +1,298 @@
+#include "core/utils/power_service.h"
+
+#include <assert.h>
+
+#include "core/hardware/power/battery.h"
+#include "core/hardware/display.h"
+#include "core/hardware/audio/audio.h"
+#include "core/storage/config_store.h"
+#include "core/api/pod_audio.h"
+#include "core/ui/ui_gesture.h"
+#include "core/ui/lvgl_port.h"
+#include "core/utils/blind_op.h"
+#include "core/utils/deep_worker.h"
+#include "core/utils/task_psram.h"
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_pm.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+static const char *TAG = "power_service";
+
+/* 后台守护任务检查周期（ms）：1 秒粒度足够（自动息屏超时配置最小档 15 秒，低电关机与暂停关机按秒累计） */
+#define POWER_SVC_CHECK_MS  1000
+
+/* 守护任务参数：Core1 低优先级后台任务，每秒醒来一次，几乎不占 CPU */
+#define POWER_SVC_TASK_STACK (3 * 1024)
+#define POWER_SVC_TASK_PRIO  1
+#define POWER_SVC_TASK_CORE  1
+
+/* 固定频率（MHz）：亮屏锁 320MHz（S31 CPLL 最高档）；息屏统一 80MHz OGG 换 Tremor 定点解码后… */
+#define PM_CPU_FREQ_ON_MHZ  320
+#define PM_CPU_FREQ_OFF_MHZ 80
+
+/* S31 平台说明：S3 时代的"暂停超时自动伪关机"与"低电压自动伪关机"两条策略都依赖 deep sleep 伪关机… */
+
+/* 息屏状态与状态切换互斥锁：screen_off/screen_on 可能来自不同任务（按键任务/守护任务）… */
+static bool s_screen_off = false;
+static SemaphoreHandle_t s_mux = NULL;
+static volatile int s_cur_freq_mhz = 0;
+
+/* 最近一次用户活动时刻（esp_timer，us）：按键/触摸时刷新；守护任务读取… */
+static volatile int64_t s_last_activity_us = 0;
+
+/* "保持亮屏"抑制标志（网络对时等长流程）：true 时跳过无操作自动息屏检查 */
+static volatile bool s_hold_awake = false;
+
+/* 固定 CPU 频率（esp_pm_configure 强制 max=min=目标值）：返回 ESP_OK 成功… */
+static esp_err_t power_service_set_cpu_freq(int mhz)
+{
+    if (mhz == s_cur_freq_mhz) {
+        return ESP_OK;
+    }
+    const esp_pm_config_t pm_cfg = {
+        .max_freq_mhz = mhz,
+        .min_freq_mhz = mhz,
+        .light_sleep_enable = false,   /* 息屏不是睡眠：只固定频率，不 light sleep */
+    };
+    esp_err_t err = esp_pm_configure(&pm_cfg);
+    if (err == ESP_OK) {
+        s_cur_freq_mhz = mhz;
+    }
+    return err;
+}
+
+/* 触摸活动回调（LVGL 任务上下文，已持锁）：按下即视为一次用户活动 */
+static void power_service_touch_cb(bool pressed, uint16_t tx, uint16_t ty, void *user_ctx)
+{
+    (void)tx;
+    (void)ty;
+    (void)user_ctx;
+    if (pressed) {
+        power_service_note_activity();
+    }
+}
+
+/* ------------------------------------------------------------------ */
+
+/* 守护任务：亮屏且距最近活动超过配置时长 → 自动息屏 */
+static void power_service_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(POWER_SVC_CHECK_MS));
+
+        /* 电池健康保护（4.0V 软件限充）：每秒检查一次，达到 4.0V 停充、降到 3.9V 恢复；保护关闭时几乎零开销（快速返回） */
+        battery_health_protection_tick();
+
+        /* 息屏超时：仅亮屏时检查（息屏期间只允许按键唤醒）；被 hold_awake 抑制时（网络对时/长流程）跳过，避免进度界面中途黑屏 */
+        if (!s_screen_off && !s_hold_awake) {
+            uint32_t timeout_s = config_store_get_screen_off_s();
+            if (timeout_s != 0
+                    && esp_timer_get_time() - s_last_activity_us
+                       >= (int64_t)timeout_s * 1000000LL) {
+                ESP_LOGI(TAG, "no activity for %u s, auto screen off",
+                         (unsigned)timeout_s);
+                power_service_screen_off();
+            }
+        }
+    }
+}
+
+void power_service_init(void)
+{
+    static bool inited = false;
+    if (inited) {
+        return;
+    }
+
+    /* 1. 初始固定 320MHz（亮屏状态） */
+    if (power_service_set_cpu_freq(PM_CPU_FREQ_ON_MHZ) != ESP_OK) {
+        ESP_LOGW(TAG, "esp_pm_configure failed (CONFIG_PM_ENABLE off?), freq fixed at boot value");
+    } else {
+        ESP_LOGI(TAG, "esp_pm ready: screen on=%d MHz, screen off=%d MHz",
+                 PM_CPU_FREQ_ON_MHZ, PM_CPU_FREQ_OFF_MHZ);
+    }
+
+    /* 2. 状态互斥锁 */
+    s_mux = xSemaphoreCreateMutex();
+    assert(s_mux);
+
+    /* 3. 活动计时基准：从初始化时刻起算（开机后无操作超时从此刻开始） */
+    s_last_activity_us = esp_timer_get_time();
+
+    /* 4. 订阅触摸活动：按下算一次活动（复用 LVGL indev 轮询，无额外轮询） */
+    lvgl_port_register_touch_cb(power_service_touch_cb, NULL);
+
+    /* 5. 守护任务（自动息屏） */
+    if (task_create_psram_stack(power_service_task, "power_svc",
+                                POWER_SVC_TASK_STACK, NULL,
+                                POWER_SVC_TASK_PRIO, NULL,
+                                POWER_SVC_TASK_CORE) != pdPASS) {
+        ESP_LOGE(TAG, "create power service task failed (internal free=%u, "
+                      "spiram free=%u, stack=%u)",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)POWER_SVC_TASK_STACK);
+    }
+
+    inited = true;
+    ESP_LOGI(TAG, "power service ready (auto screen off after %u s)",
+             (unsigned)config_store_get_screen_off_s());
+}
+
+/* 息屏/亮屏"重活"（由 deep_worker 大栈任务执行） */
+
+/* 息屏重活：AMOLED 休眠 → 挂起 LVGL → 固定 80MHz */
+static void power_service_do_screen_off(void *arg)
+{
+    /* 0. 息屏前把"延迟落盘"的亮度/音量写进 NVS：LVGL 任务马上要被挂起… */
+    if (arg != NULL) {
+        config_store_flush_pending(true);
+    }
+
+    /* 1. AMOLED 休眠（DISPOFF + SLEEP IN）：驱动 IC 停止 DC/DC/振荡器/扫描…
+       必须持 LVGL 锁 */
+    if (lvgl_port_lock(0)) {
+        display_sleep_enter();
+        lvgl_port_unlock();
+    }
+
+    /* 2. 挂起 LVGL：停止 tick（LVGL 时间冻结）+ 挂起任务（停止刷屏与触摸轮询） */
+    lvgl_port_suspend();
+
+    /* 3. 息屏固定 80MHz（播放/暂停一致） */
+    int off_mhz = PM_CPU_FREQ_OFF_MHZ;
+    if (power_service_set_cpu_freq(off_mhz) != ESP_OK) {
+        ESP_LOGW(TAG, "esp_pm_configure(%dMHz) failed, freq unchanged", off_mhz);
+    }
+
+    ESP_LOGI(TAG, "screen off: AMOLED sleep in, LVGL suspended, CPU fixed %d MHz",
+             off_mhz);
+
+    /* 4. 盲操模式：独立触摸轮询任务接管手势（LVGL 已挂起，触摸不进 UI） */
+    if (config_store_get_blind_op()) {
+        blind_op_start();
+    }
+}
+
+/* 亮屏重活：320MHz → 持锁唤醒 AMOLED + 全屏重刷 + 恢复亮度 → resume LVGL */
+static void power_service_do_screen_on(void *arg)
+{
+    /* 0. 先停盲操任务（等手指释放握手），再恢复 LVGL：防首读残留按压幽灵点击 */
+    blind_op_stop();
+
+    /* 1. 恢复 CPU 频率 320MHz（先升频再恢复显示，避免显示恢复瞬间系统还在低频） */
+    if (power_service_set_cpu_freq(PM_CPU_FREQ_ON_MHZ) != ESP_OK) {
+        ESP_LOGW(TAG, "esp_pm_configure(320MHz) failed, freq unchanged");
+    }
+
+    /* 2. 唤醒 AMOLED（SLEEP OUT + 重发完整初始化）并恢复显示 */
+    if (lvgl_port_lock(0)) {
+        /* 息屏落在跟手拖拽中间：先把页面吸附到端点，避免中间态上屏 */
+        ui_gesture_force_finish();
+        /* 盲操期间音量走 deferred（纯内存）：亮屏同步回 config，UI 标签即新值 */
+        if (pod_audio_ready()) {
+            config_store_set_volume_deferred(pod_audio_volume());
+        }
+        display_sleep_exit();
+        lv_obj_invalidate(lv_scr_act());   /* 面板 RAM 已重置：整屏标记脏区 */
+        lv_refr_now(NULL);                 /* 同步刷出整屏（黑屏中完成） */
+        display_set_brightness(config_store_get_brightness());  /* 刷完再点亮 */
+        lvgl_port_unlock();
+    }
+
+    /* 3. 恢复 LVGL 任务与 tick（LVGL 时间从挂起时刻继续，无跳变） */
+    lvgl_port_resume();
+
+    /* 4. 落盘盲操期间的 deferred 音量：仅 deep_worker 大栈路径（兜底 PSRAM 栈禁写 flash） */
+    if (arg != NULL) {
+        config_store_flush_pending(true);
+    }
+
+    ESP_LOGI(TAG, "screen on: LVGL resumed, brightness %u restored, CPU fixed %d MHz",
+             (unsigned)config_store_get_brightness(), PM_CPU_FREQ_ON_MHZ);
+}
+
+void power_service_screen_off(void)
+{
+    if (s_mux == NULL || xSemaphoreTake(s_mux, portMAX_DELAY) != pdTRUE) {
+        return;
+    }
+    if (s_screen_off) {
+        xSemaphoreGive(s_mux);
+        return;
+    }
+    s_screen_off = true;
+
+    /* 状态机翻转后，把深链投递给 deep_worker 大栈任务执行并等待完成（本调用方只做浅投递，不扛深调用链）… */
+    if (!deep_worker_call(power_service_do_screen_off, (void *)1)) {
+        /* 兜底就地执行，传 NULL：本任务栈在 PSRAM，绝不能在里面写 flash */
+        power_service_do_screen_off(NULL);
+    }
+    xSemaphoreGive(s_mux);
+}
+
+void power_service_screen_on(void)
+{
+    if (s_mux == NULL || xSemaphoreTake(s_mux, portMAX_DELAY) != pdTRUE) {
+        return;
+    }
+    if (!s_screen_off) {
+        xSemaphoreGive(s_mux);
+        return;
+    }
+    s_screen_off = false;
+
+    /* 同 screen_off：深链交给 deep_worker 执行（含全屏重刷），失败就地兜底 */
+    if (!deep_worker_call(power_service_do_screen_on, (void *)1)) {
+        power_service_do_screen_on(NULL);
+    }
+
+    /* 重置活动计时：刚亮屏，避免立刻再次自动息屏 */
+    s_last_activity_us = esp_timer_get_time();
+
+    xSemaphoreGive(s_mux);
+}
+
+void power_service_screen_toggle(void)
+{
+    if (s_screen_off) {
+        power_service_screen_on();
+    } else {
+        power_service_screen_off();
+    }
+}
+
+bool power_service_is_screen_off(void)
+{
+    return s_screen_off;
+}
+
+void power_service_note_activity(void)
+{
+    s_last_activity_us = esp_timer_get_time();
+}
+
+void power_service_set_hold_awake(bool hold)
+{
+    if (hold) {
+        /* 置位时同时刷新计时基准：否则守护任务下次醒来仍按旧时间判超时 */
+        s_last_activity_us = esp_timer_get_time();
+    }
+    s_hold_awake = hold;
+}
+
+uint32_t power_service_get_idle_sec(void)
+{
+    int64_t idle_us = esp_timer_get_time() - s_last_activity_us;
+    if (idle_us < 0) {
+        idle_us = 0;
+    }
+    return (uint32_t)(idle_us / 1000000);
+}

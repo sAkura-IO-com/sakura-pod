@@ -1,12 +1,6 @@
 /**
  * @file app_music.c
- * @brief 音乐 App：曲库 / 正在播放 / 设置
- *
- * 数据链：pldata 播放列表（mmap）→ player_controller（Core0 命令队列）
- *        → mp3_player（Core1 解码）→ audio（I2S1 + CS43131）。
- *
- * 首次进入时后台任务校验曲库指纹（卡 ID + 文件指纹）；失效则重新扫描。
- * UI 只读状态快照，不在 LVGL 任务里做文件/解码工作。
+ * @brief 音乐：单页主界面（封面/控制 + 下滑菜单）+ 音乐列表 + 播放设置
  */
 #include "core/ui/apps/app_music.h"
 
@@ -19,23 +13,26 @@
 #include "core/storage/playlist.h"
 #include "core/storage/playlist_builder.h"
 #include "core/storage/playlist_store.h"
+#include "core/image/cover_jpeg.h"
+#include "core/music/cover_art.h"
 #include "core/ui/ui_font.h"
 #include "core/ui/ui_gesture.h"
+#include "core/ui/ui_header.h"
 #include "core/ui/ui_status_bar.h"
 #include "core/ui/ui_theme.h"
 #include "core/ui/ui_toast.h"
 #include "core/ui/ui_vlist.h"
 #include "core/ui/ui_widget.h"
+#include "core/utils/task_psram.h"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG = "app_music";
 
-#define ROW_H        76
-#define HEADER_H     44
-#define STATUS_H     36
+#define ROW_H UI_LIST_PITCH
 
 typedef enum {
     M_IDLE = 0,
@@ -48,29 +45,46 @@ static struct {
     music_state_t state;
     volatile uint32_t scan_count;
     uint32_t song_count;
-    uint32_t list_count;
     char err[64];
     bool task_running;
 
-    lv_obj_t *tv;
     lv_obj_t *status;
-    ui_vlist_t *list;
-
     lv_obj_t *np_title;
     lv_obj_t *np_sub;
     lv_obj_t *np_time;
     lv_obj_t *np_bar;
     lv_obj_t *np_play;
-    lv_obj_t *np_cover;
-
-    lv_obj_t *vol_slider;
-    lv_obj_t *loop_val;
-    lv_obj_t *shuffle_val;
-    lv_obj_t *count_val;
+    lv_obj_t *cover_img;
+    lv_obj_t *cover_icon;
+    lv_image_dsc_t cover_dsc;
+    bool cover_valid;
+    uint32_t cover_song;
 
     lv_timer_t *tick;
-    uint32_t last_song;
 } s_m;
+
+/* 封面后台任务 */
+static SemaphoreHandle_t s_cover_sem;
+static SemaphoreHandle_t s_cover_lock;
+static char s_cover_req[512];
+static uint32_t s_cover_req_song;
+static bool s_cover_pending;
+static lv_image_dsc_t s_cover_pending_dsc;
+static uint32_t s_cover_pending_song;
+static bool s_cover_task_started;
+static bool s_cover_active;
+
+/* 列表页 */
+static ui_vlist_t *s_list;
+static lv_obj_t *s_list_status;
+static lv_timer_t *s_list_tick;
+static uint32_t s_list_count;
+
+/* 设置页 */
+static lv_obj_t *s_loop_row;
+static lv_obj_t *s_shuffle_row;
+static lv_obj_t *s_vol_slider;
+static lv_timer_t *s_set_tick;
 
 /* ------------------------------------------------------------------ */
 /* 工具                                                                */
@@ -129,30 +143,48 @@ static void music_boot_task(void *arg)
         music_fail("没有找到 SD 卡");
         goto done;
     }
-
-    /* 播放链路直接走 mp3_player，必须先初始化 I2S/DAC（懒加载入口） */
     if (pod_audio_init() != ESP_OK) {
         ESP_LOGW(TAG, "audio unavailable, browsing only");
     }
 
     bool valid = playlist_store_is_valid();
-    if (valid) {
+    if (!valid) {
+        ESP_LOGW(TAG, "playlist cache: header invalid/missing");
+    } else {
         playlist_store_meta_t meta;
-        valid = playlist_store_get_meta(&meta) &&
-                meta.card_id == sd_card_get_id();
-        if (valid) {
+        if (!playlist_store_get_meta(&meta)) {
+            valid = false;
+            ESP_LOGW(TAG, "playlist cache: meta read failed");
+        } else {
+            const uint64_t card_now = sd_card_get_id();
+            const bool card_ok = (card_now == meta.card_id);
             uint64_t sig = 0;
             uint32_t files = 0;
-            valid = playlist_builder_probe_signature(&sig, &files) == ESP_OK &&
-                    sig == meta.signature && files == meta.file_count;
+            const esp_err_t probe =
+                playlist_builder_probe_signature(&sig, &files);
+            const bool sig_ok = (probe == ESP_OK && sig == meta.signature &&
+                                 files == meta.file_count);
+            valid = card_ok && sig_ok;
+            ESP_LOGI(TAG,
+                     "playlist cache check: card=%s sig=%s "
+                     "(card %llx/%llx, sig %llx/%llx, files %u/%u)",
+                     card_ok ? "ok" : "changed", sig_ok ? "ok" : "changed",
+                     (unsigned long long)card_now,
+                     (unsigned long long)meta.card_id,
+                     (unsigned long long)sig,
+                     (unsigned long long)meta.signature, (unsigned)files,
+                     (unsigned)meta.file_count);
         }
     }
 
-    if (valid && playlist_init() == ESP_OK &&
-        player_controller_init() == ESP_OK) {
-        goto ready;
+    if (valid) {
+        if (playlist_init() == ESP_OK && player_controller_init() == ESP_OK) {
+            ESP_LOGI(TAG, "playlist cache reused (no SD rescan)");
+            goto ready;
+        }
+        ESP_LOGW(TAG, "cache valid but open failed, rebuilding");
     }
-    /* 缓存失效：重建播放列表 */
+
     ESP_LOGI(TAG, "playlist cache invalid, scanning SD...");
     playlist_store_invalidate();
     playlist_build_stats_t stats;
@@ -163,10 +195,6 @@ static void music_boot_task(void *arg)
     if (playlist_init() != ESP_OK) {
         music_fail("读取播放列表失败");
         goto done;
-    }
-    /* 播放链路直接走 mp3_player，必须先初始化 I2S/DAC（懒加载入口） */
-    if (pod_audio_init() != ESP_OK) {
-        ESP_LOGW(TAG, "audio unavailable, browsing only");
     }
     if (player_controller_init() != ESP_OK) {
         music_fail("播放器初始化失败");
@@ -190,9 +218,7 @@ static void music_boot_start(void)
         return;
     }
     s_m.task_running = true;
-    /* ⚠ 探索/写 pldata 会关 cache，栈必须在内部 RAM：
-       用 task_create_psram_stack 会触发
-       esp_cache_freeze_caches_disable_interrupts 断言。 */
+    /* 写 pldata 会关 cache：栈必须在内部 RAM */
     if (xTaskCreatePinnedToCore(music_boot_task, "music_boot", 16384, NULL, 5,
                                 NULL, 1) != pdPASS) {
         s_m.task_running = false;
@@ -201,78 +227,143 @@ static void music_boot_start(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* 列表绑定                                                            */
+/* 封面                                                                */
 /* ------------------------------------------------------------------ */
 
-static void song_bind(lv_obj_t *row, uint32_t idx, void *ctx)
+static void cover_task(void *arg)
 {
-    (void)ctx;
-    const playlist_song_entry_t *s = playlist_song_at(idx);
-    if (s == NULL) {
-        ui_vlist_set_text(row, "--", NULL);
-        return;
+    (void)arg;
+    for (;;) {
+        xSemaphoreTake(s_cover_sem, portMAX_DELAY);
+        char path[512];
+        uint32_t song = 0;
+        xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+        snprintf(path, sizeof(path), "%s", s_cover_req);
+        song = s_cover_req_song;
+        xSemaphoreGive(s_cover_lock);
+
+        uint8_t *jpeg = NULL;
+        uint32_t len = 0;
+        lv_image_dsc_t img;
+        memset(&img, 0, sizeof(img));
+        if (cover_art_find(path, &jpeg, &len) == ESP_OK) {
+            if (cover_jpeg_decode(jpeg, len, &img) != ESP_OK) {
+                memset(&img, 0, sizeof(img));
+            }
+            cover_art_free(jpeg);
+        }
+
+        xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+        if (!s_cover_active) {
+            xSemaphoreGive(s_cover_lock);
+            cover_jpeg_free(&img);
+            continue;
+        }
+        if (s_cover_pending) {
+            cover_jpeg_free(&s_cover_pending_dsc);
+        }
+        s_cover_pending_dsc = img;
+        s_cover_pending_song = song;
+        s_cover_pending = true;
+        xSemaphoreGive(s_cover_lock);
     }
-    char title[192];
-    strip_ext(playlist_get_string(s->name_str), title, sizeof(title));
-    const char *parent = playlist_get_string(s->path_str);
-    ui_vlist_set_text(row, title, (parent != NULL && parent[0] != '\0')
-                                      ? parent
-                                      : "根目录");
 }
 
-static void song_click(uint32_t idx, void *ctx)
+static void cover_task_ensure(void)
 {
-    (void)ctx;
-    if (!player_controller_is_ready()) {
+    if (s_cover_task_started) return;
+    if (s_cover_sem == NULL) {
+        s_cover_sem = xSemaphoreCreateBinary();
+        s_cover_lock = xSemaphoreCreateMutex();
+    }
+    if (s_cover_sem == NULL || s_cover_lock == NULL) return;
+    if (task_create_psram_stack(cover_task, "cover_load", 12 * 1024, NULL, 1,
+                                NULL, 1) != pdPASS) {
+        ESP_LOGW(TAG, "cover task create failed");
         return;
     }
-    player_controller_play_song(idx);
-    if (s_m.tv != NULL) {
-        lv_tabview_set_active(s_m.tv, 1, LV_ANIM_ON);
+    s_cover_task_started = true;
+}
+
+static void cover_request(const char *path, uint32_t song)
+{
+    if (!s_cover_task_started || !s_cover_active || path == NULL ||
+        path[0] == '\0') return;
+    xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+    snprintf(s_cover_req, sizeof(s_cover_req), "%s", path);
+    s_cover_req_song = song;
+    xSemaphoreGive(s_cover_lock);
+    xSemaphoreGive(s_cover_sem);
+}
+
+static void cover_apply_pending(uint32_t song)
+{
+    if (s_cover_lock == NULL) return;
+    lv_image_dsc_t img;
+    uint32_t psong = 0;
+    xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+    if (!s_cover_pending) {
+        xSemaphoreGive(s_cover_lock);
+        return;
+    }
+    img = s_cover_pending_dsc;
+    psong = s_cover_pending_song;
+    memset(&s_cover_pending_dsc, 0, sizeof(s_cover_pending_dsc));
+    s_cover_pending = false;
+    xSemaphoreGive(s_cover_lock);
+
+    if (psong != song || s_m.cover_img == NULL) {
+        cover_jpeg_free(&img);
+        return;
+    }
+    if (s_m.cover_valid) {
+        cover_jpeg_free(&s_m.cover_dsc);
+    }
+    s_m.cover_dsc = img;
+    s_m.cover_valid = (img.data != NULL);
+    if (s_m.cover_valid) {
+        lv_image_set_src(s_m.cover_img, &s_m.cover_dsc);
+        lv_obj_clear_flag(s_m.cover_img, LV_OBJ_FLAG_HIDDEN);
+        if (s_m.cover_icon != NULL) {
+            lv_obj_add_flag(s_m.cover_icon, LV_OBJ_FLAG_HIDDEN);
+        }
+    } else {
+        lv_obj_add_flag(s_m.cover_img, LV_OBJ_FLAG_HIDDEN);
+        if (s_m.cover_icon != NULL) {
+            lv_obj_clear_flag(s_m.cover_icon, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 }
 
 /* ------------------------------------------------------------------ */
-/* 正在播放                                                            */
+/* 主页面                                                              */
 /* ------------------------------------------------------------------ */
 
 static void play_pause_cb(lv_event_t *e)
 {
-    if (ui_gesture_did_drag()) return;
     (void)e;
     player_controller_toggle();
 }
 
 static void prev_cb(lv_event_t *e)
 {
-    if (ui_gesture_did_drag()) return;
     (void)e;
     player_controller_prev();
 }
 
 static void next_cb(lv_event_t *e)
 {
-    if (ui_gesture_did_drag()) return;
     (void)e;
     player_controller_next();
 }
 
-static void volume_cb(lv_event_t *e)
-{
-    const int32_t v = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
-    pod_audio_set_volume((uint8_t)v);
-    ui_status_bar_flash_volume((uint8_t)v);
-}
-
-static lv_obj_t *npc_button(lv_obj_t *parent, const char *symbol,
-                            lv_event_cb_t cb, int32_t dia)
+static lv_obj_t *hero_button(lv_obj_t *parent, const char *symbol,
+                             lv_event_cb_t cb, int32_t dia)
 {
     lv_obj_t *btn = lv_button_create(parent);
     lv_obj_set_size(btn, dia, dia);
     lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COLOR_SURFACE), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COLOR_SURFACE_2),
-                              LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COLOR_SURFACE_2), 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
 
@@ -287,47 +378,52 @@ static lv_obj_t *npc_button(lv_obj_t *parent, const char *symbol,
     return btn;
 }
 
-static void build_now_playing(lv_obj_t *tab)
+static void build_hero(lv_obj_t *parent)
 {
-    lv_obj_t *cover = lv_obj_create(tab);
+    lv_obj_t *card = ui_card(parent, 428, 360);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_all(card, 12, 0);
+    lv_obj_set_style_pad_row(card, 4, 0);
+
+    lv_obj_t *cover = lv_obj_create(card);
     lv_obj_remove_flag(cover, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(cover, 220, 220);
-    lv_obj_align(cover, LV_ALIGN_TOP_MID, 0, 8);
-    lv_obj_set_style_radius(cover, 32, 0);
-    lv_obj_set_style_bg_color(cover, lv_color_hex(0x1C1C1E), 0);
-    lv_obj_set_style_bg_grad_color(cover, lv_color_hex(0x3A1C4A), 0);
-    lv_obj_set_style_bg_grad_dir(cover, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_size(cover, 140, 140);
+    lv_obj_set_style_radius(cover, 24, 0);
+    lv_obj_set_style_bg_color(cover, lv_color_hex(0x1A1A1A), 0);
     lv_obj_set_style_bg_opa(cover, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(cover, 0, 0);
-    lv_obj_t *ic = lv_label_create(cover);
-    lv_label_set_text(ic, LV_SYMBOL_AUDIO);
-    lv_obj_set_style_text_font(ic, &lv_font_montserrat_48, 0);
-    lv_obj_set_style_text_color(ic, lv_color_hex(UI_COLOR_TEXT_2), 0);
-    lv_obj_center(ic);
-    s_m.np_cover = cover;
+    s_m.cover_icon = lv_label_create(cover);
+    lv_label_set_text(s_m.cover_icon, LV_SYMBOL_AUDIO);
+    lv_obj_set_style_text_font(s_m.cover_icon, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(s_m.cover_icon,
+                                lv_color_hex(UI_COLOR_TEXT_2), 0);
+    lv_obj_center(s_m.cover_icon);
 
-    s_m.np_title = ui_label(tab, "未在播放", ui_font_body(), UI_COLOR_TEXT);
-    lv_obj_set_width(s_m.np_title, 400);
+    s_m.cover_img = lv_image_create(cover);
+    lv_obj_set_size(s_m.cover_img, 140, 140);
+    lv_image_set_inner_align(s_m.cover_img, LV_IMAGE_ALIGN_COVER);
+    lv_obj_remove_flag(s_m.cover_img, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(s_m.cover_img);
+    lv_obj_add_flag(s_m.cover_img, LV_OBJ_FLAG_HIDDEN);
+    s_m.cover_valid = false;
+    memset(&s_m.cover_dsc, 0, sizeof(s_m.cover_dsc));
+    s_m.cover_song = UINT32_MAX;
+
+    s_m.np_title = ui_label(card, "未在播放", ui_font_body(), UI_COLOR_TEXT);
+    lv_obj_set_width(s_m.np_title, 380);
     lv_obj_set_style_text_align(s_m.np_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_m.np_title, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_obj_align(s_m.np_title, LV_ALIGN_TOP_MID, 0, 238);
 
-    s_m.np_sub = ui_label(tab, "插入 TF 卡后打开音乐", ui_font_caption(),
-                          UI_COLOR_TEXT_2);
-    lv_obj_set_width(s_m.np_sub, 400);
+    s_m.np_sub = ui_label(card, "进入音乐 → 下滑选择音乐列表",
+                          ui_font_caption(), UI_COLOR_TEXT_2);
+    lv_obj_set_width(s_m.np_sub, 380);
     lv_obj_set_style_text_align(s_m.np_sub, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_m.np_sub, LV_LABEL_LONG_CLIP);
-    lv_obj_align(s_m.np_sub, LV_ALIGN_TOP_MID, 0, 272);
 
-    lv_font_t *content = ui_font_content();
-    if (content != NULL) {
-        lv_obj_set_style_text_font(s_m.np_title, content, 0);
-        lv_obj_set_style_text_font(s_m.np_sub, content, 0);
-    }
-
-    s_m.np_bar = lv_bar_create(tab);
-    lv_obj_set_size(s_m.np_bar, 380, 8);
-    lv_obj_align(s_m.np_bar, LV_ALIGN_TOP_MID, 0, 306);
+    s_m.np_bar = lv_bar_create(card);
+    lv_obj_set_size(s_m.np_bar, 360, 8);
     lv_bar_set_range(s_m.np_bar, 0, 1);
     lv_bar_set_value(s_m.np_bar, 0, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(s_m.np_bar, lv_color_hex(UI_COLOR_SURFACE_2),
@@ -335,208 +431,71 @@ static void build_now_playing(lv_obj_t *tab)
     lv_obj_set_style_bg_color(s_m.np_bar, lv_color_hex(UI_COLOR_ACCENT),
                               LV_PART_INDICATOR);
 
-    s_m.np_time = ui_label(tab, "00:00 / 00:00", ui_font_caption(),
+    s_m.np_time = ui_label(card, "00:00 / 00:00", ui_font_caption(),
                            UI_COLOR_TEXT_2);
-    lv_obj_align(s_m.np_time, LV_ALIGN_TOP_MID, 0, 320);
 
-    lv_obj_t *ctrl = lv_obj_create(tab);
+    lv_obj_t *ctrl = lv_obj_create(card);
     lv_obj_remove_flag(ctrl, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(ctrl, 380, 84);
-    lv_obj_align(ctrl, LV_ALIGN_TOP_MID, 0, 352);
+    lv_obj_set_size(ctrl, 340, 56);
     lv_obj_set_style_bg_opa(ctrl, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(ctrl, 0, 0);
     lv_obj_set_style_pad_all(ctrl, 0, 0);
     lv_obj_set_flex_flow(ctrl, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(ctrl, LV_FLEX_ALIGN_SPACE_EVENLY,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    hero_button(ctrl, LV_SYMBOL_PREV, prev_cb, 52);
+    hero_button(ctrl, LV_SYMBOL_PLAY, play_pause_cb, 60);
+    hero_button(ctrl, LV_SYMBOL_NEXT, next_cb, 52);
 
-    npc_button(ctrl, LV_SYMBOL_PREV, prev_cb, 64);
-    npc_button(ctrl, LV_SYMBOL_PLAY, play_pause_cb, 76);
-    npc_button(ctrl, LV_SYMBOL_NEXT, next_cb, 64);
-
-    s_m.vol_slider = ui_slider(tab, 380, POD_AUDIO_VOLUME_MIN,
-                               POD_AUDIO_VOLUME_MAX, pod_audio_volume(),
-                               volume_cb);
-    lv_obj_align(s_m.vol_slider, LV_ALIGN_TOP_MID, 0, 440);
+    s_m.status = ui_label(card, "正在准备…", ui_font_caption(),
+                          UI_COLOR_TEXT_2);
 }
 
-/* ------------------------------------------------------------------ */
-/* 设置                                                                */
-/* ------------------------------------------------------------------ */
-
-static void loop_row_cb(lv_event_t *e)
+static void open_list_cb(lv_event_t *e)
 {
-    if (ui_gesture_did_drag()) return;
-    player_loop_mode_t m = player_controller_get_loop_mode();
-    m = (player_loop_mode_t)((m + 1) % 3);
-    player_controller_set_loop_mode(m);
-    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
-    lv_obj_t *val = lv_obj_get_child(row, 1);
-    if (val != NULL) lv_label_set_text(val, loop_name(m));
+    (void)e;
+    extern const ui_page_desc_t music_list_page_desc;
+    ui_page_open(&music_list_page_desc, NULL);
 }
 
-static void shuffle_row_cb(lv_event_t *e)
+static void open_settings_cb(lv_event_t *e)
 {
-    if (ui_gesture_did_drag()) return;
-    const bool on = !player_controller_get_shuffle();
-    player_controller_set_shuffle(on);
-    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
-    lv_obj_t *val = lv_obj_get_child(row, 1);
-    if (val != NULL) lv_label_set_text(val, on ? "开" : "关");
+    (void)e;
+    extern const ui_page_desc_t music_settings_page_desc;
+    ui_page_open(&music_settings_page_desc, NULL);
 }
+
+static void music_rescan(void);
 
 static void rescan_row_cb(lv_event_t *e)
 {
-    if (ui_gesture_did_drag()) return;
     (void)e;
-    if (s_m.task_running) {
-        ui_toast_show("正在扫描，请稍候");
-        return;
-    }
-    if (player_controller_is_ready()) {
-        player_controller_deinit();
-    }
-    playlist_deinit();
-    playlist_store_invalidate();
-    s_m.state = M_IDLE;
-    s_m.song_count = 0;
-    s_m.list_count = 0;
-    music_boot_start();
-    ui_toast_show("正在重新扫描曲库…");
+    music_rescan();
 }
 
-static lv_obj_t *settings_row(lv_obj_t *list, const char *title,
-                              const char *value, lv_event_cb_t cb,
-                              lv_obj_t **val_out)
-{
-    lv_obj_t *row = ui_row(list, cb);
-    ui_label(row, title, ui_font_body(), UI_COLOR_TEXT);
-    lv_obj_t *val = ui_label(row, value, ui_font_caption(), UI_COLOR_TEXT_2);
-    if (val_out != NULL) {
-        *val_out = val;
-    }
-    return row;
-}
-
-static void build_settings(lv_obj_t *tab)
-{
-    lv_obj_t *list = lv_obj_create(tab);
-    lv_obj_remove_flag(list, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(list, 428, 460);
-    lv_obj_set_pos(list, 0, 0);
-    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(list, 0, 0);
-    lv_obj_set_style_radius(list, 0, 0);
-    lv_obj_set_style_pad_all(list, 8, 0);
-    lv_obj_set_style_pad_row(list, 10, 0);
-    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
-
-    settings_row(list, "循环模式",
-                 player_controller_is_ready()
-                     ? loop_name(player_controller_get_loop_mode())
-                     : "全部循环",
-                 loop_row_cb, &s_m.loop_val);
-    settings_row(list, "随机播放",
-                 player_controller_is_ready() &&
-                         player_controller_get_shuffle()
-                     ? "开"
-                     : "关",
-                 shuffle_row_cb, &s_m.shuffle_val);
-    settings_row(list, "曲库", "-- 首", NULL, &s_m.count_val);
-
-    lv_obj_t *vol_row = ui_row(list, NULL);
-    ui_label(vol_row, "音量", ui_font_body(), UI_COLOR_TEXT);
-    s_m.vol_slider = ui_slider(vol_row, 240, POD_AUDIO_VOLUME_MIN,
-                               POD_AUDIO_VOLUME_MAX, pod_audio_volume(),
-                               volume_cb);
-    lv_obj_set_size(vol_row, LV_PCT(100), 64);
-
-    settings_row(list, "重新扫描曲库", "点击执行", rescan_row_cb, NULL);
-}
-
-/* ------------------------------------------------------------------ */
-/* 曲库页                                                              */
-/* ------------------------------------------------------------------ */
-
-static void build_library(lv_obj_t *tab)
-{
-    s_m.status = ui_label(tab, "正在准备…", ui_font_caption(), UI_COLOR_TEXT_2);
-    lv_obj_set_width(s_m.status, 440);
-    lv_obj_set_style_text_align(s_m.status, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_m.status, LV_ALIGN_TOP_MID, 0, 8);
-
-    uint32_t initial = (s_m.state == M_READY) ? s_m.song_count : 0;
-
-    lv_obj_t *host = lv_obj_create(tab);
-    lv_obj_remove_flag(host, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(host, 460, 460 - STATUS_H);
-    lv_obj_set_pos(host, 0, STATUS_H);
-    lv_obj_set_style_bg_opa(host, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(host, 0, 0);
-    lv_obj_set_style_radius(host, 0, 0);
-    lv_obj_set_style_pad_all(host, 0, 0);
-
-    s_m.list = ui_vlist_create(host, 460, 460 - STATUS_H, ROW_H, initial,
-                               song_bind, song_click, NULL);
-    /* 歌曲名/目录名可能含预烘焙字符集之外的假名/韩文：只用动态内容字体 */
-    lv_font_t *content = ui_font_content();
-    if (s_m.list != NULL && content != NULL) {
-        ui_vlist_set_text_font(s_m.list, content);
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/* 定时刷新                                                            */
-/* ------------------------------------------------------------------ */
-
-static void tick_cb(lv_timer_t *t)
+static void main_tick_cb(lv_timer_t *t)
 {
     (void)t;
-
     if (s_m.status != NULL) {
         char buf[96];
         switch (s_m.state) {
         case M_SCANNING:
             snprintf(buf, sizeof(buf), "正在扫描曲库：%u 首…",
                      (unsigned)s_m.scan_count);
-            lv_label_set_text(s_m.status, buf);
             break;
         case M_ERROR:
-            lv_label_set_text(s_m.status, s_m.err);
-            lv_obj_set_style_text_color(s_m.status,
-                                        lv_color_hex(UI_COLOR_DANGER), 0);
-            break;
-        case M_READY:
-            if (s_m.list_count != s_m.song_count) {
-                s_m.list_count = s_m.song_count;
-                if (s_m.list != NULL) {
-                    ui_vlist_set_count(s_m.list, s_m.song_count);
-                }
-                if (s_m.count_val != NULL) {
-                    snprintf(buf, sizeof(buf), "%u 首",
-                             (unsigned)s_m.song_count);
-                    lv_label_set_text(s_m.count_val, buf);
-                }
-            }
-            if (s_m.song_count == 0) {
-                lv_label_set_text(s_m.status, "TF 卡里没有找到音乐");
-            } else {
-                snprintf(buf, sizeof(buf), "曲库：%u 首", (unsigned)s_m.song_count);
-                lv_label_set_text(s_m.status, buf);
-                lv_obj_set_style_text_color(s_m.status,
-                                            lv_color_hex(UI_COLOR_TEXT_2), 0);
-            }
+            snprintf(buf, sizeof(buf), "%s", s_m.err);
             break;
         default:
-            lv_label_set_text(s_m.status, "正在准备…");
+            snprintf(buf, sizeof(buf), "曲库 %u 首",
+                     (unsigned)s_m.song_count);
             break;
         }
+        lv_label_set_text(s_m.status, buf);
     }
-
     if (s_m.state == M_IDLE && !s_m.task_running) {
         music_boot_start();
     }
-
     if (!player_controller_is_ready()) {
         return;
     }
@@ -544,37 +503,26 @@ static void tick_cb(lv_timer_t *t)
     player_event_t ev;
     if (player_controller_take_event(&ev)) {
         switch (ev.type) {
-        case PLAYER_EVENT_FILE_MISSING:
-            ui_toast_show("歌曲文件不存在");
-            break;
-        case PLAYER_EVENT_DATA_CORRUPT:
-            ui_toast_show("歌曲数据损坏，已跳过");
-            break;
-        case PLAYER_EVENT_FORMAT_UNSUPPORTED:
-            ui_toast_show("不支持的音频格式");
-            break;
-        case PLAYER_EVENT_TOO_MANY_BAD:
-            ui_toast_show("连续多首无法播放，请检查 TF 卡");
-            break;
-        default:
-            break;
+        case PLAYER_EVENT_FILE_MISSING: ui_toast_show("歌曲文件不存在"); break;
+        case PLAYER_EVENT_DATA_CORRUPT: ui_toast_show("歌曲数据损坏，已跳过"); break;
+        case PLAYER_EVENT_FORMAT_UNSUPPORTED: ui_toast_show("不支持的音频格式"); break;
+        case PLAYER_EVENT_TOO_MANY_BAD: ui_toast_show("多首无法播放，请检查 TF 卡"); break;
+        default: break;
         }
     }
 
     player_controller_status_t st;
     player_controller_get_status(&st);
-
     if (!st.has_song) {
         return;
     }
-
     if (s_m.np_title != NULL) {
-        const char *title = (st.title[0] != '\0') ? st.title : st.song_name;
-        lv_label_set_text(s_m.np_title, title);
+        lv_label_set_text(s_m.np_title,
+                          st.title[0] ? st.title : st.song_name);
     }
     if (s_m.np_sub != NULL) {
         lv_label_set_text(s_m.np_sub,
-                          (st.subtitle[0] != '\0') ? st.subtitle : st.dir_name);
+                          st.subtitle[0] ? st.subtitle : st.dir_name);
     }
     if (s_m.np_time != NULL) {
         char a[16], b[16], buf[40];
@@ -584,7 +532,7 @@ static void tick_cb(lv_timer_t *t)
         lv_label_set_text(s_m.np_time, buf);
     }
     if (s_m.np_bar != NULL) {
-        const int32_t dur = (st.duration_s > 0) ? (int32_t)st.duration_s : 1;
+        const int32_t dur = st.duration_s > 0 ? (int32_t)st.duration_s : 1;
         lv_bar_set_range(s_m.np_bar, 0, dur);
         lv_bar_set_value(s_m.np_bar, (int32_t)st.position_s, LV_ANIM_OFF);
     }
@@ -593,88 +541,95 @@ static void tick_cb(lv_timer_t *t)
                           st.playing == MP3_STATE_PLAYING ? LV_SYMBOL_PAUSE
                                                           : LV_SYMBOL_PLAY);
     }
-    if (st.cur_global != s_m.last_song) {
-        s_m.last_song = st.cur_global;
+    if (st.cur_global != s_m.cover_song) {
+        s_m.cover_song = st.cur_global;
+        cover_request(player_controller_get_current_path(), st.cur_global);
     }
-    if (s_m.vol_slider != NULL) {
-        lv_slider_set_value(s_m.vol_slider, pod_audio_volume(), LV_ANIM_OFF);
-    }
+    cover_apply_pending(st.cur_global);
 }
-
-/* ------------------------------------------------------------------ */
-/* 页面装配                                                            */
-/* ------------------------------------------------------------------ */
 
 static void music_build(ui_page_t *page, void *arg)
 {
     (void)arg;
-    lv_obj_t *root = ui_page_content(page);
+    lv_obj_t *parent = ui_page_content(page);
 
-    /* 先起扫描任务再建控件：此时内部 RAM 最大连续块最充裕 */
     if (s_m.state == M_IDLE) {
         music_boot_start();
     }
+    s_cover_active = true;
+    cover_task_ensure();
 
-    lv_obj_t *tv = lv_tabview_create(root);
-    lv_obj_set_size(tv, UI_SCREEN_W, UI_SCREEN_H);
-    lv_tabview_set_tab_bar_position(tv, LV_DIR_TOP);
-    lv_tabview_set_tab_bar_size(tv, HEADER_H);
+    lv_obj_t *scroll = lv_obj_create(parent);
+    lv_obj_set_size(scroll, UI_SCREEN_W, UI_SCREEN_H - UI_HEADER_H);
+    lv_obj_set_pos(scroll, 0, 0);
+    lv_obj_set_style_bg_opa(scroll, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(scroll, 0, 0);
+    lv_obj_set_style_radius(scroll, 0, 0);
+    lv_obj_set_style_pad_left(scroll, 16, 0);
+    lv_obj_set_style_pad_right(scroll, 16, 0);
+    lv_obj_set_style_pad_top(scroll, 2, 0);
+    lv_obj_set_style_pad_bottom(scroll, 16, 0);
+    lv_obj_set_style_pad_row(scroll, 12, 0);
+    lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(scroll, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_bg_color(scroll, lv_color_hex(0x333333), LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(scroll, 2, LV_PART_SCROLLBAR);
+    lv_obj_set_style_width(scroll, 4, LV_PART_SCROLLBAR);
+    lv_obj_set_flex_flow(scroll, LV_FLEX_FLOW_COLUMN);
 
-    lv_obj_t *btns = lv_tabview_get_tab_btns(tv);
-    lv_obj_set_style_bg_color(btns, lv_color_hex(UI_COLOR_BG), 0);
-    lv_obj_set_style_bg_opa(btns, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(btns, 0, 0);
-    lv_obj_set_style_text_font(btns, ui_font_caption(), LV_PART_ITEMS);
-    lv_obj_set_style_text_color(btns, lv_color_hex(UI_COLOR_TEXT_2),
-                                LV_PART_ITEMS);
-    lv_obj_set_style_text_color(btns, lv_color_hex(UI_COLOR_TEXT),
-                                LV_PART_ITEMS | LV_STATE_CHECKED);
-    lv_obj_set_style_bg_color(btns, lv_color_hex(UI_COLOR_SURFACE),
-                              LV_PART_ITEMS | LV_STATE_CHECKED);
-
-    lv_obj_t *tab_lib = lv_tabview_add_tab(tv, "曲库");
-    lv_obj_t *tab_np = lv_tabview_add_tab(tv, "正在播放");
-    lv_obj_t *tab_set = lv_tabview_add_tab(tv, "设置");
-    lv_obj_t *tabs[3] = { tab_lib, tab_np, tab_set };
-    for (int i = 0; i < 3; i++) {
-        lv_obj_set_style_pad_all(tabs[i], 0, 0);
-        lv_obj_set_style_bg_opa(tabs[i], LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(tabs[i], 0, 0);
-    }
-
-    s_m.tv = tv;
     s_m.status = NULL;
-    s_m.list = NULL;
     s_m.np_title = NULL;
     s_m.np_sub = NULL;
     s_m.np_time = NULL;
     s_m.np_bar = NULL;
     s_m.np_play = NULL;
-    s_m.vol_slider = NULL;
-    s_m.loop_val = NULL;
-    s_m.shuffle_val = NULL;
-    s_m.count_val = NULL;
+    s_m.cover_img = NULL;
+    s_m.cover_icon = NULL;
+    s_m.cover_valid = false;
+    s_m.cover_song = UINT32_MAX;
 
-    build_library(tab_lib);
-    build_now_playing(tab_np);
-    build_settings(tab_set);
-    lv_tabview_set_active(tv, 0, LV_ANIM_OFF);
+    build_hero(scroll);
+    ui_menu_row(scroll, LV_SYMBOL_AUDIO, 0xEC4899, 0x8B5CF6, "音乐列表",
+                open_list_cb);
+    ui_menu_row(scroll, LV_SYMBOL_SETTINGS, 0x0EA5E9, 0x06B6D4, "播放设置",
+                open_settings_cb);
+    ui_menu_row(scroll, LV_SYMBOL_REFRESH, 0xF59E0B, 0xEF4444, "重新扫描曲库",
+                rescan_row_cb);
 
-    if (s_m.tick != NULL) {
-        lv_timer_delete(s_m.tick);
-    }
-    s_m.tick = lv_timer_create(tick_cb, 500, NULL);
-
+    if (s_m.tick != NULL) lv_timer_delete(s_m.tick);
+    s_m.tick = lv_timer_create(main_tick_cb, 500, NULL);
+    main_tick_cb(NULL);
     ESP_LOGI(TAG, "music page built (state=%d)", (int)s_m.state);
 }
 
 static void music_exit(ui_page_t *page)
 {
     (void)page;
+    s_cover_active = false;
     if (s_m.tick != NULL) {
         lv_timer_delete(s_m.tick);
         s_m.tick = NULL;
     }
+    if (s_m.cover_valid) {
+        cover_jpeg_free(&s_m.cover_dsc);
+        s_m.cover_valid = false;
+    }
+    if (s_cover_lock != NULL) {
+        xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+        if (s_cover_pending) {
+            cover_jpeg_free(&s_cover_pending_dsc);
+            s_cover_pending = false;
+        }
+        xSemaphoreGive(s_cover_lock);
+    }
+    s_m.status = NULL;
+    s_m.np_title = NULL;
+    s_m.np_sub = NULL;
+    s_m.np_time = NULL;
+    s_m.np_bar = NULL;
+    s_m.np_play = NULL;
+    s_m.cover_img = NULL;
+    s_m.cover_icon = NULL;
 }
 
 const ui_page_desc_t app_music_page_desc = {
@@ -683,3 +638,230 @@ const ui_page_desc_t app_music_page_desc = {
     .build = music_build,
     .on_exit = music_exit,
 };
+
+/* ------------------------------------------------------------------ */
+/* 音乐列表页                                                          */
+/* ------------------------------------------------------------------ */
+
+static void list_bind(lv_obj_t *row, uint32_t idx, void *ctx)
+{
+    (void)ctx;
+    const playlist_song_entry_t *s = playlist_song_at(idx);
+    if (s == NULL) {
+        ui_vlist_set_text(row, "--", NULL);
+        return;
+    }
+    char title[192];
+    strip_ext(playlist_get_string(s->name_str), title, sizeof(title));
+    const char *parent = playlist_get_string(s->path_str);
+    ui_vlist_set_text(row, title,
+                      (parent != NULL && parent[0] != '\0') ? parent
+                                                           : "根目录");
+}
+
+static void list_click(uint32_t idx, void *ctx)
+{
+    (void)ctx;
+    if (!player_controller_is_ready()) return;
+    player_controller_play_song(idx);
+}
+
+static void list_tick_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (s_list_status != NULL) {
+        char buf[64];
+        if (s_m.state == M_SCANNING) {
+            snprintf(buf, sizeof(buf), "正在扫描曲库：%u 首…",
+                     (unsigned)s_m.scan_count);
+        } else if (s_m.state == M_ERROR) {
+            snprintf(buf, sizeof(buf), "%s", s_m.err);
+        } else {
+            snprintf(buf, sizeof(buf), "曲库：%u 首",
+                     (unsigned)s_m.song_count);
+        }
+        lv_label_set_text(s_list_status, buf);
+    }
+    if (s_list != NULL && s_m.state == M_READY &&
+        s_list_count != s_m.song_count) {
+        s_list_count = s_m.song_count;
+        ui_vlist_set_count(s_list, s_list_count);
+    }
+}
+
+static void music_list_build(ui_page_t *page, void *arg)
+{
+    (void)arg;
+    lv_obj_t *parent = ui_page_content(page);
+
+    s_list_status = ui_label(parent, "曲库：--", ui_font_caption(),
+                             UI_COLOR_TEXT_2);
+    lv_obj_set_width(s_list_status, 440);
+    lv_obj_set_style_text_align(s_list_status, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_list_status, LV_ALIGN_TOP_MID, 0, 0);
+
+    lv_obj_t *host = lv_obj_create(parent);
+    lv_obj_remove_flag(host, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(host, UI_SCREEN_W, UI_SCREEN_H - UI_HEADER_H - 24);
+    lv_obj_set_pos(host, 0, 24);
+    lv_obj_set_style_bg_opa(host, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(host, 0, 0);
+    lv_obj_set_style_radius(host, 0, 0);
+    lv_obj_set_style_pad_all(host, 0, 0);
+
+    s_list_count = (s_m.state == M_READY) ? s_m.song_count : 0;
+    s_list = ui_vlist_create(host, UI_SCREEN_W,
+                             UI_SCREEN_H - UI_HEADER_H - 24, ROW_H,
+                             s_list_count, list_bind, list_click, NULL);
+    if (s_list != NULL) {
+        ui_vlist_set_text_font(s_list, ui_font_content());
+    }
+    if (s_list_tick != NULL) lv_timer_delete(s_list_tick);
+    s_list_tick = lv_timer_create(list_tick_cb, 500, NULL);
+    list_tick_cb(NULL);
+}
+
+static void music_list_exit(ui_page_t *page)
+{
+    (void)page;
+    if (s_list_tick != NULL) {
+        lv_timer_delete(s_list_tick);
+        s_list_tick = NULL;
+    }
+    s_list = NULL;
+    s_list_status = NULL;
+    s_list_count = 0;
+}
+
+const ui_page_desc_t music_list_page_desc = {
+    .id = "music_list",
+    .title = "音乐列表",
+    .build = music_list_build,
+    .on_exit = music_list_exit,
+};
+
+/* ------------------------------------------------------------------ */
+/* 播放设置页                                                          */
+/* ------------------------------------------------------------------ */
+
+static void settings_volume_cb(lv_event_t *e)
+{
+    const int32_t v = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    pod_audio_set_volume((uint8_t)v);
+    ui_status_bar_flash_volume((uint8_t)v);
+}
+
+static void set_loop_row_cb(lv_event_t *e)
+{
+    player_loop_mode_t m = player_controller_get_loop_mode();
+    m = (player_loop_mode_t)((m + 1) % 3);
+    player_controller_set_loop_mode(m);
+    ui_config_row_set_value((lv_obj_t *)lv_event_get_target(e), loop_name(m));
+}
+
+static void set_shuffle_row_cb(lv_event_t *e)
+{
+    const bool on = !player_controller_get_shuffle();
+    player_controller_set_shuffle(on);
+    ui_config_row_set_value((lv_obj_t *)lv_event_get_target(e),
+                            on ? "开启" : "关闭");
+}
+
+static void set_tick_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (s_loop_row != NULL && player_controller_is_ready()) {
+        ui_config_row_set_value(s_loop_row,
+                                loop_name(player_controller_get_loop_mode()));
+    }
+    if (s_shuffle_row != NULL && player_controller_is_ready()) {
+        ui_config_row_set_value(s_shuffle_row,
+                                player_controller_get_shuffle() ? "开启"
+                                                                : "关闭");
+    }
+    if (s_vol_slider != NULL &&
+        !lv_obj_has_state(s_vol_slider, LV_STATE_PRESSED)) {
+        lv_slider_set_value(s_vol_slider, pod_audio_volume(), LV_ANIM_OFF);
+    }
+}
+
+static void music_settings_build(ui_page_t *page, void *arg)
+{
+    (void)arg;
+    lv_obj_t *parent = ui_page_content(page);
+
+    lv_obj_t *list = lv_obj_create(parent);
+    lv_obj_set_size(list, UI_SCREEN_W, UI_SCREEN_H - UI_HEADER_H);
+    lv_obj_set_pos(list, 0, 0);
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_style_radius(list, 0, 0);
+    lv_obj_set_style_pad_left(list, 16, 0);
+    lv_obj_set_style_pad_right(list, 16, 0);
+    lv_obj_set_style_pad_top(list, 4, 0);
+    lv_obj_set_style_pad_row(list, UI_ROW_GAP, 0);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+
+    s_loop_row = ui_config_row(list, "循环模式",
+                               player_controller_is_ready()
+                                   ? loop_name(player_controller_get_loop_mode())
+                                   : "列表循环",
+                               set_loop_row_cb);
+    s_shuffle_row = ui_config_row(list, "随机播放",
+                                  player_controller_is_ready() &&
+                                          player_controller_get_shuffle()
+                                      ? "开启"
+                                      : "关闭",
+                                  set_shuffle_row_cb);
+
+    ui_section_label(list, "音量");
+    s_vol_slider = ui_slider(list, 428, POD_AUDIO_VOLUME_MIN,
+                             POD_AUDIO_VOLUME_MAX, pod_audio_volume(),
+                             settings_volume_cb);
+
+    ui_menu_row(list, LV_SYMBOL_REFRESH, 0xF59E0B, 0xEF4444, "重新扫描曲库",
+                rescan_row_cb);
+
+    if (s_set_tick != NULL) lv_timer_delete(s_set_tick);
+    s_set_tick = lv_timer_create(set_tick_cb, 1000, NULL);
+    set_tick_cb(NULL);
+}
+
+static void music_settings_exit(ui_page_t *page)
+{
+    (void)page;
+    if (s_set_tick != NULL) {
+        lv_timer_delete(s_set_tick);
+        s_set_tick = NULL;
+    }
+    s_loop_row = NULL;
+    s_shuffle_row = NULL;
+    s_vol_slider = NULL;
+}
+
+const ui_page_desc_t music_settings_page_desc = {
+    .id = "music_settings",
+    .title = "播放设置",
+    .build = music_settings_build,
+    .on_exit = music_settings_exit,
+};
+
+/* ------------------------------------------------------------------ */
+/* 重新扫描                                                            */
+/* ------------------------------------------------------------------ */
+
+static void music_rescan(void)
+{
+    if (s_m.task_running || s_m.state == M_SCANNING) {
+        ui_toast_show("正在扫描，请稍候");
+        return;
+    }
+    if (player_controller_is_ready()) player_controller_deinit();
+    playlist_deinit();
+    playlist_store_invalidate();
+    s_m.state = M_IDLE;
+    s_m.song_count = 0;
+    music_boot_start();
+    ui_toast_show("正在重新扫描曲库…");
+}

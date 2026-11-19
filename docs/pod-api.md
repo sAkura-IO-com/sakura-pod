@@ -37,6 +37,26 @@ esp_err_t pod_power_off(void);                   // 软件关机（先自行停�
 
 AXP2101 在 I2C0（0x34），电量 = E-Gauge 与电压 OCV 融合，充电阶段来自 0x01。
 
+电源/息屏相关：
+
+```c
+void      pod_power_screen_off(void);            // 息屏（挂起 LVGL + 80MHz）
+void      pod_power_screen_on(void);             // 亮屏（恢复显示 + 320MHz）
+bool      pod_power_screen_is_off(void);
+
+void      pod_power_set_auto_off_s(uint32_t s);  // 0 = 不自动息屏
+uint32_t  pod_power_get_auto_off_s(void);
+
+void      pod_power_set_sleep_min(uint32_t m);   // 0 = 关闭；到点暂停+息屏
+uint32_t  pod_power_get_sleep_min(void);
+
+void      pod_power_set_blind_op(bool on);       // 息屏后触摸手势控制播放
+bool      pod_power_get_blind_op(void);
+
+esp_err_t pod_power_set_batt_care(bool on);      // 4.0V 软件停充
+bool      pod_power_get_batt_care(void);
+```
+
 ## 音频
 
 ```c
@@ -68,6 +88,23 @@ int        pod_dir_read(pod_dir_t *, pod_file_t *);
 void       pod_dir_close(pod_dir_t *);
 int        pod_fs_list(const char *path, pod_file_t *out, int max);
 ```
+
+## 配置持久化
+
+```c
+bool    pod_config_has(const char *key);
+int32_t pod_config_get_int(const char *key, int32_t def);
+void    pod_config_set_int(const char *key, int32_t value);
+bool    pod_config_get_bool(const char *key, bool def);
+void    pod_config_set_bool(const char *key, bool value);
+bool    pod_config_get_str(const char *key, char *out, size_t len, const char *def);
+void    pod_config_set_str(const char *key, const char *value);
+esp_err_t pod_config_get_blob(const char *key, void *out, size_t *len);
+void    pod_config_set_blob(const char *key, const void *data, size_t len);
+void    pod_config_erase(const char *key);
+```
+
+键名 1..15 字符；小配置存 NVS，大文件（播放列表/封面）放 TF/pldata。
 
 ## 时间
 

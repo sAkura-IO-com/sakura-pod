@@ -6,6 +6,9 @@
 
 #include "core/hardware/power/axp2101.h"
 #include "core/hardware/power/battery.h"
+#include "core/storage/config_store.h"
+#include "core/utils/power_service.h"
+#include "core/utils/sleep_timer.h"
 #include "core/utils/task_psram.h"
 
 #include <string.h>
@@ -75,6 +78,7 @@ esp_err_t pod_power_init(void)
         return ESP_OK;
     }
     battery_init();
+    battery_set_health_protection(config_store_get_batt_care());
     if (s_lock == NULL) {
         s_lock = xSemaphoreCreateMutex();
     }
@@ -123,4 +127,60 @@ esp_err_t pod_power_off(void)
 {
     ESP_LOGW(TAG, "power off requested");
     return axp2101_power_off();
+}
+
+void pod_power_screen_off(void)
+{
+    power_service_screen_off();
+}
+
+void pod_power_screen_on(void)
+{
+    power_service_screen_on();
+}
+
+bool pod_power_screen_is_off(void)
+{
+    return power_service_is_screen_off();
+}
+
+void pod_power_set_auto_off_s(uint32_t seconds)
+{
+    config_store_set_screen_off_s(seconds);
+}
+
+uint32_t pod_power_get_auto_off_s(void)
+{
+    return config_store_get_screen_off_s();
+}
+
+void pod_power_set_sleep_min(uint32_t minutes)
+{
+    sleep_timer_set(minutes);
+}
+
+uint32_t pod_power_get_sleep_min(void)
+{
+    return sleep_timer_get_minutes();
+}
+
+void pod_power_set_blind_op(bool on)
+{
+    config_store_set_blind_op(on);
+}
+
+bool pod_power_get_blind_op(void)
+{
+    return config_store_get_blind_op();
+}
+
+esp_err_t pod_power_set_batt_care(bool on)
+{
+    config_store_set_batt_care(on);
+    return battery_set_health_protection(on);
+}
+
+bool pod_power_get_batt_care(void)
+{
+    return config_store_get_batt_care();
 }

@@ -52,6 +52,22 @@ void lvgl_port_unlock(void);
  */
 void lvgl_port_set_touch_handle(esp_lcd_touch_handle_t tp);
 
+/** 触摸事件回调（LVGL 任务上下文，已持锁）：按下/坐标变化时通知 */
+typedef void (*lvgl_port_touch_cb_t)(bool pressed, uint16_t x, uint16_t y,
+                                     void *user_ctx);
+
+/** 注册触摸事件回调（复用 LVGL 输入设备的轮询，不额外占定时器） */
+void lvgl_port_register_touch_cb(lvgl_port_touch_cb_t cb, void *user_ctx);
+
+/** 注销触摸事件回调（cb + user_ctx 精确匹配） */
+void lvgl_port_unregister_touch_cb(lvgl_port_touch_cb_t cb, void *user_ctx);
+
+/** 挂起 LVGL：冻结 LVGL 时间 + 挂起渲染/触摸任务（息屏用） */
+void lvgl_port_suspend(void);
+
+/** 恢复 LVGL：解冻时间轴 + 恢复任务 */
+void lvgl_port_resume(void);
+
 #ifdef __cplusplus
 }
 #endif

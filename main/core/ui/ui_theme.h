@@ -15,12 +15,13 @@ extern "C" {
 
 /* 颜色 */
 #define UI_COLOR_BG         0x000000  /* AMOLED 纯黑省电 */
-#define UI_COLOR_SURFACE    0x1C1C1E  /* 卡片/瓷砖 */
-#define UI_COLOR_SURFACE_2  0x2C2C2E  /* 按下态/二级面 */
+#define UI_COLOR_SURFACE    0x141414  /* 卡片/瓷砖：灰阶 1 */
+#define UI_COLOR_SURFACE_2  0x232323  /* 按下态/二级面：灰阶 2 */
 #define UI_COLOR_TEXT       0xFFFFFF
-#define UI_COLOR_TEXT_2     0x8E8E93
-#define UI_COLOR_TEXT_3     0x636366
-#define UI_COLOR_ACCENT     0x0A84FF
+#define UI_COLOR_TEXT_2     0xA0A0A0
+#define UI_COLOR_TEXT_3     0x6C6C6C
+#define UI_COLOR_ACCENT     0x0A84FF  /* 强调色（非背景元素） */
+#define UI_COLOR_ACTIVE     0x333333  /* 控制中心开启瓷砖背景 */
 #define UI_COLOR_SUCCESS    0x30D158
 #define UI_COLOR_WARN       0xFF9F0A
 #define UI_COLOR_DANGER     0xFF453A
@@ -40,6 +41,11 @@ extern "C" {
 
 /* 尺寸（交互下限 64，常用 88/130） */
 #define UI_TOUCH_MIN        64
+/* 全局列表项高度：以设置页为准，所有菜单/配置/列表项统一使用 */
+#define UI_MENU_ROW_H       100
+#define UI_ROW_GAP          12
+/* vlist 的行距 = 项高 + 间距 */
+#define UI_LIST_PITCH       (UI_MENU_ROW_H + UI_ROW_GAP)
 #define UI_ROW_H            88
 #define UI_TILE_W           200
 #define UI_TILE_H           130

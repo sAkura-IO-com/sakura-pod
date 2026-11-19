@@ -27,15 +27,13 @@ struct ui_vlist {
 
 static void row_click_cb(lv_event_t *e)
 {
-    if (ui_gesture_did_drag()) {
-        return;
-    }
     ui_vlist_t *v = lv_event_get_user_data(e);
     if (v == NULL || v->click == NULL) {
         return;
     }
     lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
-    const int32_t idx = lv_obj_get_y(row) / v->row_h;
+    const int32_t off = (v->row_h - UI_MENU_ROW_H) / 2;
+    const int32_t idx = (lv_obj_get_y(row) - off) / v->row_h;
     if (idx >= 0 && (uint32_t)idx < v->count) {
         v->click((uint32_t)idx, v->ctx);
     }
@@ -55,11 +53,13 @@ static lv_obj_t *row_create(ui_vlist_t *v)
 {
     lv_obj_t *row = lv_obj_create(v->content);
     lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(row, LV_PCT(100), v->row_h);
-    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_bg_color(row, lv_color_hex(0x1E1E1E), LV_STATE_PRESSED);
+    lv_obj_set_size(row, LV_PCT(100), UI_MENU_ROW_H);
+    lv_obj_set_style_bg_color(row, lv_color_hex(UI_COLOR_SURFACE), 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(row, lv_color_hex(UI_COLOR_SURFACE_2),
+                              LV_STATE_PRESSED);
     lv_obj_set_style_border_width(row, 0, 0);
-    lv_obj_set_style_radius(row, 16, 0);
+    lv_obj_set_style_radius(row, 20, 0);
     lv_obj_set_style_pad_left(row, 16, 0);
     lv_obj_set_style_pad_right(row, 16, 0);
     lv_obj_set_style_pad_column(row, 12, 0);
@@ -100,7 +100,8 @@ static void rebind(ui_vlist_t *v)
             continue;
         }
         lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_pos(row, 0, (int32_t)idx * v->row_h);
+        const int32_t off = (v->row_h - UI_MENU_ROW_H) / 2;
+        lv_obj_set_pos(row, 0, (int32_t)idx * v->row_h + off);
         if (v->bind != NULL) {
             v->bind(row, idx, v->ctx);
         }

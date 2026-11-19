@@ -11,6 +11,7 @@
 
 #include "core/ui/ui_font.h"
 #include "core/ui/ui_gesture.h"
+#include "core/ui/ui_header.h"
 #include "core/ui/ui_theme.h"
 #include "core/ui/ui_widget.h"
 
@@ -18,7 +19,7 @@
 
 static const char *TAG = "page_apps";
 
-#define APPS_HEADER_H   64
+#define APPS_HEADER_H   UI_HEADER_H
 #define APPS_CELL_W     152
 #define APPS_ICON_BIG   96
 #define APPS_ICON_SMALL 64
@@ -45,22 +46,24 @@ static lv_obj_t *cell_create(lv_obj_t *parent, const ui_app_entry_t *app,
 {
     lv_obj_t *cell = lv_obj_create(parent);
     lv_obj_remove_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_bg_color(cell, lv_color_hex(0x141414), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(cell, lv_color_hex(UI_COLOR_SURFACE), 0);
+    lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(cell, lv_color_hex(UI_COLOR_SURFACE_2),
+                              LV_STATE_PRESSED);
     lv_obj_set_style_border_width(cell, 0, 0);
     lv_obj_set_style_outline_width(cell, 0, 0);
     lv_obj_set_style_pad_all(cell, 0, 0);
 
     if (grid) {
         lv_obj_set_size(cell, APPS_CELL_W, LV_SIZE_CONTENT);
-        lv_obj_set_style_radius(cell, 16, 0);
+        lv_obj_set_style_radius(cell, 24, 0);
         lv_obj_set_style_pad_top(cell, 6, 0);
         lv_obj_set_style_pad_bottom(cell, 6, 0);
         lv_obj_set_flex_flow(cell, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_flex_align(cell, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                               LV_FLEX_ALIGN_CENTER);
     } else {
-        lv_obj_set_size(cell, LV_PCT(100), 88);
+        lv_obj_set_size(cell, LV_PCT(100), UI_MENU_ROW_H);
         lv_obj_set_style_radius(cell, 20, 0);
         lv_obj_set_style_pad_left(cell, 12, 0);
         lv_obj_set_style_pad_column(cell, 22, 0);
@@ -121,6 +124,9 @@ static void build_content(void)
     for (size_t i = 0; i < total; i++) {
         cell_create(s_content, &apps[i], s_layout == UI_APP_LAYOUT_GRID);
     }
+    /* 重建后必须重新给新格子加 EVENT_BUBBLE：否则抽屉手势收不到按下事件，
+       ui_gesture_did_drag 会一直是 true，所有点击被误抑制。 */
+    ui_gesture_bubble_events(s_content);
 
     ESP_LOGI(TAG, "app list built: %u apps (%s)", (unsigned)total,
              s_layout == UI_APP_LAYOUT_GRID ? "grid" : "list");
@@ -134,16 +140,7 @@ void page_app_list_ensure(lv_obj_t *page)
     s_built = true;
     s_layout = ui_app_layout();
 
-    lv_obj_t *header = lv_obj_create(page);
-    lv_obj_remove_flag(header, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(header, UI_SCREEN_W, APPS_HEADER_H);
-    lv_obj_set_pos(header, 0, 0);
-    lv_obj_set_style_bg_opa(header, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(header, 0, 0);
-    lv_obj_set_style_radius(header, 0, 0);
-    lv_obj_set_style_pad_all(header, 0, 0);
-    lv_obj_t *title = ui_label(header, "应用列表", ui_font_body(), UI_COLOR_TEXT);
-    lv_obj_center(title);
+    ui_header_create(page, "应用列表");
 
     s_scroll = lv_obj_create(page);
     lv_obj_set_pos(s_scroll, 0, APPS_HEADER_H);

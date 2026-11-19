@@ -72,7 +72,15 @@ static void autodemo_tick(lv_timer_t *timer)
     case 18:
         ui_page_close();
         break;
-    case 20:
+    case 20: {
+        const ui_app_entry_t *app = ui_app_find("music");
+        if (app != NULL) ui_app_open(app);
+        break;
+    }
+    case 22:
+        ui_page_close();
+        break;
+    case 24:
         ESP_LOGI(TAG, "[autodemo] done");
         lv_timer_delete(timer);
         break;

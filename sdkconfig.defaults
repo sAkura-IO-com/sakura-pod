@@ -149,3 +149,18 @@ CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_320=y
 
 
+
+# 息屏时固定 80MHz / 亮屏 320MHz（power_service 的 esp_pm_configure）
+CONFIG_PM_ENABLE=y
+
+
+# 上键（PMU PWRON）短按/长按/双键判定依赖 PMU 中断
+CONFIG_PMU_KEY_IRQ=y
+
+
+
+
+
+
+
+

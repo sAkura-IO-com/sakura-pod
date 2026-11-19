@@ -109,6 +109,110 @@ const ui_page_desc_t foo_page_desc = {
 - `pod_ui_*` **必须**在 LVGL 任务（持锁）里调用。
 - getter 不分配内存；缓冲区由调用方提供。
 
+
+## 视觉规范（全项目统一）
+
+- **背景纯黑 + 灰阶层级**：`BG #000000`、`SURFACE #141414`、
+  `SURFACE_2 #232323`、`ACTIVE #333333`、`TEXT #FFFFFF`、`TEXT_2 #A0A0A0`、
+  `TEXT_3 #6C6C6C`。图标、强调色、状态色可以用彩色（背景不要用彩色）。
+- **禁止渐变色**：图标圆、封面占位、按钮一律纯色。
+- **页面标题栏**：高 56，左上页面名，右上时间（`ui_header_create`）。
+  `ui_page_open` 会自动加；应用列表、控制中心也使用同一个组件。
+- **菜单行**：100 高、圆角 24、左右 16、间距 12；左侧 56 圆形图标 +
+  32px 标题 + 右侧箭头（`ui_menu_row`）。
+- **配置行**：100 高、圆角 24；第一行 32px 标题，第二行 20px 数值
+  （`ui_config_row`）；开关用 `ui_toggle_row`。
+- **页面切换**：进入/返回**不要平移动画**，直接切换；
+  只有首页横向 pager、控制中心/应用列表抽屉保留滑动动画。
+- **页面关闭必须异步删 screen**（`lv_obj_delete_async`）：边缘返回回调运行在
+  screen 自己的事件里，同步 `lv_obj_delete` 会 use-after-free 导致重启。
+- **返回路径**：从应用列表进入的页面，返回时回到应用列表（`ui_page`
+  记录 base screen），不是永远回首页。
+- 应用内不要再做横向分页（音乐 App 已改成单页 + 下一级页面）。
+- 控制中心：WiFi/蓝牙**长按进入对应页面**，短按开关；开启瓷砖文字为白色；
+  每秒刷新真实 WiFi/蓝牙/音量/亮度/电量状态。
+
+## 电源 / 按键 / 盲操 / 关机
+
+| 模块 | 文件 | 说明 |
+|---|---|---|
+| 按键采集 | `core/hardware/power/button_service.c` | 上键=PMU PWRON，下键=GPIO61；5ms 轮询、去抖、长按/双键 |
+| 按键映射 | `core/utils/key_handler.c` | 亮屏：上/下短按调音量，下键长按 -10，上键长按关机，双键息屏；息屏：上=播放/暂停，下=下一曲，下长按=上一曲，双键亮屏 |
+| 电源服务 | `core/utils/power_service.c` | 320MHz/80MHz 固定调频、触摸活动统计、自动息屏、亮/息屏重活 |
+| 盲操 | `core/utils/blind_op.c` | 息屏后独立触摸轮询（不经过 LVGL）：双击播放/暂停、左右切歌、上下调音量、中心圆防误触 |
+| 睡眠定时 | `core/utils/sleep_timer.c` | 到点暂停播放 + 息屏；最后 30 秒音量渐降；清醒感知加时 |
+| 关机 | `core/utils/fake_shutdown.c` | 显示“正在关机…”→保存播放位置/配置→停播→挂起 LVGL→卸载 SD→AXP2101 软关机 |
+
+规则：
+
+- 息屏/亮屏的重活必须走 `deep_worker_call()`（内部 12KB 栈）；**`deep_worker_init()` 必须在
+  app_main 早期调用**，否则会回退到小栈执行全屏重刷并爆栈卡死。
+- 息屏顺序：`display_sleep_enter()` → `lvgl_port_suspend()` → 固定 80MHz → 按需 `blind_op_start()`。
+- 亮屏顺序：`blind_op_stop()` → 320MHz → `ui_gesture_force_finish()` + `display_sleep_exit()` +
+  `lv_obj_invalidate` + `lv_refr_now` + 恢复亮度 → `lvgl_port_resume()`。
+- 息屏期间禁止在 PSRAM 栈任务里写 Flash（会触发 cache freeze 断言）；需要写 NVS 时用
+  `deep_worker_call()`。
+- `CONFIG_PM_ENABLE=y` 是调频前提；`CONFIG_POD_POWER_SELFTEST=y` 可开机自测息屏/亮屏/盲操。
+
+
+## 配置持久化（统一入口）
+
+- 小配置全部走 NVS：底层 `config_store_*`，应用层用 `core/api/pod_config.h`
+  （`pod_config_get_str/int/bool/blob`）。键名 1~15 字符，建议短前缀：
+  `wifi_ssid`、`wifi_pass`、`bt_name`、`radio_wifi`、`radio_bt`、`bt_disc`。
+- 大文件（播放列表、封面缓存）放 TF 卡 / `pldata` 分区，**不要塞 NVS**（只有 24KB）。
+- 已接入的持久化：亮度、音量、WiFi SSID/密码、蓝牙名/可发现/开关、应用布局、
+  盲操、睡眠定时、自动息屏、电池保护、上次歌曲 + 播放秒数 + 是否在播。
+- 播放进度：每 30s、暂停/停止、关机前落盘；开机恢复歌曲并 seek 到上次位置。
+- `net_infra_restore_saved()` 在 UI 首帧后恢复 WiFi/BT 开关；WiFi/BT 硬件互斥。
+
+## 无线连接页
+
+统一结构（参考手机 WLAN 页）：总开关 → 已连接/已保存列表 → 附近的 XX
+（持续扫描，左边名称/右边信号）→ 其他设置。
+
+- `app_wifi`：进入页面**不自动开启 WiFi**，由用户点总开关；开启后持续扫描；
+  已连接/已保存最多两行；附近列表点击进入「网络详情」页，可连接/取消保存；
+  退出页面停止扫描，开关状态保留。
+- `app_bt`：总开关 → 已配对设备 → 附近设备（持续扫描）→ 蓝牙设置
+  （本机名称/可被发现/MAC）；附近设备点击进入详情，可删除配对。
+- 自动化测试开关：`core/net/net_infra.h` 的 `NET_AUTO_ENABLE_ON_PAGE`（默认 0）
+  置 1 后，进入 WiFi/蓝牙页面会自动开启对应无线并开始扫描；正式固件保持 0。
+- 扫描过程中**不清空列表**，完成后再整体替换；退出页面停止扫描。
+- **注意**：蓝牙目前只做 GAP 发现/配对/绑定管理，没有 A2DP Source 音频链路；
+  音频连接需要后续移植 zyf 项目的 `bt_service`/`bt_audio`。
+- 无线开启时内存策略：LVGL 对象全放 PSRAM、绘制缓冲固定 /16，保证内部 RAM
+  留下 ≥64KB 连续块给 WiFi/BT；代价是 UI 帧率低于纯本地场景（约 23fps vs 30fps）。
+- 上电恢复无线开关在 `net_infra_restore_saved()`，必须发生在 UI 首帧之后。
+
+## 定制输入键盘
+
+- `core/ui/ui_input.c`：460 全宽、按住滑动选键、右上角 112×112 白底黑字
+  正方形悬浮预览、松手提交；支持字母/大写/符号、空格/删除/取消/确定。
+- 预览框全程只更新文字，不隐藏/销毁，避免滑动过程闪烁；白框无边框/阴影。
+- 删除/取消/确定是独立大键（底部两行大按钮），不要挤在字母行里。
+- 只在 `lv_layer_top` 上操作；键盘根对象必须 `PRESS_LOCK`。
+- **任何 LVGL 对象创建/修改都必须在 LVGL 锁内**（包括调试自测代码），
+  锁外并发会随机触发 tlsf 堆断言。
+
+## 字体
+
+- UI 字体：`bash tools/gen_ui_fonts.sh`（字符集自动从 `main/core/ui/**/*.c`
+  与 `main/core/api/*.c` 字符串提取）。
+- 音乐列表：`bash tools/gen_content_font.sh`，输入是
+  `assets/fonts/playlist_charset.txt`（由 `CONFIG_POD_FONT_CHARSET_DUMP`
+  从 pldata 导出）+ UI 文案；生成 `ui_font_content_24.c`（约 2160 字，+290KB）。
+- 系统字体 fallback 保持 Montserrat；生僻字用 `ui_font_content()` 的 TinyTTF
+  回退。**不要**把 TinyTTF 设为全局 fallback（图标会逐帧栅格化，帧率暴跌）。
+
+## 音乐曲库缓存 / 封面
+
+- pldata 头部保存 card_id + 曲库指纹 + 文件数；进入音乐 App 时比对，
+  一致则直接 mmap 复用，不再扫描 SD（日志 `playlist cache reused`）。
+- 封面：`cover_art_find()`（内嵌 ID3/FLAC PICTURE/OGG/目录 cover.jpg）→
+  `cover_jpeg_decode()`（硬件 JPEG 优先）→ PSRAM 图片，后台任务解码，
+  LVGL 任务应用；切歌/退出释放旧图。
+
 ## 内存规则
 
 - PSRAM：LVGL 对象溢出、音频 PCM 环形、解码任务栈（64KB）、扫描缓冲、封面。

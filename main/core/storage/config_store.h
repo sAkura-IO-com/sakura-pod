@@ -222,6 +222,38 @@ void config_store_notify_dispatch(void);
 /** 注册配置变更回调（最多 6 个，重复注册会覆盖同名项） */
 void config_store_register_cb(config_store_cb_t cb, void *ctx);
 
+/* ---------------- 通用键值配置（app 用，持久化在 NVS） ----------------
+ * 键名 ≤15 字符；建议用短前缀：wifi_ssid / bt_name / music_pos ...
+ * 小配置放 NVS；大文件（播放列表、封面缓存）放 TF/pldata，不要塞这里。
+ */
+
+/** 键是否存在 */
+bool config_store_has(const char *key);
+
+/** 读取 int32（不存在时返回 def 并返回 false） */
+bool config_store_get_int(const char *key, int32_t *out, int32_t def);
+void config_store_set_int(const char *key, int32_t value);
+
+/** 读取字符串（不存在时拷贝 def，返回 false；out 始终 NUL 结尾） */
+bool config_store_get_str(const char *key, char *out, size_t len,
+                          const char *def);
+void config_store_set_str(const char *key, const char *value);
+
+/** 读取 blob（*len 输入缓冲大小，输出实际长度） */
+bool config_store_get_blob(const char *key, void *out, size_t *len);
+void config_store_set_blob(const char *key, const void *data, size_t len);
+
+/** 删除键（不存在也返回成功） */
+void config_store_erase(const char *key);
+
+/** 通用 getter 的便捷布尔封装（存为 int32 0/1） */
+bool config_store_get_bool(const char *key, bool def);
+void config_store_set_bool(const char *key, bool value);
+
+/* ---------------- 播放进度续播（秒） ---------------- */
+uint32_t config_store_get_last_pos(void);
+void config_store_set_last_pos(uint32_t seconds);
+
 #ifdef __cplusplus
 }
 #endif

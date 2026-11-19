@@ -15,8 +15,13 @@ static const char *TAG = "lvgl_port";
 static lv_display_t *s_disp = NULL;
 static esp_lcd_panel_handle_t s_panel_handle = NULL;
 static SemaphoreHandle_t s_lvgl_mux = NULL;
+static TaskHandle_t s_lvgl_task = NULL;
 /* 触摸句柄：异步初始化，就绪前为 NULL */
 static esp_lcd_touch_handle_t s_touch_handle = NULL;
+
+/* LVGL 时间冻结（息屏挂起）：挂起期间 tick 停在挂起点，恢复后从挂起点继续 */
+static volatile int64_t s_tick_pause_start_us = -1;
+static volatile int64_t s_tick_paused_total_us = 0;
 
 /* 触摸校准：以屏幕中心为锚收缩，30/30 即关闭 */
 #define TOUCH_CAL_NUM  29
@@ -61,6 +66,15 @@ static void lvgl_render_event_cb(lv_event_t *e)
     s_last_render_us = now;
 }
 
+/* 触摸事件订阅（多订阅者）：由 indev 轮询统一驱动 */
+#define TOUCH_CB_MAX 4
+typedef struct {
+    lvgl_port_touch_cb_t cb;
+    void *ctx;
+} touch_cb_entry_t;
+static touch_cb_entry_t s_touch_cbs[TOUCH_CB_MAX];
+static uint8_t s_touch_cb_count = 0;
+
 /* 触摸读回调：把 CST820 坐标交给 LVGL */
 static void lvgl_touchpad_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
@@ -104,6 +118,12 @@ static void lvgl_touchpad_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     data->state = touched ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
     data->point.x = touchpad_x;
     data->point.y = touchpad_y;
+
+    for (uint8_t i = 0; i < s_touch_cb_count; i++) {
+        if (s_touch_cbs[i].cb != NULL) {
+            s_touch_cbs[i].cb(touched, touchpad_x, touchpad_y, s_touch_cbs[i].ctx);
+        }
+    }
 }
 
 /* 1. SPI DMA 传输完成中断回调（运行在 ISR 上下文） */
@@ -177,7 +197,10 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
    tick_get_cb）。 */
 static uint32_t lvgl_port_tick_cb(void)
 {
-    return (uint32_t)(esp_timer_get_time() / 1000);
+    const int64_t now_us = (s_tick_pause_start_us >= 0)
+                               ? s_tick_pause_start_us
+                               : esp_timer_get_time();
+    return (uint32_t)((now_us - s_tick_paused_total_us) / 1000);
 }
 
 /* 6. LVGL 主循环任务（延迟钳位取上游值：空闲时最长睡 500ms 省电，
@@ -278,11 +301,17 @@ void lvgl_port_init(void)
        会越过缓冲尾部（搬自上游 d7d6fb0）。
        ⚠ 分配逐级回退（/10 → /12 → /16）：DMA 连续块不够时降档并打日志，
        不 assert 挂启动。 */
-    static const uint8_t k_buf_divs[] = { 10, 12, 16 };
+    static const uint8_t k_divs_radio[] = { 16, 12, 10 };
+    /* 上次 WiFi/BT 为开：启动时要把内部 RAM 留给协议栈，绘制缓冲降到 /16，
+       否则 WiFi 初始化会因最大连续块不足失败（ESP_ERR_NO_MEM）。 */
+    /* 固定 /16：WiFi/BT 需要内部 RAM 的 64KB 连续块，/10 在 UI 建好后
+       最大连续块只剩 ~31KB，运行中开启无线会 ESP_ERR_NO_MEM。 */
+    const uint8_t *k_buf_divs = k_divs_radio;
+    const size_t k_buf_div_count = 3;
     uint8_t *buf1 = NULL;
     uint8_t *buf2 = NULL;
     size_t buf_size_bytes = 0;
-    for (size_t i = 0; i < sizeof(k_buf_divs) / sizeof(k_buf_divs[0]); i++) {
+    for (size_t i = 0; i < k_buf_div_count; i++) {
         const size_t bytes =
             ((size_t)EXAMPLE_LCD_H_RES * (EXAMPLE_LCD_V_RES / k_buf_divs[i])
              * LV_COLOR_FORMAT_GET_SIZE(LV_COLOR_FORMAT_RGB565) + 63u)
@@ -339,7 +368,60 @@ void lvgl_port_start(esp_lcd_panel_handle_t panel_handle)
     /* 栈 12KB（上游值）：LVGL 9 绘制管线深，8KB 在重页面渲染时有溢出风险；
        固定 Core 1：WiFi 任务 prio 23 在 Core 0（beacon 每 102ms 抢占），
        LVGL 躲到 Core 1；BT 也在 Core 1 但未连接时负载极轻 */
-    xTaskCreatePinnedToCore(lvgl_port_task, "lvgl_task", 12 * 1024, NULL, 5, NULL, 1);
+    xTaskCreatePinnedToCore(lvgl_port_task, "lvgl_task", 12 * 1024, NULL, 5,
+                            &s_lvgl_task, 1);
+}
+
+void lvgl_port_register_touch_cb(lvgl_port_touch_cb_t cb, void *user_ctx)
+{
+    if (cb == NULL || s_touch_cb_count >= TOUCH_CB_MAX) {
+        return;
+    }
+    for (uint8_t i = 0; i < s_touch_cb_count; i++) {
+        if (s_touch_cbs[i].cb == cb && s_touch_cbs[i].ctx == user_ctx) {
+            return;
+        }
+    }
+    s_touch_cbs[s_touch_cb_count].cb = cb;
+    s_touch_cbs[s_touch_cb_count].ctx = user_ctx;
+    s_touch_cb_count++;
+}
+
+void lvgl_port_unregister_touch_cb(lvgl_port_touch_cb_t cb, void *user_ctx)
+{
+    if (cb == NULL) {
+        return;
+    }
+    for (uint8_t i = 0; i < s_touch_cb_count; i++) {
+        if (s_touch_cbs[i].cb == cb && s_touch_cbs[i].ctx == user_ctx) {
+            s_touch_cbs[i] = s_touch_cbs[s_touch_cb_count - 1];
+            s_touch_cb_count--;
+            return;
+        }
+    }
+}
+
+void lvgl_port_suspend(void)
+{
+    if (s_tick_pause_start_us < 0) {
+        s_tick_pause_start_us = esp_timer_get_time();
+    }
+    if (s_lvgl_task != NULL) {
+        vTaskSuspend(s_lvgl_task);
+        ESP_LOGI(TAG, "LVGL task suspended");
+    }
+}
+
+void lvgl_port_resume(void)
+{
+    if (s_tick_pause_start_us >= 0) {
+        s_tick_paused_total_us += esp_timer_get_time() - s_tick_pause_start_us;
+        s_tick_pause_start_us = -1;
+    }
+    if (s_lvgl_task != NULL) {
+        vTaskResume(s_lvgl_task);
+        ESP_LOGI(TAG, "LVGL task resumed");
+    }
 }
 
 bool lvgl_port_lock(uint32_t timeout_ms)

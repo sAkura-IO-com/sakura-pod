@@ -91,6 +91,10 @@ static uint32_t s_song_count = 0;
 
 /* 当前播放位置（由控制器任务在切歌时更新，UI 只读） */
 static volatile uint32_t s_cur_global = 0;      /* 当前歌曲全局下标 */
+
+/* 开机续播：歌曲 + 秒数位置（只在 init 时设置，play_global 消费一次） */
+static uint32_t s_resume_global;
+static uint32_t s_resume_pos;
 static volatile uint32_t s_cur_dir = 0;         /* 当前目录/歌单下标 */
 static volatile uint32_t s_cur_song_in_dir = 0; /* 当前歌曲在目录内序号 */
 static volatile uint32_t s_dir_song_count = 0;  /* 当前目录歌曲总数 */
@@ -356,6 +360,18 @@ static void player_play_global(uint32_t global)
     esp_err_t r = mp3_player_play(s_path_buf);
     if (r != ESP_OK) {
         ESP_LOGE(TAG, "mp3_player_play failed: %s", esp_err_to_name(r));
+        return;
+    }
+    /* 开机续播：只在恢复的那首歌上 seek 一次。mp3_player_seek 会挂起请求，
+       播放任务打开文件后自动应用，不需要等解码器就绪。 */
+    if (s_resume_pos > 0 && global == s_resume_global) {
+        const uint32_t pos = s_resume_pos;
+        s_resume_pos = 0;
+        if (pos > 0 && mp3_player_seek(pos) == ESP_OK) {
+            ESP_LOGI(TAG, "resume seek to %u s", (unsigned)pos);
+        }
+    } else {
+        s_resume_pos = 0;
     }
 }
 
@@ -432,6 +448,10 @@ static void player_persist_position(void)
         return;
     }
     config_store_set_last_song(s_cur_global);
+    const uint32_t pos = mp3_player_get_position_s();
+    if (pos > 0) {
+        config_store_set_last_pos(pos);
+    }
     if (s_shuffle) {
         config_store_set_shuffle_pos(s_shuffle_pos);
     }
@@ -480,7 +500,16 @@ static void player_task(void *arg)
     player_cmd_msg_t msg;
 
     while (true) {
-        if (xQueueReceive(s_queue, &msg, portMAX_DELAY) != pdTRUE) {
+        if (xQueueReceive(s_queue, &msg, pdMS_TO_TICKS(5000)) != pdTRUE) {
+            /* 空闲周期：每 30s 把播放进度落盘（掉电/硬件关机也能续播） */
+            static int64_t s_last_autosave_us;
+            if (s_ready && mp3_player_get_state() == MP3_STATE_PLAYING) {
+                const int64_t now = esp_timer_get_time();
+                if (now - s_last_autosave_us >= 30LL * 1000000LL) {
+                    s_last_autosave_us = now;
+                    player_persist_position();
+                }
+            }
             continue;
         }
         switch (msg.cmd) {
@@ -616,6 +645,9 @@ esp_err_t player_controller_init(void)
     /* 读取上次播放歌曲（NVS 持久化），供恢复随机列表目录 / 恢复播放用 */
     uint32_t last_global = 0;
     bool has_last = config_store_get_last_song(&last_global);
+    const uint32_t saved_sec = config_store_get_last_pos();
+    s_resume_global = 0;
+    s_resume_pos = 0;
 
     /* 关机前播放状态记忆（NVS）：false=伪关机前已暂停/停止 → 开机只恢复 当前歌曲不自动播放，随后紧跟 CMD_PAUSE 停在暂停态 */
     const bool resume_paused = !config_store_get_was_playing();
@@ -636,7 +668,7 @@ esp_err_t player_controller_init(void)
         }
     }
 
-    /* 默认从上次播放歌曲恢复（NVS 持久化）：切到上次歌曲后从开头播放（不记忆秒数位置，NightPlayer 原版机制）… */
+    /* 默认从上次播放歌曲 + 秒数位置恢复（NVS 持久化） */
     ESP_LOGI(TAG, "controller ready, dirs=%u songs=%u, loop=%d, shuffle=%d",
              (unsigned)s_dir_count, (unsigned)s_song_count, (int)s_loop,
              (int)s_shuffle);
@@ -650,9 +682,12 @@ esp_err_t player_controller_init(void)
             /* 恢复保存的随机位置（不重新生成，序列与现场完全一致） */
             s_shuffle_valid = true;
             s_shuffle_pos = saved_pos;
-            ESP_LOGI(TAG, "resume shuffle pos %llu -> dir %u song #%u",
+            s_resume_global = dir->song_start + (uint32_t)in_dir;
+            s_resume_pos = saved_sec;
+            ESP_LOGI(TAG, "resume shuffle pos %llu -> dir %u song #%u (pos %u s)",
                      (unsigned long long)saved_pos, (unsigned)s_shuffle_dir,
-                     (unsigned)(dir->song_start + (uint32_t)in_dir));
+                     (unsigned)(dir->song_start + (uint32_t)in_dir),
+                     (unsigned)s_resume_pos);
             player_post_cmd64(CMD_PLAY_SONG_RANDOM, saved_pos);
         } else {
             /* 无记录或位置越界（SD 卡换过）：生成随机起点并立即保存 */
@@ -668,8 +703,10 @@ esp_err_t player_controller_init(void)
             player_post_cmd(CMD_PAUSE, 0);
         }
     } else if (has_last && last_global < s_song_count) {
-        ESP_LOGI(TAG, "resume last song #%u%s",
-                 (unsigned)last_global,
+        s_resume_global = last_global;
+        s_resume_pos = saved_sec;
+        ESP_LOGI(TAG, "resume last song #%u (pos %u s)%s",
+                 (unsigned)last_global, (unsigned)s_resume_pos,
                  resume_paused ? " (paused, no auto play)" : "");
         player_post_cmd(CMD_PLAY_SONG, last_global);
         /* 关机前已暂停：恢复当前歌曲后立即暂停（不自动出声） */

@@ -303,7 +303,7 @@ static void axp2101_irq_task(void *arg)
             }
             if (st[1] & (AXP2101_IRQ_KEY_DOWN | AXP2101_IRQ_KEY_UP
                          | AXP2101_IRQ_KEY_SHORT | AXP2101_IRQ_KEY_LONG)) {
-                ESP_LOGD(TAG, "PWRON IRQ 0x49=0x%02x, held=%d",
+                ESP_LOGI(TAG, "PWRON IRQ 0x49=0x%02x, held=%d",
                          st[1], (int)s_pwr_key_pressed);
             }
             /* 其它组理论上不会置位（init 只使能电源键），但若置了就记录，方便排查"IRQ 一直低"时到底是谁在拉 */

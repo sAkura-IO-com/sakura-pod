@@ -52,6 +52,13 @@ static const char *TAG = "lvgl_mem";
 #define LVGL_DMA_POOL_GUARD    (32 * 1024)
 
 static bool s_spill_logged = false;
+static bool s_internal_prefer = true;
+
+void lvgl_mem_set_internal_prefer(bool on)
+{
+    s_internal_prefer = on;
+    ESP_LOGI(TAG, "internal prefer -> %d", (int)on);
+}
 
 /* 分配计量（诊断用）：内部/PSRAM 累计字节与笔数、内部最大单笔。
    由 net_infra 监视任务周期打印，回答"对象到底多大、该不该留内部" */
@@ -84,7 +91,8 @@ static void *lvgl_mem_alloc(size_t size)
         s_dma_largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
         s_dma_check_us = now;
     }
-    if (size < LVGL_SMALL_ALLOC_MAX && s_dma_largest >= LVGL_DMA_POOL_GUARD &&
+    if (s_internal_prefer && size < LVGL_SMALL_ALLOC_MAX &&
+        s_dma_largest >= LVGL_DMA_POOL_GUARD &&
         heap_caps_get_free_size(LVGL_MEM_INTERNAL) >= LVGL_INTERNAL_RESERVE + size) {
         p = heap_caps_aligned_alloc(LVGL_MEM_ALIGN, size, LVGL_MEM_INTERNAL);
         if (p != NULL) {

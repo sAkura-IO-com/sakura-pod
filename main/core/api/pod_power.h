@@ -34,6 +34,28 @@ void pod_power_subscribe(void (*cb)(const pod_battery_t *info, void *ctx),
 /** 软件关机（调用前请停止播放/写盘并 flush 配置）。 */
 esp_err_t pod_power_off(void);
 
+/* ---------------- 息屏 / 自动息屏 / 睡眠定时 / 电池保护 ---------------- */
+
+void pod_power_screen_off(void);
+void pod_power_screen_on(void);
+bool pod_power_screen_is_off(void);
+
+/** 自动息屏超时（秒，0 = 不自动息屏） */
+void pod_power_set_auto_off_s(uint32_t seconds);
+uint32_t pod_power_get_auto_off_s(void);
+
+/** 睡眠定时（分钟，0 = 关闭；到点暂停播放并息屏） */
+void pod_power_set_sleep_min(uint32_t minutes);
+uint32_t pod_power_get_sleep_min(void);
+
+/** 盲操模式（息屏后独立触摸轮询控制播放） */
+void pod_power_set_blind_op(bool on);
+bool pod_power_get_blind_op(void);
+
+/** 电池健康保护（充到约 4.0V 软件停充） */
+esp_err_t pod_power_set_batt_care(bool on);
+bool pod_power_get_batt_care(void);
+
 #ifdef __cplusplus
 }
 #endif

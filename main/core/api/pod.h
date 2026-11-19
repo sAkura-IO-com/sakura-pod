@@ -12,6 +12,7 @@
 #pragma once
 
 #include "core/api/pod_audio.h"
+#include "core/api/pod_config.h"
 #include "core/api/pod_fs.h"
 #include "core/api/pod_power.h"
 #include "core/api/pod_time.h"

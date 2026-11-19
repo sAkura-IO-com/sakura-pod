@@ -38,6 +38,7 @@ static const char *TAG = "config_store";
 #define KEY_WAS_PLAYING      "was_play"
 #define KEY_LAST_GLOBAL      "last_glob"
 #define KEY_LAST_VALID       "last_valid"
+#define KEY_PLAY_POS         "play_pos"     /* 上次播放秒数（新键，避免与旧项目废弃的 last_pos 冲突） */
 /* ⚠ 旧键 "last_pos"（播放秒数）已废弃：NightPlayer 机制只记"当前歌曲"，秒数位置恒为 0… */
 #define KEY_BATT_CARE        "battcare"     /* 电池健康保护：1=CV 4.0V，0=4.2V */
 
@@ -57,6 +58,7 @@ static bool     s_shuf_pos_valid = false;
 static uint64_t s_shuf_pos    = 0;
 static bool     s_last_valid  = false;
 static uint32_t s_last_global = 0;
+static uint32_t s_last_pos    = 0;
 
 /* 非播放类全局配置 */
 static uint8_t  s_brightness  = CONFIG_STORE_BRIGHTNESS_DEFAULT;
@@ -386,10 +388,14 @@ void config_store_init(void)
     uint8_t last_valid = 0;
     if (nvs_get_u8(s_nvs, KEY_LAST_VALID, &last_valid) != ESP_OK || last_valid == 0) {
         s_last_valid = false;
+        s_last_pos = 0;
     } else {
         s_last_valid = true;
         if (nvs_get_u32(s_nvs, KEY_LAST_GLOBAL, &s_last_global) != ESP_OK) {
             s_last_global = 0;
+        }
+        if (nvs_get_u32(s_nvs, KEY_PLAY_POS, &s_last_pos) != ESP_OK) {
+            s_last_pos = 0;
         }
     }
 
@@ -397,7 +403,7 @@ void config_store_init(void)
     ESP_LOGI(TAG, "config loaded: vol=%u bright=%u loop=%u shuffle=%d "
                   "sleep_def=%u min auto=%d range=%02u-%02u awake=%d screen_off=%u s "
                   "clkwheel=%d(rev=%d spd=%d) touch_test=%d was_playing=%d "
-                  "last=%s(global=%u) shuf_pos=%s batt_care=%d",
+                  "last=%s(global=%u pos=%u) shuf_pos=%s batt_care=%d",
              (unsigned)s_volume, (unsigned)s_brightness, (unsigned)s_loop_mode,
              (int)s_shuffle, (unsigned)s_sleep_default_min, (int)s_sleep_auto,
              (unsigned)s_sleep_range_start, (unsigned)s_sleep_range_end,
@@ -405,6 +411,7 @@ void config_store_init(void)
              (int)s_click_wheel, (int)s_cw_reverse, (unsigned)s_cw_speed,
              (int)s_touch_test, (int)s_was_playing,
              s_last_valid ? "yes" : "no", (unsigned)s_last_global,
+             (unsigned)s_last_pos,
              s_shuf_pos_valid ? "yes" : "no", (int)s_batt_care);
 }
 
@@ -875,8 +882,10 @@ void config_store_reset_position(void)
     s_shuf_pos_valid = false;
     s_shuf_pos = 0;
     /* 只把 valid 标志写 0；旧值保留可在误操作后人工找回，不影响行为 */
+    s_last_pos = 0;
     cfg_set_u8(KEY_LAST_VALID, 0u);
     cfg_set_u8(KEY_SHUFFLE_POS_VAL, 0u);
+    cfg_set_u32(KEY_PLAY_POS, 0u);
     cfg_commit();
     ESP_LOGI(TAG, "position reset: last song & shuffle pos cleared");
 }
@@ -895,4 +904,164 @@ void config_store_register_cb(config_store_cb_t cb, void *ctx)
     s_cbs[s_cb_count].cb = cb;
     s_cbs[s_cb_count].ctx = ctx;
     s_cb_count++;
+}
+
+/* ------------------------------------------------------------------ */
+/* 播放进度（秒）                                                      */
+/* ------------------------------------------------------------------ */
+
+uint32_t config_store_get_last_pos(void)
+{
+    return s_last_pos;
+}
+
+void config_store_set_last_pos(uint32_t seconds)
+{
+    if (seconds == s_last_pos) {
+        return;
+    }
+    s_last_pos = seconds;
+    cfg_write_u32(KEY_PLAY_POS, seconds);
+}
+
+/* ------------------------------------------------------------------ */
+/* 通用键值配置（app 用）                                               */
+/* ------------------------------------------------------------------ */
+
+static bool cfg_key_valid(const char *key)
+{
+    if (key == NULL) {
+        return false;
+    }
+    const size_t n = strlen(key);
+    if (n == 0 || n > 15) {
+        ESP_LOGE(TAG, "invalid config key \"%s\" (must be 1..15 chars)",
+                 key != NULL ? key : "");
+        return false;
+    }
+    return true;
+}
+
+bool config_store_has(const char *key)
+{
+    if (s_nvs == 0 || !cfg_key_valid(key)) {
+        return false;
+    }
+    nvs_type_t type;
+    return nvs_find_key(s_nvs, key, &type) == ESP_OK;
+}
+
+bool config_store_get_int(const char *key, int32_t *out, int32_t def)
+{
+    if (out != NULL) {
+        *out = def;
+    }
+    if (s_nvs == 0 || out == NULL || !cfg_key_valid(key)) {
+        return false;
+    }
+    int32_t v = 0;
+    if (nvs_get_i32(s_nvs, key, &v) != ESP_OK) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+void config_store_set_int(const char *key, int32_t value)
+{
+    if (s_nvs == 0 || !cfg_key_valid(key)) {
+        return;
+    }
+    int32_t old = 0;
+    if (nvs_get_i32(s_nvs, key, &old) == ESP_OK && old == value) {
+        return;
+    }
+    if (nvs_set_i32(s_nvs, key, value) == ESP_OK) {
+        cfg_commit();
+        config_notify();
+    }
+}
+
+bool config_store_get_bool(const char *key, bool def)
+{
+    int32_t v = def ? 1 : 0;
+    config_store_get_int(key, &v, def ? 1 : 0);
+    return v != 0;
+}
+
+void config_store_set_bool(const char *key, bool value)
+{
+    config_store_set_int(key, value ? 1 : 0);
+}
+
+bool config_store_get_str(const char *key, char *out, size_t len,
+                          const char *def)
+{
+    if (out == NULL || len == 0) {
+        return false;
+    }
+    if (s_nvs == 0 || !cfg_key_valid(key)) {
+        if (def != NULL) {
+            snprintf(out, len, "%s", def);
+        } else {
+            out[0] = '\0';
+        }
+        return false;
+    }
+    size_t need = len;
+    if (nvs_get_str(s_nvs, key, out, &need) != ESP_OK) {
+        if (def != NULL) {
+            snprintf(out, len, "%s", def);
+        } else {
+            out[0] = '\0';
+        }
+        return false;
+    }
+    return true;
+}
+
+void config_store_set_str(const char *key, const char *value)
+{
+    if (s_nvs == 0 || value == NULL || !cfg_key_valid(key)) {
+        return;
+    }
+    if (nvs_set_str(s_nvs, key, value) == ESP_OK) {
+        cfg_commit();
+        config_notify();
+    }
+}
+
+bool config_store_get_blob(const char *key, void *out, size_t *len)
+{
+    if (s_nvs == 0 || out == NULL || len == NULL || !cfg_key_valid(key)) {
+        return false;
+    }
+    size_t need = *len;
+    if (nvs_get_blob(s_nvs, key, out, &need) != ESP_OK) {
+        return false;
+    }
+    *len = need;
+    return true;
+}
+
+void config_store_set_blob(const char *key, const void *data, size_t len)
+{
+    if (s_nvs == 0 || data == NULL || len == 0 || !cfg_key_valid(key)) {
+        return;
+    }
+    if (nvs_set_blob(s_nvs, key, data, len) == ESP_OK) {
+        cfg_commit();
+        config_notify();
+    }
+}
+
+void config_store_erase(const char *key)
+{
+    if (s_nvs == 0 || !cfg_key_valid(key)) {
+        return;
+    }
+    if (nvs_erase_key(s_nvs, key) == ESP_OK) {
+        cfg_commit();
+        config_notify();
+    }
 }

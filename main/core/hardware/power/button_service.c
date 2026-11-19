@@ -157,8 +157,15 @@ static void button_scan(void)
                 k->press_start_us = esp_timer_get_time();
             }
             if (s_any_pressed) {
-                /* 另一键已按住 → 本次交互为双键同时按下 */
-                s_simultaneous = true;
+                /* 另一键已按住 → 只有两键按下时刻足够接近才算“双键同时按”。
+                   若另一键已经按住很久（例如上键状态异常残留），不要把本次
+                   单键操作吞成 BOTH，否则下键短按会变成息屏切换而不是音量。 */
+                const int other = 1 - i;
+                const int64_t now = esp_timer_get_time();
+                const bool close = s_keys[other].pressed &&
+                                   s_keys[other].press_start_us != 0 &&
+                                   (now - s_keys[other].press_start_us) <= 400000;
+                s_simultaneous = close;
             } else {
                 s_simultaneous = false;
             }
