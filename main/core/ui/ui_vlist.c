@@ -276,7 +276,7 @@ ui_vlist_t *ui_vlist_create(lv_obj_t *parent, int32_t w, int32_t h,
     lv_obj_set_style_radius(v->content, 0, 0);
     lv_obj_set_style_pad_all(v->content, 0, 0);
 
-    v->pool = (uint32_t)(h / row_h) + 2;
+    v->pool = (uint32_t)((h + row_h - 1) / row_h) + 2;
     v->rows = calloc(v->pool, sizeof(lv_obj_t *));
     v->row_idx = calloc(v->pool, sizeof(uint32_t));
     if (v->rows == NULL || v->row_idx == NULL) {
