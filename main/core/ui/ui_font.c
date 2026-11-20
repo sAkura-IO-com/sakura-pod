@@ -24,11 +24,13 @@ LV_FONT_DECLARE(font_ui_32);
 LV_FONT_DECLARE(font_ui_24);
 LV_FONT_DECLARE(font_ui_20);
 LV_FONT_DECLARE(font_ui_content_24);
+LV_FONT_DECLARE(font_ui_content_20);
 
 static lv_font_t *s_content_ttf;
 static lv_font_t *s_content_ttf_32;
 static lv_font_t *s_content_ttf_20;
 static lv_font_t s_content_baked;
+static lv_font_t s_content_baked_20;
 static bool s_has_baked;
 
 void ui_font_init(void)
@@ -75,9 +77,14 @@ void ui_font_init(void)
     s_content_baked.fallback = (s_content_ttf != NULL)
                                    ? s_content_ttf
                                    : (lv_font_t *)&lv_font_montserrat_24;
+
+    memcpy(&s_content_baked_20, &font_ui_content_20, sizeof(lv_font_t));
+    s_content_baked_20.fallback = (s_content_ttf_20 != NULL)
+                                      ? s_content_ttf_20
+                                      : (lv_font_t *)&lv_font_montserrat_20;
     s_has_baked = true;
 
-    ESP_LOGI(TAG, "bitmap fonts ready: 160/32/24/20px + content 24px "
+    ESP_LOGI(TAG, "bitmap fonts ready: 160/32/24/20px + content 24/20px "
                   "(baked playlist charset, ttf fallback=%s)",
              s_content_ttf != NULL ? "yes" : "no");
 }
@@ -117,6 +124,9 @@ lv_font_t *ui_font_content(void)
 
 lv_font_t *ui_font_content_small(void)
 {
+    if (s_has_baked) {
+        return &s_content_baked_20;
+    }
     if (s_content_ttf_20 != NULL) {
         return s_content_ttf_20;
     }

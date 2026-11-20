@@ -12,7 +12,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 FONT="${FONT:-assets/fonts/src/NotoSansCJKsc-Regular.otf}"
-OUT="main/core/ui/fonts/ui_font_content_24.c"
+OUT24="main/core/ui/fonts/ui_font_content_24.c"
+OUT20="main/core/ui/fonts/ui_font_content_20.c"
 CHARSET_FILE="assets/fonts/playlist_charset.txt"
 
 if [[ ! -f "$FONT" ]]; then
@@ -47,7 +48,15 @@ npx --yes lv_font_conv \
     --format lvgl --lv-include lvgl.h \
     --lv-font-name font_ui_content_24 \
     --lv-fallback lv_font_montserrat_24 \
-    -o "$OUT"
+    -o "$OUT24"
 
-echo "生成完成：$OUT"
-ls -lh "$OUT"
+npx --yes lv_font_conv \
+    --font "$FONT" --size 20 --bpp 2 --no-compress --no-kerning \
+    --range 0x20-0x7E --symbols "$SYMS" \
+    --format lvgl --lv-include lvgl.h \
+    --lv-font-name font_ui_content_20 \
+    --lv-fallback lv_font_montserrat_20 \
+    -o "$OUT20"
+
+echo "生成完成：$OUT24 $OUT20"
+ls -lh "$OUT24" "$OUT20"

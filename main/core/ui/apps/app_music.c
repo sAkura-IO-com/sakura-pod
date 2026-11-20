@@ -691,6 +691,20 @@ static void label_set_if_changed(lv_obj_t *label, const char *text,
     lv_label_set_text(label, text);
 }
 
+static void home_set_marquee(bool on)
+{
+    if (s_m.home_title != NULL) {
+        lv_label_set_long_mode(s_m.home_title,
+                               on ? LV_LABEL_LONG_SCROLL_CIRCULAR
+                                  : LV_LABEL_LONG_CLIP);
+    }
+    if (s_m.home_artist != NULL) {
+        lv_label_set_long_mode(s_m.home_artist,
+                               on ? LV_LABEL_LONG_SCROLL_CIRCULAR
+                                  : LV_LABEL_LONG_CLIP);
+    }
+}
+
 static void home_show_idle(void)
 {
     if (s_m.home_title) {
@@ -725,16 +739,29 @@ static void home_show_idle(void)
 static void home_tick(void)
 {
     if (!player_controller_is_ready()) {
-        home_show_idle();
+        if (s_page_idx == MUSIC_PAGE_HOME) home_show_idle();
         return;
     }
     player_controller_status_t st;
     player_controller_get_status(&st);
 
     if (!st.has_song || !st.has_current) {
-        home_show_idle();
+        if (s_page_idx == MUSIC_PAGE_HOME) home_show_idle();
         return;
     }
+
+    /* 当前曲目变化即使不在首页也要刷新列表高亮/定位 */
+    if (st.cur_global != s_last_cur_global) {
+        s_last_cur_global = st.cur_global;
+        update_current_display();
+        if (s_song_v) ui_vlist_refresh(s_song_v);
+        if (s_dir_v) ui_vlist_refresh(s_dir_v);
+        if (s_locate_btn != NULL) {
+            if (s_current_display < 0) lv_obj_add_flag(s_locate_btn, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_clear_flag(s_locate_btn, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (s_page_idx != MUSIC_PAGE_HOME) return;
 
     if (s_m.home_play_btn) {
         lv_obj_set_style_opa(s_m.home_play_btn, LV_OPA_COVER, 0);
@@ -770,16 +797,6 @@ static void home_tick(void)
     }
     cover_apply_pending(st.cur_global);
 
-    if (st.cur_global != s_last_cur_global) {
-        s_last_cur_global = st.cur_global;
-        update_current_display();
-        if (s_song_v) ui_vlist_refresh(s_song_v);
-        if (s_dir_v) ui_vlist_refresh(s_dir_v);
-        if (s_locate_btn != NULL) {
-            if (s_current_display < 0) lv_obj_add_flag(s_locate_btn, LV_OBJ_FLAG_HIDDEN);
-            else lv_obj_clear_flag(s_locate_btn, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1464,10 +1481,14 @@ static void page_changed(uint32_t page, void *ctx)
 {
     (void)ctx;
     const uint32_t prev = s_page_idx;
+    if (prev == MUSIC_PAGE_HOME && page != MUSIC_PAGE_HOME) {
+        home_set_marquee(false);
+    }
     if (prev == MUSIC_PAGE_SONGS && page != MUSIC_PAGE_SONGS) {
         song_scroll_save();
     }
     s_page_idx = page;
+    if (page == MUSIC_PAGE_HOME) home_set_marquee(true);
     if (page == MUSIC_PAGE_FOLDERS) {
         music_refresh_dirs();
     } else if (page == MUSIC_PAGE_SONGS) {

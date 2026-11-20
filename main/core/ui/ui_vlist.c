@@ -116,7 +116,7 @@ static lv_obj_t *row_create(ui_vlist_t *v)
     lv_obj_t *sub = lv_label_create(col);
     lv_obj_set_style_text_font(sub, ui_font_caption(), 0);
     lv_obj_set_style_text_color(sub, lv_color_hex(UI_COLOR_TEXT_2), 0);
-    lv_label_set_long_mode(sub, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_long_mode(sub, LV_LABEL_LONG_CLIP);
     lv_obj_set_width(sub, LV_PCT(100));
     lv_obj_add_flag(sub, LV_OBJ_FLAG_HIDDEN);
 
@@ -196,7 +196,8 @@ static void rebind(ui_vlist_t *v)
 static void clear_pressed_rows(ui_vlist_t *v)
 {
     for (uint32_t i = 0; i < v->pool; i++) {
-        if (v->rows[i] != NULL) {
+        if (v->rows[i] != NULL &&
+            lv_obj_has_state(v->rows[i], LV_STATE_PRESSED)) {
             lv_obj_clear_state(v->rows[i], LV_STATE_PRESSED);
         }
     }

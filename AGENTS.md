@@ -102,7 +102,11 @@ const ui_page_desc_t foo_page_desc = {
 - 歌曲显示顺序按首字母分组排序，只生成显示映射；播放/文件夹顺序不变。
 - 右侧索引栏仅歌曲页：A-Z/#，按下/拖动跳转；当前字母只高亮文字色。
 - 右下圆钮 72：按住画圈快速翻页（12 点灰环指示）；下中“当前播放”胶囊定位。
-- `ui_vlist` 已带滚动防误触：滚动中/结束后 300ms 内的点击忽略。
+- `ui_vlist` 采用稳定行绑定：行槽记录 row_idx，滚动只回收离开视口的行；
+  点击用 row_idx 回传，不能从 y 反算。滚动/300ms 内点击忽略，左右滑手势也
+  不触发点击。列表副标题固定 CLIP，仅标题允许循环滚动。
+- 歌曲列表滚动位置按文件夹保存/恢复；文件夹页计数不变时不重建列表。
+  离开首页时暂停首页标题/作者 marquee 和进度刷新，减少重绘。
 
 ## 曲库缓存 / 标签 / 读音
 
@@ -238,9 +242,10 @@ const ui_page_desc_t foo_page_desc = {
 - 音乐列表：`bash tools/gen_content_font.sh`，输入是
   `assets/fonts/playlist_charset.txt`（由 `CONFIG_POD_FONT_CHARSET_DUMP`
   从 pldata 导出）+ UI 文案；生成 `ui_font_content_24.c`（约 2160 字，+290KB）。
-- 动态内容字体：`ui_font_content()` 24px、`ui_font_content_small()` 20px、
-  `ui_font_content_title()` 32px，均由 assets 的 TinyTTF 提供缺字回退。
-  系统字体 fallback 保持 Montserrat；**不要**把 TinyTTF 设为全局 fallback。
+- 动态内容字体：`ui_font_content()` 24px、`ui_font_content_small()` 20px
+  使用曲库字符集烘焙位图（`ui_font_content_20/24.c`），缺字才回退 TinyTTF；
+  `ui_font_content_title()` 32px 为 TinyTTF。系统字体 fallback 保持 Montserrat；
+  **不要**把 TinyTTF 设为全局 fallback。
 
 ## 音乐曲库缓存 / 封面
 

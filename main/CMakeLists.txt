@@ -55,6 +55,7 @@ idf_component_register(
         "core/ui/fonts/ui_font_32.c"
         "core/ui/fonts/ui_font_display.c"
         "core/ui/fonts/ui_font_content_24.c"
+        "core/ui/fonts/ui_font_content_20.c"
         "core/ui/ui_theme.c"
         "core/ui/ui_widget.c"
         "core/ui/ui_gesture.c"
