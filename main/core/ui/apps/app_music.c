@@ -1073,7 +1073,8 @@ static lv_obj_t *list_page_create(lv_obj_t *parent, const char *title,
     lv_obj_add_flag(*out_status, LV_OBJ_FLAG_HIDDEN);
 
     int32_t list_w = UI_SCREEN_W - 2 * UI_PAGE_PAD_X - (compact ? 24 : 0);
-    int32_t list_h = UI_SCREEN_H - UI_HEADER_H - (compact ? 64 : 0);
+    /* 歌曲列表用完整高度；“当前播放”胶囊/圆环悬浮在列表之上，不再压缩列表 */
+    int32_t list_h = UI_SCREEN_H - UI_HEADER_H;
     *out_v = ui_vlist_create(host, list_w, list_h, ROW_H, 0, bind, click,
                              NULL);
     if (*out_v != NULL) {
