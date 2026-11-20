@@ -9,6 +9,16 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 0.5.3
+  espressif/esp-dsp:
+    component_hash: ed9ac175b14e0414399a2b33c525579414b5bad19a2a67b12ea212def96f9a98
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.2'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.8.2
   espressif/esp_jpeg:
     component_hash: 47d19eac5f76fac06798c04f4d2579c7ab26fd33280ed10f43d8895175376bdf
     dependencies:
@@ -46,10 +56,11 @@ dependencies:
     version: 9.5.0
 direct_dependencies:
 - espressif/cmake_utilities
+- espressif/esp-dsp
 - espressif/esp_jpeg
 - espressif/esp_lvgl_port
 - idf
 - lvgl/lvgl
-manifest_hash: 5401b598eec70f32fb1a831c1c10cb26162f3adc777520f15831b926d2c56d1f
+manifest_hash: 6acd40d1bf5dc35b5e4b775538b39f637463457d81aa39d948e8aaff197762b6
 target: esp32s31
 version: 3.0.0

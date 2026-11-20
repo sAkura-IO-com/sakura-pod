@@ -2,8 +2,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdatomic.h>
 
-#include "core/hardware/audio/audio.h"
+#include "core/api/pod_audio.h"
 #include "core/player/shuffle_player.h"
 #include "core/storage/config_store.h"
 #include "core/storage/playlist.h"
@@ -72,12 +73,16 @@ typedef enum {
     CMD_FINISHED,   /* 播放结束（自然播完/坏曲/无法播放，arg=mp3_player_stop_reason_t） */
     CMD_STOP,       /* 停止 */
     CMD_PUBLISH_TRACKS,
+    CMD_RESTORE,     /* never an explicit playback intent */
+    CMD_INTERRUPTED,
 } player_cmd_t;
 
 typedef struct {
     player_cmd_t cmd;
     uint32_t arg;    /* 通用 32 位参数 */
     uint64_t arg64;  /* 64 位参数（随机位置），仅在 CMD_PLAY_SONG_RANDOM 使用 */
+    uint32_t epoch;  /* safety event generation at enqueue */
+    uint32_t generation; /* track generation for CMD_FINISHED */
 } player_cmd_msg_t;
 
 /* ---------- 播放器状态（静态变量，供前端通过 get_status 读取） ---------- */
@@ -124,6 +129,12 @@ static player_track_callback_t s_track_callback;
 static player_track_window_t s_track_window;
 static bool s_track_publishing;
 static bool s_track_stopping;
+static pod_audio_session_t s_session;
+static atomic_uint s_play_generation, s_active_epoch;
+static atomic_bool s_interrupted, s_interrupt_pending, s_stop_pending, s_quiescing;
+static atomic_bool s_controller_busy;
+static atomic_bool s_autoplay;
+static bool s_start_paused;
 
 /* ------------------------------------------------------------------ */
 /* 位置计算辅助                                                        */
@@ -399,22 +410,21 @@ static void player_play_global(uint32_t global)
     player_publish_tracks();
     ESP_LOGI(TAG, "play #%u [%s] %s",
              (unsigned)global, s_dir_name, s_song_name);
-    esp_err_t r = mp3_player_play(s_path_buf);
+    if (atomic_load(&s_quiescing)) return;
+    const uint32_t pos = global == s_resume_global ? s_resume_pos : 0;
+    s_resume_pos = 0;
+    const uint32_t generation = atomic_fetch_add(&s_play_generation, 1) + 1;
+    const uint32_t epoch = atomic_load(&s_active_epoch);
+    const bool paused = s_start_paused || atomic_load(&s_interrupted) || epoch != pod_audio_intent_epoch();
+    esp_err_t r = mp3_player_start(s_path_buf, s_session, paused, pos, generation, epoch);
     if (r != ESP_OK) {
-        ESP_LOGE(TAG, "mp3_player_play failed: %s", esp_err_to_name(r));
+        s_autoplay = false;
+        ESP_LOGE(TAG, "mp3_player_start failed: %s", esp_err_to_name(r));
         return;
     }
-    /* 开机续播：只在恢复的那首歌上 seek 一次。mp3_player_seek 会挂起请求，
-       播放任务打开文件后自动应用，不需要等解码器就绪。 */
-    if (s_resume_pos > 0 && global == s_resume_global) {
-        const uint32_t pos = s_resume_pos;
-        s_resume_pos = 0;
-        if (pos > 0 && mp3_player_seek(pos) == ESP_OK) {
-            ESP_LOGI(TAG, "resume seek to %u s", (unsigned)pos);
-        }
-    } else {
-        s_resume_pos = 0;
-    }
+    /* start can wait for the old decoder. A safety event in that interval wins. */
+    if (atomic_load(&s_interrupted) || epoch != pod_audio_intent_epoch()) mp3_player_pause();
+    if (atomic_load(&s_quiescing) || atomic_load(&s_stop_pending)) mp3_player_stop();
 }
 
 /* ------------------------------------------------------------------ */
@@ -430,11 +440,11 @@ static void player_post_cmd(player_cmd_t cmd, uint32_t arg)
     player_cmd_msg_t m;
     memset(&m, 0, sizeof(m));
     m.cmd = cmd;
+    m.epoch = pod_audio_intent_epoch();
     m.arg = arg;
-    /* 非阻塞投递：队列满则丢弃（控制器正忙时丢掉一两条控制命令影响不大），避免在高频点按或切歌时阻塞调用方（LVGL 等）线程 */
-    if (xQueueSend(s_queue, &m, 0) != pdTRUE) {
-        ESP_LOGW(TAG, "command queue full, drop cmd=%d", (int)cmd);
-    }
+    /* Also used by the 6KB service callback: enqueue only, no logging/Flash/waits.
+     * Safety interruption/STOP use separate atomic latches when this queue is full. */
+    xQueueSend(s_queue, &m, 0);
 }
 
 /* 带 64 位参数的投递（随机位置恢复） */
@@ -446,6 +456,7 @@ static void player_post_cmd64(player_cmd_t cmd, uint64_t arg64)
     player_cmd_msg_t m;
     memset(&m, 0, sizeof(m));
     m.cmd = cmd;
+    m.epoch = pod_audio_intent_epoch();
     m.arg64 = arg64;
     if (xQueueSend(s_queue, &m, 0) != pdTRUE) {
         ESP_LOGW(TAG, "command queue full, drop cmd=%d", (int)cmd);
@@ -453,34 +464,89 @@ static void player_post_cmd64(player_cmd_t cmd, uint64_t arg64)
 }
 
 /* 播放停止回调（在播放任务 Core1 上下文执行） */
-static void player_stopped_cb(mp3_player_stop_reason_t reason)
+static void player_stopped_cb(mp3_player_stop_reason_t reason, uint32_t generation)
 {
-    if (reason == MP3_STOP_USER) {
+    if (!s_queue || atomic_load(&s_quiescing)) return;
+    player_cmd_msg_t msg = {
+        .cmd = CMD_FINISHED, .arg = reason, .generation = generation,
+        .epoch = atomic_load(&s_active_epoch),
+    };
+    /* Losing a finish must stop, not synthesize an automatic playback intent. */
+    if (xQueueSend(s_queue, &msg, 0) != pdTRUE &&
+        generation == atomic_load(&s_play_generation)) s_autoplay = false;
+}
+
+static void player_session_callback(const pod_audio_session_event_t *event, void *context)
+{
+    (void)context;
+    if (!event) return;
+    const audio_command_t command = event->command;
+    if (command == AUDIO_COMMAND_INTERRUPTED || command == AUDIO_COMMAND_STOP) {
+        /* Not queue-dependent: old commands/FINISHED cannot undo this latch.
+         * Service has already gated streams; this callback never takes an audio
+         * lock, waits for a producer, writes Flash or calls deep_worker. */
+        atomic_store(&s_interrupted, true);
+        mp3_player_interrupt();
+        if (command == AUDIO_COMMAND_STOP) {
+            atomic_store(&s_stop_pending, true);
+            mp3_player_stop();
+        }
+        atomic_store(&s_interrupt_pending, true);
+        player_post_cmd(CMD_INTERRUPTED, 0);
         return;
     }
-    player_post_cmd(CMD_FINISHED, (uint32_t)reason);
+    if (atomic_load(&s_quiescing)) return;
+    player_cmd_t cmd;
+    switch (command) {
+    case AUDIO_COMMAND_PLAY: cmd = CMD_PLAY; break;
+    case AUDIO_COMMAND_PAUSE: cmd = CMD_PAUSE; break;
+    case AUDIO_COMMAND_TOGGLE: cmd = CMD_TOGGLE; break;
+    case AUDIO_COMMAND_NEXT: cmd = CMD_NEXT; break;
+    case AUDIO_COMMAND_PREVIOUS: cmd = CMD_PREV; break;
+    default: return;
+    }
+    /* Preserve the service event's epoch, rather than sampling a newer one. */
+    player_cmd_msg_t msg = { .cmd = cmd, .epoch = event->epoch };
+    if (s_queue) xQueueSend(s_queue, &msg, 0);
+}
+
+/* Only call for a real user play/resume/track selection, never restoration or EOF. */
+static bool player_activate(uint32_t epoch)
+{
+    if (atomic_load(&s_quiescing) || epoch != pod_audio_intent_epoch()) return false;
+    pod_audio_system_status_t system;
+    pod_audio_system_status(&system);
+    if (system.shutting_down) return false;
+    if (pod_audio_session_activate_at(s_session, epoch) != ESP_OK) return false;
+    if (epoch != pod_audio_intent_epoch()) return false;
+    atomic_store(&s_interrupted, false);
+    if (epoch != pod_audio_intent_epoch()) {
+        atomic_store(&s_interrupted, true);
+        return false;
+    }
+    atomic_store(&s_active_epoch, epoch);
+    s_autoplay = true;
+    s_start_paused = false;
+    s_bad_skip_count = 0;
+    return true;
 }
 
 /* 前向声明：暂停/停止在下面的命令处理里用到（定义见 player_persist_position 之后） */
 static void player_persist_position(void);
 
-static void player_cmd_play(void)
+static void player_cmd_play(uint32_t epoch)
 {
     mp3_player_state_t st = mp3_player_get_state();
-    if (st == MP3_STATE_PAUSED) {
-        mp3_player_resume();
-    } else if (st == MP3_STATE_IDLE) {
-        player_play_global(s_cur_global);
-    }
+    if (st == MP3_STATE_IDLE) player_play_global(s_cur_global);
+    else mp3_player_resume_at(epoch); /* explicit PLAY also releases a not-yet-observed boot gate */
 }
 
 static void player_cmd_pause(void)
 {
-    if (mp3_player_get_state() == MP3_STATE_PLAYING) {
-        mp3_player_pause();
-        /* 暂停时保存当前歌曲（NightPlayer 原版机制：不记忆秒数位置，开机从歌曲开头开始）；随机模式下同步保存随机位置… */
-        player_persist_position();
-    }
+    s_autoplay = false;
+    mp3_player_pause();
+    player_persist_position();
+    config_store_set_was_playing(false);
 }
 
 /* 把当前播放现场落盘（暂停/停止时用）：歌曲下标与随机位置各自持久化，两个 setter 内部都做了"值未变直接返回"的短路 */
@@ -490,24 +556,9 @@ static void player_persist_position(void)
         return;
     }
     config_store_set_last_song(s_cur_global);
-    const uint32_t pos = mp3_player_get_position_s();
-    if (pos > 0) {
-        config_store_set_last_pos(pos);
-    }
+    config_store_set_last_pos(mp3_player_get_position_s());
     if (s_shuffle) {
         config_store_set_shuffle_pos(s_shuffle_pos);
-    }
-}
-
-static void player_cmd_toggle(void)
-{
-    mp3_player_state_t st = mp3_player_get_state();
-    if (st == MP3_STATE_PLAYING) {
-        mp3_player_pause();
-    } else if (st == MP3_STATE_PAUSED) {
-        mp3_player_resume();
-    } else {
-        player_play_global(s_cur_global);
     }
 }
 
@@ -542,7 +593,34 @@ static void player_task(void *arg)
     player_cmd_msg_t msg;
 
     while (true) {
-        if (xQueueReceive(s_queue, &msg, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        atomic_store(&s_controller_busy, true);
+        if (atomic_load(&s_quiescing)) {
+            atomic_store(&s_controller_busy, false);
+            vTaskDelay(1);
+            continue;
+        }
+        /* Poll a reliable latch even if the ordinary control queue is full. */
+        if (atomic_exchange(&s_interrupt_pending, false)) {
+            s_autoplay = false;
+            bool stop = atomic_exchange(&s_stop_pending, false);
+            if (stop) mp3_player_stop();
+            else mp3_player_pause();
+            pod_audio_system_status_t system;
+            pod_audio_system_status(&system);
+            /* Shutdown already saved the pre-stop intent. Do not overwrite it. */
+            if (!system.shutting_down) {
+                player_persist_position();
+                config_store_set_was_playing(false);
+            }
+        }
+        /* Keep the controllable session through pause/automatic track gaps; only
+         * stop/close yields the media-key target, not a temporary lack of PCM. */
+        pod_audio_session_set_state(s_session, s_autoplay || mp3_player_get_state() != MP3_STATE_IDLE);
+        atomic_store(&s_controller_busy, false);
+        BaseType_t received = xQueueReceive(s_queue, &msg, pdMS_TO_TICKS(50));
+        atomic_store(&s_controller_busy, true);
+        if (atomic_load(&s_quiescing)) continue;
+        if (received != pdTRUE) {
             /* 空闲周期：每 30s 把播放进度落盘（掉电/硬件关机也能续播） */
             static int64_t s_last_autosave_us;
             if (s_ready && mp3_player_get_state() == MP3_STATE_PLAYING) {
@@ -554,22 +632,39 @@ static void player_task(void *arg)
             }
             continue;
         }
+        if (atomic_load(&s_quiescing)) continue;
+        if (msg.epoch != pod_audio_intent_epoch()) continue;
+        pod_audio_system_status_t system;
+        pod_audio_system_status(&system);
+        if (system.shutting_down) { mp3_player_stop(); continue; }
         switch (msg.cmd) {
-        case CMD_PLAY:       player_cmd_play(); break;
-        case CMD_PAUSE:      player_cmd_pause(); break;
-        case CMD_TOGGLE:     player_cmd_toggle(); break;
-        case CMD_NEXT:       player_play_global(player_manual_next()); break;
-        case CMD_PREV:       player_play_global(player_manual_prev()); break;
-        case CMD_SEEK:       mp3_player_seek(msg.arg); break;
+        case CMD_PLAY:
+            if (player_activate(msg.epoch)) player_cmd_play(msg.epoch);
+            break;
+        case CMD_PAUSE: player_cmd_pause(); break;
+        case CMD_TOGGLE:
+            if (mp3_player_get_state() == MP3_STATE_PLAYING) player_cmd_pause();
+            else if (player_activate(msg.epoch)) player_cmd_play(msg.epoch);
+            break;
+        case CMD_NEXT:
+            if (player_activate(msg.epoch)) player_play_global(player_manual_next());
+            break;
+        case CMD_PREV:
+            if (player_activate(msg.epoch)) player_play_global(player_manual_prev());
+            break;
+        case CMD_SEEK: mp3_player_seek(msg.arg); break; /* seek is not a resume intent */
         case CMD_PLAY_SONG:
-            /* 用户从列表指定播放（或顺序模式开机恢复）：随机模式下视为"重新随机"——重新生成随机位置并定位到该歌曲 */
-            if (s_shuffle) {
-                player_shuffle_relocate(msg.arg);
-            }
+            if (msg.arg >= s_song_count || !player_activate(msg.epoch)) break;
+            if (s_shuffle) player_shuffle_relocate(msg.arg);
+            player_play_global(msg.arg);
+            break;
+        case CMD_RESTORE:
+            s_autoplay = !s_start_paused && !atomic_load(&s_interrupted);
             player_play_global(msg.arg);
             break;
         case CMD_PLAY_SONG_RANDOM: {
-            /* 随机模式恢复现场：按保存的随机位置播放（不重新生成） */
+            s_autoplay = !s_start_paused && !atomic_load(&s_interrupted);
+            /* 随机模式恢复现场：按保存的随机位置播放（不重新生成、不激活会话） */
             if (s_shuffle && s_shuffle_inited && s_shuffle_dir < s_dir_count) {
                 const playlist_dir_entry_t *dir = playlist_dir_at(s_shuffle_dir);
                 int32_t in_dir = shuffle_player_get_index_at(msg.arg64);
@@ -592,12 +687,15 @@ static void player_task(void *arg)
             break;
         case CMD_PUBLISH_TRACKS: player_publish_tracks(); break;
         case CMD_FINISHED: {
-            /* 播放结束收口（arg = mp3_player_stop_reason_t） */
+            /* Completion belongs to one producer, not whichever song is current now.
+             * USER/output cancellation must never enter the bad-track skip path. */
             mp3_player_stop_reason_t reason = (mp3_player_stop_reason_t)msg.arg;
-            /* 兜底：报"自然播完"但从未解码出任何音频（总时长仍为 0，如门禁后数据不足的残废文件）→ 仍按数据损坏处理… */
-            if (reason == MP3_STOP_NATURAL && mp3_player_get_duration_s() == 0) {
-                reason = MP3_STOP_DATA_CORRUPT;
+            if (msg.generation != atomic_load(&s_play_generation)) break;
+            if (reason == MP3_STOP_USER || reason == MP3_STOP_OUTPUT_ERROR) {
+                s_autoplay = false;
+                break;
             }
+            if (!s_autoplay || atomic_load(&s_interrupted) || pod_audio_media_blocked()) break;
             if (reason == MP3_STOP_NATURAL) {
                 s_bad_skip_count = 0;
                 player_play_global(player_auto_next());
@@ -613,6 +711,7 @@ static void player_task(void *arg)
                 /* 覆盖为"连续坏曲过多"事件：无论何时被 UI 拉取都提示 */
                 player_set_bad_event(PLAYER_EVENT_TOO_MANY_BAD);
                 config_store_set_was_playing(false);
+                s_autoplay = false;
                 break;   /* 保持 IDLE，不再续播 */
             }
             ESP_LOGW(TAG, "bad track (reason=%d), auto skip next (#%u/%u)",
@@ -621,14 +720,21 @@ static void player_task(void *arg)
             player_play_global(player_auto_next());
             break;
         }
+        case CMD_INTERRUPTED: break; /* handled by the lossless latch at loop top */
         case CMD_STOP:
-            /* 停止前保存当前歌曲（NightPlayer 原版机制：不记忆秒数位置）；随机模式下同步保存随机位置。两个字段合并成一次 blob 写 */
+            s_autoplay = false;
+            config_store_set_was_playing(false);
+            /* Stop preserves position, but explicitly disables automatic continuation. */
             if (mp3_player_get_state() != MP3_STATE_IDLE) {
                 player_persist_position();
             }
             mp3_player_stop();
             break;
         default: break;
+        }
+        if (msg.epoch != pod_audio_intent_epoch()) {
+            s_autoplay = false;
+            mp3_player_pause();
         }
     }
 }
@@ -663,12 +769,28 @@ esp_err_t player_controller_init(void)
         ESP_LOGE(TAG, "create command queue failed");
         return ESP_ERR_NO_MEM;
     }
+    atomic_store(&s_quiescing, false);
+    atomic_store(&s_interrupted, false);
+    atomic_store(&s_interrupt_pending, false);
+    atomic_store(&s_stop_pending, false);
+    atomic_store(&s_active_epoch, pod_audio_intent_epoch());
+    s_autoplay = false;
+    s_start_paused = !config_store_get_was_playing();
+    s_session = pod_audio_session_register(player_session_callback, NULL);
+    if (!s_session) {
+        vQueueDelete(s_queue);
+        s_queue = NULL;
+        playlist_deinit();
+        return ESP_ERR_INVALID_STATE;
+    }
     BaseType_t ret = xTaskCreatePinnedToCore(player_task, "player_ctrl",
                                              PLAYER_TASK_STACK, NULL,
                                              PLAYER_TASK_PRIO, &s_task,
                                              PLAYER_TASK_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "create controller task failed");
+        pod_audio_session_unregister(s_session);
+        s_session = 0;
         vQueueDelete(s_queue);
         s_queue = NULL;
         return ESP_ERR_NO_MEM;
@@ -698,8 +820,8 @@ esp_err_t player_controller_init(void)
     s_resume_global = 0;
     s_resume_pos = 0;
 
-    /* 关机前播放状态记忆（NVS）：false=伪关机前已暂停/停止 → 开机只恢复 当前歌曲不自动播放，随后紧跟 CMD_PAUSE 停在暂停态 */
-    const bool resume_paused = !config_store_get_was_playing();
+    /* This flag is supplied at stream open: no play-then-pause leakage. */
+    const bool resume_paused = s_start_paused;
 
     /* 恢复随机播放开关（NVS）：开启时按"当前列表"（上次播放歌曲所在目录） */
     s_shuffle = config_store_get_shuffle();
@@ -747,24 +869,16 @@ esp_err_t player_controller_init(void)
             player_post_cmd64(CMD_PLAY_SONG_RANDOM, s_shuffle_pos);
             config_store_set_shuffle_pos(s_shuffle_pos);
         }
-        /* 关机前已暂停：恢复当前歌曲后立即暂停（不自动出声） */
-        if (resume_paused) {
-            player_post_cmd(CMD_PAUSE, 0);
-        }
     } else if (has_last && last_global < s_song_count) {
         s_resume_global = last_global;
         s_resume_pos = saved_sec;
         ESP_LOGI(TAG, "resume last song #%u (pos %u s)%s",
                  (unsigned)last_global, (unsigned)s_resume_pos,
                  resume_paused ? " (paused, no auto play)" : "");
-        player_post_cmd(CMD_PLAY_SONG, last_global);
-        /* 关机前已暂停：恢复当前歌曲后立即暂停（不自动出声） */
-        if (resume_paused) {
-            player_post_cmd(CMD_PAUSE, 0);
-        }
+        player_post_cmd(CMD_RESTORE, last_global);
     } else {
         ESP_LOGI(TAG, "no last song record, play first song");
-        player_post_cmd(CMD_PLAY_SONG, 0);
+        player_post_cmd(CMD_RESTORE, 0);
     }
     return ESP_OK;
 }
@@ -778,17 +892,20 @@ bool player_controller_is_ready(void)
    否则正在跑的任务会访问失效映射 */
 void player_controller_deinit(void)
 {
-    /* 1. 停止播放：若当前有曲目，先停并等解码任务退出（最多 1s） */
-    if (mp3_player_get_state() != MP3_STATE_IDLE) {
-        mp3_player_stop();
-        uint32_t wait = 0;
-        while (mp3_player_get_state() != MP3_STATE_IDLE && wait < 1000) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            wait += 10;
-        }
+    atomic_store(&s_quiescing, true);
+    pod_audio_session_unregister(s_session); /* joins in-flight callbacks before queue deletion */
+    s_session = 0;
+    mp3_player_stop();
+    unsigned waited = 0;
+    while (atomic_load(&s_controller_busy) && waited < 3500) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        waited += 10;
     }
-
-    /* 2. 取消自然播完回调（避免播放任务向已删队列投递 CMD_FINISHED） */
+    if (atomic_load(&s_controller_busy) || mp3_player_wait_stopped(3000) != ESP_OK) {
+        ESP_LOGE(TAG, "deinit timeout: keep queue and playlist mapped until producers exit");
+        return;
+    }
+    /* No producer or callback can now access the queue or SD metadata. */
     mp3_player_set_stopped_callback(NULL);
 
     /* 不能把控制任务挂起在通知回调持有的锁内。 */
@@ -806,6 +923,8 @@ void player_controller_deinit(void)
     /* 3. 挂起控制器任务（Core0，可能阻塞在 xQueueReceive） */
     if (s_task != NULL) {
         vTaskSuspend(s_task);
+        vTaskDelete(s_task);
+        s_task = NULL;
     }
 
     /* 4. 删除命令队列 */

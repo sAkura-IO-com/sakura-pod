@@ -2,6 +2,7 @@ idf_component_register(
     SRCS 
         "main.cpp"
         "core/diag/mem_log.c"
+        "core/diag/audio_selftest.c"
         "core/diag/font_charset_dump.c"
         "core/hardware/display.c"
         "core/hardware/touch.c"
@@ -15,12 +16,17 @@ idf_component_register(
         "core/hardware/audio/audio.c"
         "core/hardware/audio/cs43131.c"
         "core/hardware/audio/mp3_player.c"
+        "core/audio/audio_service.c"
+        "core/audio/audio_mixer.c"
+        "core/audio/audio_resampler.c"
         "core/audio_decoders/audio_decoder.c"
         "core/audio_decoders/minimp3_impl.c"
         "core/audio_decoders/dr_flac_impl.c"
         "core/net/net_infra.c"
+        "core/net/bt_audio_profile.c"
         "core/storage/assets.c"
         "core/storage/config_store.c"
+        "core/storage/fat_fast.c"
         "core/storage/fs_scan.c"
         "core/storage/playlist.c"
         "core/storage/playlist_builder.c"
@@ -41,6 +47,7 @@ idf_component_register(
         "core/utils/sleep_timer.c"
         "core/utils/fake_shutdown.c"
         "core/api/pod_audio.c"
+        "core/api/pod_bt.c"
         "core/api/pod_config.c"
         "core/api/pod_fs.c"
         "core/api/pod_power.c"
@@ -96,6 +103,7 @@ idf_component_register(
         esp_event
         nvs_flash
         bt
+        esp-dsp
         esp_partition
         fatfs
         vfs
@@ -164,6 +172,11 @@ foreach(_set ${_patch_sets})
         message(STATUS "构建期补丁：已是最新，无需回写（${_set_name}）")
     endif()
 endforeach()
+
+set_source_files_properties(
+    "core/audio/audio_mixer.c"
+    "core/audio/audio_resampler.c"
+    PROPERTIES COMPILE_OPTIONS "-O2")
 
 # 第三方解码库：单文件实现，关告警并固定 -O2
 set_source_files_properties(

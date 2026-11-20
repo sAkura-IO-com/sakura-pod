@@ -1,10 +1,10 @@
 #include "core/utils/power_service.h"
 
 #include <assert.h>
+#include <stdatomic.h>
 
 #include "core/hardware/power/battery.h"
 #include "core/hardware/display.h"
-#include "core/hardware/audio/audio.h"
 #include "core/storage/config_store.h"
 #include "core/api/pod_audio.h"
 #include "core/ui/ui_gesture.h"
@@ -33,15 +33,17 @@ static const char *TAG = "power_service";
 #define POWER_SVC_TASK_PRIO  1
 #define POWER_SVC_TASK_CORE  1
 
-/* 固定频率（MHz）：亮屏锁 320MHz（S31 CPLL 最高档）；息屏统一 80MHz OGG 换 Tremor 定点解码后… */
+/* 音频活动时保留 SBC 编码和多路 FIR 的执行预算。 */
 #define PM_CPU_FREQ_ON_MHZ  320
 #define PM_CPU_FREQ_OFF_MHZ 80
 
 /* S31 平台说明：S3 时代的"暂停超时自动伪关机"与"低电压自动伪关机"两条策略都依赖 deep sleep 伪关机… */
 
 /* 息屏状态与状态切换互斥锁：screen_off/screen_on 可能来自不同任务（按键任务/守护任务）… */
-static bool s_screen_off = false;
+static atomic_bool s_screen_off;
+static atomic_bool s_audio_active;
 static SemaphoreHandle_t s_mux = NULL;
+static SemaphoreHandle_t s_pm_mux;
 
 /* 最近一次用户活动时刻（esp_timer，us）：按键/触摸时刷新；守护任务读取… */
 static volatile int64_t s_last_activity_us = 0;
@@ -49,17 +51,31 @@ static volatile int64_t s_last_activity_us = 0;
 /* "保持亮屏"抑制标志（网络对时等长流程）：true 时跳过无操作自动息屏检查 */
 static volatile bool s_hold_awake = false;
 
-/* 固定 CPU 频率（esp_pm_configure 强制 max=min=目标值）：返回 ESP_OK 成功… */
+static int screen_off_frequency(void)
+{
+    return atomic_load(&s_audio_active) ? PM_CPU_FREQ_ON_MHZ : PM_CPU_FREQ_OFF_MHZ;
+}
+
 static esp_err_t power_service_set_cpu_freq(int mhz)
 {
-    /* 不要缓存“上次设置值”：任何别的路径（失败的亮屏回滚、库内部调频）
-       都可能让实际频率与缓存不一致，缓存会直接跳过息屏降频。 */
+    xSemaphoreTake(s_pm_mux, portMAX_DELAY);
+    if (mhz == PM_CPU_FREQ_OFF_MHZ) mhz = screen_off_frequency();
     const esp_pm_config_t pm_cfg = {
         .max_freq_mhz = mhz,
         .min_freq_mhz = mhz,
-        .light_sleep_enable = false,   /* 息屏不是睡眠：只固定频率，不 light sleep */
+        .light_sleep_enable = false,
     };
-    return esp_pm_configure(&pm_cfg);
+    esp_err_t result = esp_pm_configure(&pm_cfg);
+    xSemaphoreGive(s_pm_mux);
+    return result;
+}
+
+void power_service_set_audio_active(bool active)
+{
+    atomic_store(&s_audio_active, active);
+    if (s_pm_mux) {
+        power_service_set_cpu_freq(s_screen_off ? PM_CPU_FREQ_OFF_MHZ : PM_CPU_FREQ_ON_MHZ);
+    }
 }
 
 /* 触摸活动回调（LVGL 任务上下文，已持锁）：按下即视为一次用户活动 */
@@ -85,13 +101,12 @@ static void power_service_task(void *arg)
         /* 电池健康保护（4.0V 软件限充）：每秒检查一次，达到 4.0V 停充、降到 3.9V 恢复；保护关闭时几乎零开销（快速返回） */
         battery_health_protection_tick();
 
-        /* 兜底：息屏状态必须锁在 80MHz。若某次亮屏失败/库内部调频把 CPU
-           留在 320MHz，这里在一秒内纠正并留下日志（发热问题现场证据）。 */
         if (s_screen_off) {
             const int actual_mhz = (int)(esp_clk_cpu_freq() / 1000000);
-            if (actual_mhz > PM_CPU_FREQ_OFF_MHZ) {
-                ESP_LOGW(TAG, "screen off but CPU=%d MHz, force %d MHz",
-                         actual_mhz, PM_CPU_FREQ_OFF_MHZ);
+            const int target_mhz = screen_off_frequency();
+            if (actual_mhz != target_mhz) {
+                ESP_LOGW(TAG, "screen off CPU=%d MHz, audio-aware target=%d MHz",
+                         actual_mhz, target_mhz);
                 power_service_set_cpu_freq(PM_CPU_FREQ_OFF_MHZ);
             }
         }
@@ -116,6 +131,9 @@ void power_service_init(void)
     if (inited) {
         return;
     }
+
+    s_pm_mux = xSemaphoreCreateMutex();
+    assert(s_pm_mux);
 
     /* 1. 初始固定 320MHz（亮屏状态） */
     if (power_service_set_cpu_freq(PM_CPU_FREQ_ON_MHZ) != ESP_OK) {
@@ -174,8 +192,7 @@ static void power_service_do_screen_off(void *arg)
     /* 2. 挂起 LVGL：停止 tick（LVGL 时间冻结）+ 挂起任务（停止刷屏与触摸轮询） */
     lvgl_port_suspend();
 
-    /* 3. 息屏固定 80MHz（播放/暂停一致） */
-    int off_mhz = PM_CPU_FREQ_OFF_MHZ;
+    int off_mhz = screen_off_frequency();
     if (power_service_set_cpu_freq(off_mhz) != ESP_OK) {
         ESP_LOGW(TAG, "esp_pm_configure(%dMHz) failed, freq unchanged", off_mhz);
     }
@@ -278,7 +295,7 @@ void power_service_screen_on(void)
         s_screen_off = true;
         power_service_set_cpu_freq(PM_CPU_FREQ_OFF_MHZ);
         ESP_LOGE(TAG, "screen on incomplete, keep screen OFF + CPU %d MHz for retry",
-                 PM_CPU_FREQ_OFF_MHZ);
+                 screen_off_frequency());
     }
 
     /* 重置活动计时：刚亮屏，避免立刻再次自动息屏 */

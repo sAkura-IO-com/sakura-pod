@@ -55,6 +55,7 @@ typedef int esp_err_t;
 #define ESP_ERR_NO_MEM 0x101
 #define ESP_ERR_INVALID_ARG 0x102
 #define ESP_ERR_NOT_FOUND 0x105
+#define ESP_ERR_TIMEOUT 0x107
 static inline const char *esp_err_to_name(int r) { (void)r; return "mock"; }
 """,
     "esp_log.h": """#pragma once
@@ -74,6 +75,9 @@ PREFIX = r'''
 #include <assert.h>
 #include <inttypes.h>
 #include <setjmp.h>
+#include <stdatomic.h>
+#include "core/audio/audio_types.h"
+typedef audio_session_t pod_audio_session_t;
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -117,13 +121,27 @@ typedef void *TaskHandle_t;
 static unsigned critical_depth;
 #define taskENTER_CRITICAL(p) do { (void)(p); CHECK(critical_depth++ == 0); } while (0)
 #define taskEXIT_CRITICAL(p) do { (void)(p); CHECK(critical_depth-- == 1); } while (0)
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(p) taskENTER_CRITICAL(p)
+#define portEXIT_CRITICAL(p) taskEXIT_CRITICAL(p)
 static int s_event_mux;
 static struct {
+    int state;
+    char err[64];
+    bool task_running;
     lv_obj_t *home_cover_img, *home_cover_icon;
     lv_image_dsc_t cover_dsc;
     bool cover_valid;
     uint32_t cover_song;
 } s_m;
+static void music_boot_task(void *arg);
+static unsigned boot_creates;
+static int xTaskCreatePinnedToCore(void (*fn)(void *), const char *name, unsigned stack,
+                                   void *arg, int prio, void *handle, int core) {
+    (void)fn; (void)name; (void)arg; (void)prio; (void)handle; (void)core;
+    CHECK(stack >= 16384); boot_creates++; return pdPASS;
+}
 static lv_obj_t img_obj, icon_obj, bg_obj, page_obj;
 static lv_obj_t *s_home_bg = &bg_obj, *s_home_page = &page_obj;
 static lv_image_dsc_t s_home_bg_dsc;
@@ -293,11 +311,22 @@ static esp_err_t mp3_player_play(const char *path) {
     CHECK(context == CONTROLLER && path[0]); audio_calls++; if (audio_hook) audio_hook(); return ESP_OK;
 }
 static esp_err_t mp3_player_seek(uint32_t pos) { (void)pos; return ESP_OK; }
+static esp_err_t mp3_player_start(const char *path, audio_session_t session, bool paused,
+                                   uint32_t position, uint32_t generation, uint32_t epoch) {
+    (void)session; (void)paused; (void)generation; (void)epoch;
+    mp3_player_seek(position); return mp3_player_play(path);
+}
+static void mp3_player_pause(void) {}
+static esp_err_t mp3_player_wait_stopped(uint32_t timeout) { (void)timeout; return ESP_OK; }
+static void pod_audio_session_unregister(pod_audio_session_t session) { (void)session; }
+static uint32_t pod_audio_intent_epoch(void) { return 0; }
 static mp3_player_state_t mp3_player_get_state(void) { return MP3_STATE_IDLE; }
 static void mp3_player_stop(void) { stop_calls++; }
 static void mp3_player_set_stopped_callback(void *cb) { CHECK(cb == NULL); }
-static void vTaskDelay(unsigned ticks) { now_us += ticks * 1000; CHECK(!"unexpected blocking deinit"); }
+static bool delay_allowed;
+static void vTaskDelay(unsigned ticks) { now_us += ticks * 1000; CHECK(delay_allowed || !"unexpected blocking deinit"); }
 static void vTaskSuspend(void *task) { CHECK(task); suspend_calls++; }
+static void vTaskDelete(void *task) { CHECK(task); }
 static void vQueueDelete(void *queue) { CHECK(queue); }
 static int xQueueSend(void *q, const void *msg, unsigned ticks);
 void playlist_deinit(void);
@@ -753,6 +782,47 @@ static void test_deinit_invalidates_before_unmap(void) {
     CHECK(hook_calls == 1 && suspend_calls == 1 && decodes[10] == 0 && cache_count() == 0);
     CHECK(live_bytes == 0); assert_display(UINT32_MAX, false);
 }
+static void music_boot_task(void *arg) { (void)arg; CHECK(!"host harness must not run the boot task"); }
+static void test_quiesce_blocks_new_reads(void) {
+    setup(); one(10); run_worker(); tick();
+    CHECK(read_total == 1);
+    CHECK(music_background_quiesce(100) == ESP_OK);
+    CHECK(s_bg_stopping && !s_cover_io_active);
+    one(20); run_worker();
+    CHECK(read_total == 1 && reads[20] == 0);
+    music_boot_start();
+    CHECK(boot_creates == 0 && !s_m.task_running);
+    CHECK(music_background_quiesce(0) == ESP_OK);
+}
+static void quiesce_during_read(void) {
+    CHECK(context == WORKER && s_cover_io_active);
+    delay_allowed = true;
+    /* Active SD read cannot finish in time: caller must keep the card mounted. */
+    CHECK(music_background_quiesce(50) == ESP_ERR_TIMEOUT);
+    CHECK(s_bg_stopping && s_cover_io_active);
+    delay_allowed = false;
+}
+static void test_quiesce_waits_active_read(void) {
+    setup(); one(10);
+    set_hook(READ_EVENT, 10, quiesce_during_read); run_worker();
+    CHECK(hook_calls == 1 && reads[10] == 1 && !s_cover_io_active);
+    CHECK(music_background_quiesce(100) == ESP_OK);
+    one(20); run_worker();
+    CHECK(read_total == 1 && reads[20] == 0);
+}
+static void test_quiesce_scan_timeout(void) {
+    setup();
+    music_boot_start();
+    CHECK(boot_creates == 1 && s_m.task_running);
+    delay_allowed = true;
+    CHECK(music_background_quiesce(30) == ESP_ERR_TIMEOUT);
+    delay_allowed = false;
+    CHECK(s_bg_stopping);
+    music_boot_start(); CHECK(boot_creates == 1);
+    one(10); run_worker(); CHECK(read_total == 0);
+    s_m.task_running = false;
+    CHECK(music_background_quiesce(100) == ESP_OK);
+}
 '''
 
 CASES = [
@@ -772,6 +842,7 @@ CASES = [
     "player_single_and_one_song", "player_publication_guards",
     "player_shuffle_peek_does_not_advance", "player_duplicate_paths_preserve_indices",
     "deinit_invalidates_before_unmap",
+    "quiesce_blocks_new_reads", "quiesce_waits_active_read", "quiesce_scan_timeout",
 ]
 
 
@@ -787,6 +858,8 @@ def build_harness(directory, baseline_ref, sanitize):
     chunks.append(between(player, "static uint32_t player_find_dir(", "/* ------------------------------------------------------------------ */\n/* 命令队列与任务", PLAYER))
     for name in ("player_post_cmd", "player_controller_set_track_callback", "player_controller_deinit"):
         chunks.append(function(player, name, PLAYER))
+    chunks.append(between(music, "typedef enum {\n    M_IDLE", "static struct {", MUSIC))
+    chunks.append(between(music, "/* 关机屏障", "#define COVER_CACHE_SIZE", MUSIC))
     chunks.append(between(music, "#define COVER_CACHE_SIZE", "static void home_tick(void);", MUSIC))
     chunks.append(between(music, "static bool cover_resize_square(", "/* ------------------------------------------------------------------ */\n/* 首页", MUSIC))
     for name in ("home_set_gradient", "home_default_gradient", "home_apply_cover_gradient"):
@@ -794,6 +867,8 @@ def build_harness(directory, baseline_ref, sanitize):
         for symbol in ("home_set_gradient", "home_default_gradient", "home_apply_cover_gradient"):
             old = old.replace(symbol, "baseline_" + symbol)
         chunks.append(old)
+    for name in ("music_fail", "music_boot_start", "music_background_quiesce"):
+        chunks.append(function(music, name, MUSIC))
     chunks.append(SUPPORT)
     dispatch = "\n".join(f'    if (!strcmp(argv[1], "{name}")) {{ test_{name}(); cleanup(); return 0; }}' for name in CASES)
     chunks.append('int main(int argc, char **argv) { CHECK(argc == 2);\n' + dispatch + '\n    return 2;\n}\n')

@@ -46,10 +46,11 @@ esp_err_t player_controller_init(void);
 /** @brief 控制器是否已就绪（初始化成功且已加载播放列表） */
 bool player_controller_is_ready(void);
 
-/** 释放播放控制器（重新扫描等"数据失效后重启"流程使用） */
+/** 释放控制器并注销媒体会话；停止超时保留队列/曲库映射，禁止强行卸卡。 */
 void player_controller_deinit(void);
 
-/* ---------- 控制方法（供前端界面 / 按键调用，线程安全，非阻塞） ---------- */
+/* ---------- 音乐 UI 的显式用户命令（线程安全，非阻塞） ---------- */
+/* 系统媒体键请用 pod_audio_media_command；开机恢复/自动续播不调用这些入口。 */
 
 /** @brief 播放：暂停中恢复；未播放则从头播放当前曲 */
 void player_controller_play(void);

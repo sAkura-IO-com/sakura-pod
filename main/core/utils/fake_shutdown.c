@@ -1,13 +1,16 @@
 #include "core/utils/fake_shutdown.h"
 
 #include "core/ui/ui_font.h"
+#include "core/api/pod_audio.h"
 #include "core/hardware/audio/mp3_player.h"
+#include "core/net/net_infra.h"
 #include "core/hardware/power/axp2101.h"
 #include "core/hardware/display.h"
 #include "core/hardware/sd_card.h"
 #include "core/player/player_controller.h"
 #include "core/storage/config_store.h"
 #include "core/ui/lvgl_port.h"
+#include "core/ui/apps/app_music.h"
 #include "core/ui/ui_theme.h"
 #include "core/utils/deep_worker.h"
 #include "core/utils/power_service.h"
@@ -28,6 +31,9 @@ static const char *TAG = "fake_shutdown";
 
 /* 关机流程互斥标志：长按电源键 / 睡眠定时器 / 低电策略可能同时触发，只允许一条流程执行（重复卸载 SD、重复写 NVS 都会出问题） */
 static volatile bool s_shutting_down = false;
+/* Audio shutdown is irreversible until reboot; retries must not save a new paused state. */
+static bool s_audio_shutdown_started;
+static bool s_sd_unmounted;
 
 /* 关机提示覆盖层与文字句柄（LVGL 对象只在持锁时访问） */
 static lv_obj_t *s_overlay = NULL;
@@ -85,39 +91,66 @@ static void fake_shutdown_run(void *arg)
     ESP_LOGI(TAG, "shutdown: UI shown \"%s\", saving data", msg);
 
     /* 2. 保存现场：先存播放位置（内部会写 NVS 配置），再补写 "延迟落盘"的亮度/音量（顺序同旧版：反过来会多写一次 4KB 页） */
-    player_controller_save_last_position();
-    config_store_flush_pending(true);
-
-    /* 3. 停止播放并等待解码任务退出（释放文件句柄/I2S，避免卸载 SD 时还有任务在读卡） */
-    if (mp3_player_get_state() != MP3_STATE_IDLE) {
-        mp3_player_stop();
-        for (int waited = 0;
-             waited < 1000 && mp3_player_get_state() != MP3_STATE_IDLE;
-             waited += 10) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-        if (mp3_player_get_state() != MP3_STATE_IDLE) {
-            ESP_LOGW(TAG, "mp3 player did not stop in 1s, continue shutdown");
-        }
+    if (!s_audio_shutdown_started) {
+        player_controller_save_last_position();
+        config_store_flush_pending(true);
+        s_audio_shutdown_started = true;
     }
 
-    /* 4. 挂起 LVGL：停止刷屏/触摸轮询/封面任务，保证卸载 SD 时没有别的任务还在读卡；屏幕保留最后一帧「正在关机...」 */
+    /* 3. 先等音乐后台扫描/封面读取退出，boot 可能刚创建的 decoder 才能被后面的
+     * stop/wait 屏障覆盖；超时保留 SD 挂载，允许重试。 */
+    esp_err_t bg_err = music_background_quiesce(3000);
+    if (bg_err != ESP_OK) {
+        ESP_LOGE(TAG, "shutdown: music background busy (%s); SD kept mounted", esp_err_to_name(bg_err));
+        fake_shutdown_ui_show("关机失败\n请长按电源键重试");
+        s_shutting_down = false;
+        return;
+    }
+
+    /* 4. Gate every stream, notify all sessions, and wait for their producers.
+     * Callbacks must not synchronously wait on this deep_worker to save config. */
+    esp_err_t audio_err = pod_audio_shutdown(5000);
+    /* Also join a music decoder that was opening/reading before it owned a stream. */
+    mp3_player_stop();
+    esp_err_t producer_err = mp3_player_wait_stopped(3000);
+    if (audio_err != ESP_OK || producer_err != ESP_OK) {
+        ESP_LOGE(TAG, "shutdown audio failed (%s, producer %s); audio remains closed, SD kept mounted",
+                 esp_err_to_name(audio_err), esp_err_to_name(producer_err));
+        fake_shutdown_ui_show("关机失败，音频已关闭\n请长按电源键重试");
+        s_shutting_down = false;
+        return;
+    }
+    esp_err_t net_err = net_infra_shutdown(5000);
+    if (net_err != ESP_OK) {
+        ESP_LOGE(TAG, "shutdown radio failed (%s); audio remains closed, SD kept mounted",
+                 esp_err_to_name(net_err));
+        fake_shutdown_ui_show("关机失败，音频已关闭\n请长按电源键重试");
+        s_shutting_down = false;
+        return;
+    }
+
+    /* 5. 挂起 LVGL：停止刷屏/触摸轮询/封面任务，保证卸载 SD 时没有别的任务还在读卡；屏幕保留最后一帧「正在关机...」 */
     lvgl_port_suspend();
 
-    /* 5. 卸载 SD（FAT 落盘 + 释放 SDMMC 主机） */
-    esp_err_t sd_err = sd_card_deinit();
+    /* 6. 卸载 SD（FAT 落盘 + 释放 SDMMC 主机） */
+    esp_err_t sd_err = s_sd_unmounted ? ESP_OK : sd_card_deinit();
     if (sd_err != ESP_OK) {
-        ESP_LOGW(TAG, "sd_card_deinit failed: %s", esp_err_to_name(sd_err));
+        ESP_LOGE(TAG, "sd_card_deinit failed: %s; audio remains closed", esp_err_to_name(sd_err));
+        lvgl_port_resume();
+        fake_shutdown_ui_show("关机失败，音频已关闭\n请长按电源键重试");
+        s_shutting_down = false;
+        return;
     }
+    s_sd_unmounted = true;
 
-    /* 6. 补足提示最少可见时长（旧版行为）：保存快时也让用户看清；
+    /* 7. 补足提示最少可见时长（旧版行为）：保存快时也让用户看清；
        同时给 PMU IRQ/电池任务留出完成 I²C 事务的时间，降低关机写竞争。 */
     int64_t shown_ms = (esp_timer_get_time() - t_shown_us) / 1000;
     if (shown_ms < 500) {
         vTaskDelay(pdMS_TO_TICKS(500 - shown_ms));
     }
 
-    /* 7. 发送 PMU 软关机命令：0x10[0]=1，PMU 关掉除 RTCLDO 外所有电源
+    /* 8. 发送 PMU 软关机命令：0x10[0]=1，PMU 关掉除 RTCLDO 外所有电源
        ⚠ 此时不能再调用 touch_power_off/删 I2C 总线——PMU 还在 I²C0 上 */
     ESP_LOGW(TAG, "shutdown: sending PMU power-off (0x10[0]=1)");
     esp_err_t err = axp2101_power_off();
@@ -125,13 +158,13 @@ static void fake_shutdown_run(void *arg)
         ESP_LOGE(TAG, "PMU power-off write failed: %s", esp_err_to_name(err));
     }
 
-    /* 8. PMU 正常会在几十 ms 内断电；仍存活说明关机失败，恢复 LVGL 并显示原因… */
+    /* 9. PMU 正常会在几十 ms 内断电；仍存活说明关机失败，恢复 LVGL 并显示原因… */
     vTaskDelay(pdMS_TO_TICKS(FS_POWER_OFF_WAIT_MS));
-    ESP_LOGE(TAG, "PMU power-off did not cut power (write %s); still running",
+    ESP_LOGE(TAG, "PMU power-off did not cut power (write %s); audio/radio remain closed, retry power-off only",
              esp_err_to_name(err));
 
     lvgl_port_resume();
-    fake_shutdown_ui_show("关机失败，请长按电源键 4 秒");
+    fake_shutdown_ui_show("关机失败，音频已关闭\n请长按电源键 4 秒");
 
     /* 允许用户再次长按重试（例如拔掉 USB 后再试一次） */
     s_shutting_down = false;

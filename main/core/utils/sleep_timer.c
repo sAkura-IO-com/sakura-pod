@@ -1,9 +1,7 @@
 #include "core/utils/sleep_timer.h"
 
 #include "core/api/pod_audio.h"
-#include "core/hardware/audio/audio.h"
 #include "core/hardware/rtc.h"
-#include "core/player/player_controller.h"
 #include "core/storage/config_store.h"
 #include "core/utils/power_service.h"
 #include "esp_log.h"
@@ -19,7 +17,7 @@ static const char *TAG = "sleep_timer";
 #define SLEEP_TASK_PRIO  4
 #define SLEEP_TASK_CORE  1
 
-/* 音量渐降窗口（ms）：剩余时间 <= 该值时从当前音量线性降到 0 档 NightPlayer 原版机制；只写 audio 硬件… */
+/* Last 30 seconds: linearly lower the mixer's temporary master gain to zero. */
 #define VOL_FADE_MS      30000
 
 /* 清醒感知（NightPlayer 原版机制） */
@@ -33,10 +31,11 @@ static volatile int64_t  s_deadline_us = 0;
 /* 守护任务句柄（供重扫前释放内部 RAM 用，见 sleep_timer_release_task） */
 static TaskHandle_t s_task = NULL;
 
-/* 音量渐降状态：s_fade_active/s_fade_origin 仅由本任务修改（恢复也由任务统一执行）… */
-static volatile bool    s_fade_active = false;       /* 是否正在渐降 */
-static volatile uint8_t s_fade_origin = 0;           /* 渐降起点音量（恢复用） */
-static uint8_t          s_last_fade_level = 0;       /* 最近一次写入的渐降档位 */
+/* Q15 temporary master gain; never modify the user's persisted volume. */
+#define FADE_UNITY 32768u
+static volatile bool s_fade_active = false;
+static uint16_t s_last_fade_level = FADE_UNITY;
+static volatile bool s_fade_cancelled = false;
 static volatile bool    s_restore_requested = false; /* 取消/延长定时后请求恢复 */
 
 /* 倒计时任务：到点调用伪关机（不返回）；最后 30 秒执行音量渐降 */
@@ -51,11 +50,9 @@ static void sleep_timer_task(void *arg)
             s_restore_requested = false;
             if (s_fade_active) {
                 s_fade_active = false;
-                if (pod_audio_ready()) {
-                    audio_set_volume_level(s_fade_origin);
-                }
-                ESP_LOGI(TAG, "volume fade stopped, restored to level %u",
-                         (unsigned)s_fade_origin);
+                pod_audio_set_fade(FADE_UNITY);
+                s_last_fade_level = FADE_UNITY;
+                ESP_LOGI(TAG, "sleep fade restored");
             }
         }
 
@@ -70,51 +67,29 @@ static void sleep_timer_task(void *arg)
                           "turn screen off", (unsigned)s_minutes);
             s_minutes = 0;
 
-            /* 渐降只写 audio 硬件、不落 NVS；到点先恢复用户原音量，避免 "睡眠定时结束后音量停在 0"（下次唤醒播放会没声音） */
-            if (s_fade_active) {
-                s_fade_active = false;
-                if (pod_audio_ready()) {
-                    audio_set_volume_level(s_fade_origin);
-                }
-                ESP_LOGI(TAG, "volume restored to level %u after expiry",
-                         (unsigned)s_fade_origin);
-            }
-
-            player_controller_pause();
+            /* Gate every media stream BEFORE restoring gain: no full-volume burst. */
+            pod_audio_pause_all();
+            s_fade_active = false;
+            pod_audio_set_fade(FADE_UNITY);
+            s_last_fade_level = FADE_UNITY;
             power_service_screen_off();
 
             /* ⚠ 必须跳过下面的渐降段：到点后 remain_us <= 0，若继续用 remain_ms 计算渐降档位… */
             continue;
         }
 
-        /* 音量渐降：剩余 <= 30s 时启动，从当前音量线性降到 0 档 */
-        if (!s_fade_active) {
-            if (remain_us <= (int64_t)VOL_FADE_MS * 1000) {
-                uint8_t cur = pod_audio_volume();
-                if (cur > 0 && pod_audio_ready()) {
-                    s_fade_active = true;
-                    s_fade_origin = cur;
-                    s_last_fade_level = cur;
-                    ESP_LOGI(TAG, "volume fade start: level %u -> 0 (last %u s)",
-                             (unsigned)cur, (unsigned)(VOL_FADE_MS / 1000));
-                }
-            }
+        if (!s_fade_cancelled && !s_fade_active &&
+            remain_us <= (int64_t)VOL_FADE_MS * 1000) {
+            s_fade_active = true;
+            s_last_fade_level = FADE_UNITY;
         }
         if (s_fade_active) {
-            /* 目标档位 = 起点档位 × 剩余时间 / 渐降窗口（线性，向下取整） */
-            int64_t remain_ms = remain_us / 1000;
-            uint8_t target;
-            if (remain_ms >= (int64_t)VOL_FADE_MS) {
-                target = s_fade_origin;
-            } else {
-                target = (uint8_t)((uint32_t)s_fade_origin
-                                   * (uint32_t)remain_ms / VOL_FADE_MS);
-            }
+            const int64_t window_us = (int64_t)VOL_FADE_MS * 1000;
+            uint16_t target = remain_us >= window_us ? FADE_UNITY
+                              : (uint16_t)(FADE_UNITY * remain_us / window_us);
             if (target != s_last_fade_level) {
                 s_last_fade_level = target;
-                if (pod_audio_ready()) {
-                    audio_set_volume_level(target);
-                }
+                pod_audio_set_fade(target);
             }
         }
     }
@@ -147,6 +122,9 @@ void sleep_timer_release_task(void)
     TaskHandle_t h = s_task;
     s_task = NULL;
     vTaskDelete(h);
+    pod_audio_set_fade(FADE_UNITY);
+    s_fade_active = false;
+    s_restore_requested = false;
     ESP_LOGI(TAG, "sleep timer task released (freeing internal RAM for rescan)");
 }
 
@@ -190,6 +168,7 @@ uint32_t sleep_timer_boot_autostart_min(void)
 
 void sleep_timer_set(uint32_t minutes)
 {
+    s_fade_cancelled = false;
     if (minutes == 0) {
         s_minutes = 0;
         ESP_LOGI(TAG, "sleep timer cancelled");
@@ -198,10 +177,8 @@ void sleep_timer_set(uint32_t minutes)
         s_deadline_us = esp_timer_get_time() + (int64_t)minutes * 60 * 1000000LL;
         ESP_LOGI(TAG, "sleep timer set: %u min", (unsigned)minutes);
     }
-    /* 取消或重新设置（延长/缩短）定时：若正在音量渐降，置恢复请求，由倒计时任务统一恢复到渐降前音量（避免跨任务直接写音量） */
-    if (s_fade_active) {
-        s_restore_requested = true;
-    }
+    /* Always request restoration: the worker may be entering a fade concurrently. */
+    s_restore_requested = true;
 }
 
 uint32_t sleep_timer_get_minutes(void)
@@ -235,8 +212,9 @@ bool sleep_timer_fade_is_active(void)
 void sleep_timer_fade_cancel(void)
 {
     if (s_fade_active) {
-        s_fade_active = false;
-        ESP_LOGI(TAG, "volume fade cancelled (user override)");
+        s_fade_cancelled = true; /* do not immediately re-enter the same fade window */
+        s_restore_requested = true;
+        ESP_LOGI(TAG, "sleep fade cancelled (user override)");
     }
 }
 

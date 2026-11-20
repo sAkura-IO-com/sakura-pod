@@ -9,11 +9,13 @@
 
 #include "core/storage/playlist_format.h"
 #include "core/storage/playlist_store.h"
+#include "core/storage/fat_fast.h"
 #include "core/music/tag_reader.h"
 #include "core/text/translit.h"
 #include "core/hardware/sd_card.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "playlist_builder";
 
@@ -203,7 +205,8 @@ static void strip_line(char *line)
 }
 
 /* 解析单个 .pl 播放列表：每行是一个相对 SD 根目录的路径（也可能是空行） */
-static void scan_pl_file(build_ctx_t *ctx, const char *dir_full, const char *pl_name)
+static void scan_pl_file(build_ctx_t *ctx, const char *dir_full, const char *pl_name,
+                         playlist_build_progress_cb progress_cb, void *progress_ctx)
 {
     char path[PLS_PATH_MAX + 64];
     snprintf(path, sizeof(path), "%s/%s", dir_full, pl_name);
@@ -288,6 +291,9 @@ static void scan_pl_file(build_ctx_t *ctx, const char *dir_full, const char *pl_
         songs[ctx->song_count].index_letter = letter;
         ctx->song_count++;
         pl_songs++;
+        if (progress_cb != NULL && (ctx->song_count & 31u) == 0) {
+            progress_cb(PLAYLIST_BUILD_PHASE_SCAN, ctx->song_count, progress_ctx);
+        }
     }
     fclose(f);
 
@@ -480,6 +486,7 @@ static esp_err_t playlist_build_core(playlist_build_stats_t *stats, bool save,
     }
 
     ESP_LOGI(TAG, "start scanning /sdcard ...");
+    const int64_t scan_t0 = esp_timer_get_time();
     uint32_t scanned_dirs = 0;
 
     while (s_sp > 0) {
@@ -492,10 +499,11 @@ static esp_err_t playlist_build_core(playlist_build_stats_t *stats, bool save,
         collect_dir(full_path, node->path, &ctx, files, &nf, pls, &npl, subs, &ns, cap);
         scanned_dirs++;
         ESP_LOGI(TAG, "scan dir='%s' files=%d pls=%d subdirs=%d", node->path, nf, npl, ns);
+        const int64_t dir_t0 = esp_timer_get_time();
 
         /* 1. 先处理本目录的 .pl 播放列表（每个 .pl → 一个播放列表目录条目） */
         for (int i = 0; i < npl; i++) {
-            scan_pl_file(&ctx, full_path, pls[i]);
+            scan_pl_file(&ctx, full_path, pls[i], progress_cb, progress_ctx);
         }
 
         /* 2. 再写本目录的音频文件（作为歌曲），记录该目录的歌曲区间 */
@@ -505,6 +513,7 @@ static esp_err_t playlist_build_core(playlist_build_stats_t *stats, bool save,
                 ctx.truncated = true;
             } else {
                 uint32_t dir_start = ctx.song_count;
+                fat_fast_dir_begin(full_path);
                 playlist_song_entry_t *songs =
                     (playlist_song_entry_t *)(ctx.buf + PLS_SONG_OFFSET);
                 for (int i = 0; i < nf; i++) {
@@ -535,6 +544,10 @@ static esp_err_t playlist_build_core(playlist_build_stats_t *stats, bool save,
                     songs[ctx.song_count].artist_str = artist_idx;
                     songs[ctx.song_count].index_letter = letter;
                     ctx.song_count++;
+                    if (progress_cb != NULL && (ctx.song_count & 31u) == 0) {
+                        progress_cb(PLAYLIST_BUILD_PHASE_SCAN, ctx.song_count,
+                                    progress_ctx);
+                    }
                 }
                 /* 写目录条目（指向本目录歌曲区间） */
                 playlist_dir_entry_t *dirs =
@@ -543,10 +556,15 @@ static esp_err_t playlist_build_core(playlist_build_stats_t *stats, bool save,
                 dirs[ctx.dir_count].song_start = dir_start;
                 dirs[ctx.dir_count].song_count = ctx.song_count - dir_start;
                 ctx.dir_count++;
+                fat_fast_dir_end();
             }
         }
 
         /* 后递归子目录（逆序入栈，保证出栈时按名称顺序） */
+        if (nf > 0 || npl > 0) {
+            ESP_LOGI(TAG, "dir '%s' tags done in %ld ms", node->path,
+                     (long)((esp_timer_get_time() - dir_t0) / 1000));
+        }
         char parent_path[PLS_PATH_MAX];
         memcpy(parent_path, node->path, strlen(node->path) + 1);
         for (int i = ns - 1; i >= 0; i--) {
@@ -589,8 +607,9 @@ static esp_err_t playlist_build_core(playlist_build_stats_t *stats, bool save,
 
     uint32_t total_size = PLS_STR_OFFSET + ctx.str_len;
 
-    ESP_LOGI(TAG, "scan done: dirs=%u songs=%u str_len=%u total=%u%s",
+    ESP_LOGI(TAG, "scan done: dirs=%u songs=%u str_len=%u total=%u elapsed=%ld ms%s",
              ctx.dir_count, ctx.song_count, ctx.str_len, total_size,
+             (long)((esp_timer_get_time() - scan_t0) / 1000),
              ctx.truncated ? " [TRUNCATED]" : "");
 
     /* 统一回填统计 */

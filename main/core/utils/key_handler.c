@@ -1,7 +1,6 @@
 #include "core/utils/key_handler.h"
 
 #include "core/hardware/power/button_service.h"
-#include "core/player/player_controller.h"
 #include "core/storage/config_store.h"
 #include "core/api/pod_audio.h"
 #include "core/ui/lvgl_port.h"
@@ -36,8 +35,7 @@ static uint32_t up_long_press_ms_provider(void)
                                          : KEY_UP_LONG_PRESS_ON_MS;
 }
 
-/* 调节音量：config_store（持久化 + 通知 UI 回调）+ audio（写 CS43131 硬件）
-   ⚠ 顺序必须是【先 audio_set_volume_level 再 config_store_set_volume】 */
+/* System master volume applies to either sink; preserve immediate key-setting persistence. */
 static void key_adjust_volume(int8_t delta)
 {
     sleep_timer_fade_cancel();
@@ -77,7 +75,7 @@ static void on_button_event(button_event_t event, void *ctx)
     case BUTTON_EVENT_UP_SHORT:
         if (sleeping) {
             /* 息屏：播放/暂停（黑屏盲操作，不亮屏） */
-            player_controller_toggle();
+            pod_audio_media_command(AUDIO_COMMAND_TOGGLE);
             sleep_timer_note_activity();
         } else {
             /* 亮屏：音量 +1 */
@@ -87,7 +85,7 @@ static void on_button_event(button_event_t event, void *ctx)
     case BUTTON_EVENT_DOWN_SHORT:
         if (sleeping) {
             /* 息屏：下一曲 */
-            player_controller_next();
+            pod_audio_media_command(AUDIO_COMMAND_NEXT);
             sleep_timer_note_activity();
         } else {
             /* 亮屏：音量 -1 */
@@ -102,7 +100,7 @@ static void on_button_event(button_event_t event, void *ctx)
     case BUTTON_EVENT_DOWN_LONG:
         if (sleeping) {
             /* 息屏：上一曲 */
-            player_controller_prev();
+            pod_audio_media_command(AUDIO_COMMAND_PREVIOUS);
             sleep_timer_note_activity();
         } else {
             /* 亮屏：音量一次性 -10 */

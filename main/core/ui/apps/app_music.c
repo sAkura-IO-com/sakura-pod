@@ -65,6 +65,7 @@ typedef enum {
 static struct {
     music_state_t state;
     volatile uint32_t scan_count;
+    volatile uint8_t scan_phase;
     uint32_t song_count;
     char err[64];
     bool task_running;
@@ -84,6 +85,11 @@ static struct {
 
     lv_timer_t *tick;
 } s_m;
+
+/* 关机屏障一旦锁存不解除：即使关机失败重试，也不恢复后台 SD 读取。 */
+static portMUX_TYPE s_bg_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_bg_stopping;
+static bool s_cover_io_active;
 
 #define COVER_CACHE_SIZE 4
 #define COVER_SIZE 240
@@ -178,6 +184,8 @@ static lv_timer_t *s_set_tick;
 
 static music_state_t s_last_state = M_IDLE;
 static uint32_t s_last_song_count = UINT32_MAX;
+static uint32_t s_last_scan_count = UINT32_MAX;
+static uint8_t s_last_scan_phase = UINT8_MAX;
 static uint32_t s_last_cur_global = UINT32_MAX;
 static char s_last_home_title[256];
 static char s_last_home_artist[256];
@@ -219,9 +227,9 @@ static const char *loop_name(player_loop_mode_t m)
 static void scan_progress(playlist_build_phase_t phase, uint32_t song_count,
                           void *ctx)
 {
-    (void)phase;
     (void)ctx;
     s_m.scan_count = song_count;
+    s_m.scan_phase = (uint8_t)phase;
 }
 
 static void music_fail(const char *msg)
@@ -236,6 +244,8 @@ static void music_boot_task(void *arg)
     (void)arg;
     s_m.state = M_SCANNING;
     s_m.scan_count = 0;
+    s_m.scan_phase = PLAYLIST_BUILD_PHASE_SCAN;
+    if (s_bg_stopping) goto done;
 
     if (pod_fs_init() != ESP_OK) {
         music_fail("没有找到 SD 卡");
@@ -263,6 +273,7 @@ static void music_boot_task(void *arg)
     }
 
     if (valid) {
+        if (s_bg_stopping) goto done;
         if (playlist_init() == ESP_OK && player_controller_init() == ESP_OK) {
             ESP_LOGI(TAG, "playlist cache reused (no SD rescan)");
             goto ready;
@@ -271,12 +282,14 @@ static void music_boot_task(void *arg)
     }
 
     ESP_LOGI(TAG, "playlist cache invalid, scanning SD...");
+    if (s_bg_stopping) goto done;
     playlist_store_invalidate();
     playlist_build_stats_t stats;
     if (playlist_build_from_sd(&stats, scan_progress, NULL) != ESP_OK) {
         music_fail("扫描音乐失败");
         goto done;
     }
+    if (s_bg_stopping) goto done;
     if (playlist_init() != ESP_OK) {
         music_fail("读取播放列表失败");
         goto done;
@@ -333,20 +346,41 @@ ready:
     }
 
 done:
+    portENTER_CRITICAL(&s_bg_mux);
     s_m.task_running = false;
+    portEXIT_CRITICAL(&s_bg_mux);
     vTaskDelete(NULL);
 }
 
 static void music_boot_start(void)
 {
-    if (s_m.task_running || s_m.state == M_SCANNING) {
-        return;
-    }
-    s_m.task_running = true;
+    portENTER_CRITICAL(&s_bg_mux);
+    bool blocked = s_bg_stopping || s_m.task_running || s_m.state == M_SCANNING;
+    if (!blocked) s_m.task_running = true;
+    portEXIT_CRITICAL(&s_bg_mux);
+    if (blocked) return;
+    /* Core0：避开 Core1 上的 BT controller/host 与 LVGL，扫描期 SD/CPU 争用更小 */
     if (xTaskCreatePinnedToCore(music_boot_task, "music_boot", 16384, NULL, 5,
-                                NULL, 1) != pdPASS) {
+                                NULL, 0) != pdPASS) {
         s_m.task_running = false;
         music_fail("无法创建扫描任务");
+    }
+}
+
+esp_err_t music_background_quiesce(uint32_t timeout_ms)
+{
+    portENTER_CRITICAL(&s_bg_mux);
+    s_bg_stopping = true;
+    portEXIT_CRITICAL(&s_bg_mux);
+    if (s_cover_sem != NULL) xSemaphoreGive(s_cover_sem);
+    const int64_t deadline = esp_timer_get_time() / 1000 + timeout_ms;
+    for (;;) {
+        portENTER_CRITICAL(&s_bg_mux);
+        bool idle = !s_m.task_running && !s_cover_io_active;
+        portEXIT_CRITICAL(&s_bg_mux);
+        if (idle) return ESP_OK;
+        if (esp_timer_get_time() / 1000 >= deadline) return ESP_ERR_TIMEOUT;
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
@@ -441,6 +475,7 @@ static void cover_tracks_changed(const player_track_window_t *window)
 
 static bool cover_request_current(uint32_t revision)
 {
+    if (s_bg_stopping) return false;
     xSemaphoreTake(s_cover_lock, portMAX_DELAY);
     bool current = s_cover_request.revision == revision;
     xSemaphoreGive(s_cover_lock);
@@ -565,7 +600,15 @@ static void cover_task(void *arg)
                 if (frame == NULL) {
                     if (i != 0 && xSemaphoreTake(s_cover_sem, pdMS_TO_TICKS(120)) == pdTRUE) break;
                     if (!cover_request_current(request.revision)) break;
+                    portENTER_CRITICAL(&s_bg_mux);
+                    bool allowed = !s_bg_stopping;
+                    if (allowed) s_cover_io_active = true;
+                    portEXIT_CRITICAL(&s_bg_mux);
+                    if (!allowed) break;
                     frame = cover_load(track, request.revision);
+                    portENTER_CRITICAL(&s_bg_mux);
+                    s_cover_io_active = false;
+                    portEXIT_CRITICAL(&s_bg_mux);
                     xSemaphoreTake(s_cover_lock, portMAX_DELAY);
                     if (request.revision != s_cover_request.revision) {
                         cover_frame_release(frame);
@@ -594,7 +637,8 @@ static void cover_task(void *arg)
                     xSemaphoreGive(s_cover_lock);
                 }
             }
-            if (cover_request_current(request.revision)) break;
+            /* stopping 时 cover_request_current 恒 false，必须显式退出避免自旋。 */
+            if (s_bg_stopping || cover_request_current(request.revision)) break;
         }
     }
 }
@@ -603,7 +647,7 @@ static void cover_ui_tick(lv_timer_t *timer);
 
 static void cover_task_ensure(void)
 {
-    if (s_cover_task_started) return;
+    if (s_cover_task_started || s_bg_stopping) return;
     if (s_cover_sem == NULL) s_cover_sem = xSemaphoreCreateBinary();
     if (s_cover_lock == NULL) s_cover_lock = xSemaphoreCreateMutex();
     if (s_cover_sem == NULL || s_cover_lock == NULL) return;
@@ -1086,7 +1130,14 @@ static void music_refresh_dirs(void)
     }
     if (s_dir_status != NULL) {
         if (s_m.state == M_SCANNING) {
-            lv_label_set_text(s_dir_status, "正在扫描曲库…");
+            char buf[48];
+            if (s_m.scan_phase == PLAYLIST_BUILD_PHASE_WRITE) {
+                snprintf(buf, sizeof(buf), "正在保存曲库…");
+            } else {
+                snprintf(buf, sizeof(buf), "正在扫描曲库… %u 首",
+                         (unsigned)s_m.scan_count);
+            }
+            lv_label_set_text(s_dir_status, buf);
             lv_obj_clear_flag(s_dir_status, LV_OBJ_FLAG_HIDDEN);
         } else if (n == 0) {
             lv_label_set_text(s_dir_status, "没有找到音乐文件夹");
@@ -1160,9 +1211,17 @@ static void music_refresh_songs(void)
         else lv_obj_clear_flag(s_locate_btn, LV_OBJ_FLAG_HIDDEN);
     }
     if (s_song_status != NULL) {
+        char scan_buf[48];
         const char *text = NULL;
-        if (s_m.state == M_SCANNING) text = "正在扫描曲库…";
-        else if (s_m.state == M_ERROR) text = s_m.err;
+        if (s_m.state == M_SCANNING) {
+            if (s_m.scan_phase == PLAYLIST_BUILD_PHASE_WRITE) {
+                snprintf(scan_buf, sizeof(scan_buf), "正在保存曲库…");
+            } else {
+                snprintf(scan_buf, sizeof(scan_buf), "正在扫描曲库… %u 首",
+                         (unsigned)s_m.scan_count);
+            }
+            text = scan_buf;
+        } else if (s_m.state == M_ERROR) text = s_m.err;
         else if (d == NULL) text = "请选择音乐文件夹";
         else if (n == 0) text = "该文件夹暂无歌曲";
         if (text != NULL) {
@@ -1635,9 +1694,9 @@ static void page_changed(uint32_t page, void *ctx)
         if (prev == MUSIC_PAGE_HOME && !s_dir_click_pending && st.has_current) {
             s_selected_dir = st.cur_dir;
         }
-        if (!st.has_current && !s_dir_click_pending) {
-            /* 无播放时首页右滑必须先到文件夹页；只有刚点击文件夹
-               进入歌曲页时才允许无播放展示该文件夹。 */
+        if (prev == MUSIC_PAGE_HOME && !st.has_current && !s_dir_click_pending) {
+            /* 无播放时首页右滑必须先到文件夹页；从文件夹页右滑不受此限，
+               否则扫描期（无当前曲目）会被永远弹回文件夹页。 */
             ui_gesture_pager_scroll_to(MUSIC_PAGE_FOLDERS, false);
             return;
         }
@@ -1673,9 +1732,13 @@ static void music_tick_cb(lv_timer_t *t)
         }
         index_set_active(active);
     }
-    if (s_m.state != s_last_state || s_m.song_count != s_last_song_count) {
+    if (s_m.state != s_last_state || s_m.song_count != s_last_song_count ||
+        s_m.scan_count != s_last_scan_count ||
+        s_m.scan_phase != s_last_scan_phase) {
         s_last_state = s_m.state;
         s_last_song_count = s_m.song_count;
+        s_last_scan_count = s_m.scan_count;
+        s_last_scan_phase = s_m.scan_phase;
         music_refresh_dirs();
         music_select_default_dir();
         music_refresh_songs();

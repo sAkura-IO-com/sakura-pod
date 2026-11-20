@@ -4,10 +4,7 @@
  */
 #include "core/ui/pages/page_control_center.h"
 
-#include "core/api/pod_audio.h"
-#include "core/api/pod_fs.h"
-#include "core/api/pod_power.h"
-#include "core/api/pod_ui.h"
+#include "core/api/pod.h"
 #include "core/hardware/display.h"
 #include "core/storage/config_store.h"
 #include "core/net/net_infra.h"
@@ -138,7 +135,10 @@ static void bt_toggle_cb(lv_event_t *e)
     if (on && s_wifi_tile != NULL) {
         tile_set_on(s_wifi_tile, false);
     }
-    net_infra_bt_set(on);
+    if (pod_bt_set(on) != ESP_OK) {
+        tile_set_on(tile, !on);
+        pod_ui_toast("操作繁忙，请重试");
+    }
 }
 
 static void tile_pressed_cb(lv_event_t *e)
@@ -207,9 +207,14 @@ static void tick_cb(lv_timer_t *t)
                                              : (net.wifi_on ? "连接中" : "关闭"));
     }
 
-    tile_set_on(s_bt_tile, net.bt_on);
+    pod_bt_status_t bt;
+    pod_bt_get_status(&bt);
+    tile_set_on(s_bt_tile, bt.on);
     if (s_bt_text != NULL) {
-        lv_label_set_text(s_bt_text, net.bt_on ? "开启" : "关闭");
+        const char *text = !bt.on ? "关闭" : bt.connected ? "已连接" :
+                           bt.connecting ? "连接中" : bt.active ? "开启" :
+                           bt.last_error != ESP_OK ? "启动失败" : "启动中";
+        lv_label_set_text(s_bt_text, text);
     }
 
     /* 滑杆：拖动中不覆盖用户输入，其余时间跟随真实硬件/配置值 */

@@ -1,26 +1,18 @@
-/**
- * @file net_infra.c
- * @brief WiFi STA + BT 运行时开关 + 内存/无线状态监视（基础设施，无 UI）
- *
- * 默认关闭，首页 switch 控制：开→完整初始化栈，关→stop+deinit 真正
- * 回收内部 RAM（WiFi/BT 控制器与 DMA 必须内部 RAM，见 sdkconfig.defaults
- * 「无线共存配置档」）。开关命令走独立控制任务（栈在 PSRAM），避免
- * esp_wifi/bt 的阻塞调用卡住 LVGL 渲染。
- *
- * 监视任务每 10s 打印内存账与无线状态（栈同样在 PSRAM，示范
- * FREERTOS_TASK_CREATE_ALLOW_EXT_MEM 的静态创建用法）。
- */
-
+/* One internal-stack task owns controller, Bluedroid, GAP, profiles and all
+ * configuration writes. Callbacks publish bounded messages/snapshots only. */
 #include "core/net/net_infra.h"
+#include "core/net/bt_audio_profile.h"
 #include "core/hardware/rtc.h"
 #include "core/storage/config_store.h"
-#include "core/utils/task_psram.h"
-#include "core/ui/lvgl_mem.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
+#include "esp_bt.h"
+#include "esp_bt_main.h"
+#include "esp_bt_device.h"
+#include "esp_gap_bt_api.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -32,816 +24,1119 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 
-#include "esp_bt.h"
-#include "esp_bt_main.h"
-#include "esp_bt_device.h"
-#include "esp_gap_bt_api.h"
-
+#define NET_SCAN_MAX 16
+#define CTRL_STACK_BYTES (10 * 1024)
+#define CFG_WIFI_ON "radio_wifi"
+#define CFG_BT_ON "radio_bt"
+#define CFG_LAST "bt_last"
+#define CFG_LAST_NAME "bt_last_name"
+#define BT_NAME_DEFAULT "SakuraPod"
+#define SHUTDOWN_DONE BIT0
 static const char *TAG = "net_infra";
 
-#define WIFI_SSID_DEFAULT  "Xiaomi_0333"
-#define WIFI_PASS_DEFAULT   "13662888988"
-#define BT_NAME_DEFAULT     "SakuraPod"
+typedef enum {
+    CMD_WIFI_SET, CMD_BT_SET, CMD_RESTORE, CMD_WIFI_CONFIG,
+    CMD_WIFI_SCAN, CMD_BT_SCAN, CMD_BT_NAME, CMD_BT_DISCOVERABLE,
+    CMD_CONNECT, CMD_DISCONNECT, CMD_FORGET,
+} command_t;
+typedef struct {
+    command_t cmd;
+    bool on;
+    uint8_t bda[6];
+    char text[33], password[65];
+} command_msg_t;
+typedef enum { GAP_AUTH, GAP_PIN, GAP_CONFIRM, GAP_REMOVE, WIFI_START, WIFI_DOWN, WIFI_IP, WIFI_SCAN_DONE } event_t;
+typedef struct {
+    event_t type;
+    uint8_t bda[6];
+    bool flag;
+    int status;
+    char text[64];
+} net_event_t;
 
-/* NVS 键（≤15 字符） */
-#define CFG_WIFI_ON      "radio_wifi"
-#define CFG_BT_ON        "radio_bt"
-#define CFG_WIFI_SSID    "wifi_ssid"
-#define CFG_WIFI_PASS    "wifi_pass"
-#define CFG_BT_NAME      "bt_name"
+static QueueHandle_t commands, events;
+static TaskHandle_t ctrl_task;
+static StaticTask_t ctrl_tcb;
+static StackType_t ctrl_stack[CTRL_STACK_BYTES / sizeof(StackType_t)];
+static StaticQueue_t commands_tcb, events_tcb;
+static uint8_t commands_storage[24 * sizeof(command_msg_t)];
+static uint8_t events_storage[32 * sizeof(net_event_t)];
+static StaticEventGroup_t shutdown_tcb;
+static EventGroupHandle_t shutdown_event;
+static StaticSemaphore_t shutdown_lock_tcb;
+static SemaphoreHandle_t shutdown_lock;
+static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+/* Only ctrl writes state; cached is the coherent cross-task copy. */
+static net_status_t state, cached;
+static net_wifi_ap_t wifi_aps[NET_SCAN_MAX];
+static int wifi_count;
+static net_bt_device_t scan[NET_SCAN_MAX], working[NET_SCAN_MAX], bonds[NET_SCAN_MAX];
+static int scan_count, work_count, bond_count;
+static bool inquiry, inquiry_done, inquiry_accept, event_overflow;
+static bool shutdown_requested, shutdown_attempted;
+static esp_err_t shutdown_result;
+enum { FAIL_PROFILE = 1, FAIL_FORGET = 2, FAIL_INQUIRY = 4, FAIL_RADIO = 8, FAIL_OPEN = 16 };
+static unsigned cleanup_failed;
+static bool initialized, stack_present, ble_released;
+static bool close_waiting, retry_cleanup, profile_closed = true;
+static uint32_t close_revision;
+static int64_t close_deadline, open_retry_at;
+static esp_err_t close_error;
+static unsigned open_failures;
+static bool reconnect_suppressed, recent_valid, page_scan, scan_mode_dirty;
+static uint8_t recent_peer[6];
+static net_event_t remove_completion;
+static bool remove_done;
+static bool scan_wanted, inquiry_cancelled, wifi_scan_wanted;
+static int64_t inquiry_deadline;
+static bool auto_pending, target_pending, recycle, forget_pending;
+static unsigned auto_attempts;
+static uint8_t target[6], forgotten[6];
+static uint32_t saved_generation;
+static int64_t forget_deadline;
+static bool forget_issued;
+static bool ntp_started;
+static esp_netif_t *sta_netif;
+static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
+static bool same(const uint8_t *a, const uint8_t *b) { return memcmp(a, b, 6) == 0; }
 
-#define NET_SCAN_MAX     16
-
-static esp_netif_t *s_sta_netif = NULL;
-static volatile bool s_wifi_connected = false;
-/* 用户意图（开关位置）与实际栈状态分开：意图在 LVGL 线程设置，
-   断线重连回调据此判断是否还要重连 */
-static volatile bool s_wifi_on = false;
-static volatile bool s_bt_on = false;
-static char s_wifi_ssid[33];
-static char s_wifi_ip[16];
-static volatile int8_t s_wifi_rssi;
-static char s_bt_name[33];
-static bool s_bt_discoverable = true;
-
-/* 扫描结果缓存（UI 轮询；回调/扫描任务写入） */
-static net_wifi_ap_t s_wifi_aps[NET_SCAN_MAX];
-static volatile int s_wifi_ap_count;
-static volatile bool s_wifi_scanning;
-static net_bt_device_t s_bt_devs[NET_SCAN_MAX];
-static volatile int s_bt_dev_count;
-static volatile bool s_bt_scanning;
-static portMUX_TYPE s_scan_mux = portMUX_INITIALIZER_UNLOCKED;
-static bool s_wifi_active = false;
-static bool s_bt_active = false;
-static bool s_ble_released = false;
-static bool s_ntp_started = false;
-
-static void ntp_sync_task(void *arg);
-
-/* ------------------------------------------------------------------ */
-/* WiFi                                                                */
-/* ------------------------------------------------------------------ */
-
-static void wifi_event_handler(void *arg, esp_event_base_t base,
-                               int32_t id, void *data)
+static void publish(void)
 {
-    if (base == WIFI_EVENT) {
-        switch (id) {
-        case WIFI_EVENT_STA_START:
-            ESP_LOGI(TAG, "wifi started, connecting to %s ...", s_wifi_ssid);
-            esp_wifi_connect();
-            break;
-        case WIFI_EVENT_STA_DISCONNECTED: {
-            const wifi_event_sta_disconnected_t *d = data;
-            s_wifi_connected = false;
-            s_wifi_ip[0] = '\0';
-            s_wifi_rssi = 0;
-            /* 开关关闭触发的 stop 也会发 DISCONNECTED，此时不再重连 */
-            if (s_wifi_on) {
-                ESP_LOGW(TAG, "wifi disconnected, reason=%u, retrying",
-                         (unsigned)(d ? d->reason : 0));
-                esp_wifi_connect();
-            }
-            break;
-        }
-        default:
-            break;
-        }
-    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
-        const ip_event_got_ip_t *e = data;
-        s_wifi_connected = true;
-        snprintf(s_wifi_ip, sizeof(s_wifi_ip), IPSTR, IP2STR(&e->ip_info.ip));
-        ESP_LOGI(TAG, "wifi connected, ip=" IPSTR ", gw=" IPSTR ", mask=" IPSTR,
-                 IP2STR(&e->ip_info.ip), IP2STR(&e->ip_info.gw),
-                 IP2STR(&e->ip_info.netmask));
-        /* 每次开机只在首次拿到 IP 时对一次时；RTC 芯片负责之后走时 */
-        if (!s_ntp_started) {
-            s_ntp_started = true;
-            if (xTaskCreate(ntp_sync_task, "ntp_sync", 8192, NULL, 3, NULL) != pdPASS) {
-                ESP_LOGW(TAG, "ntp task create failed");
-            }
-        }
-    }
+    portENTER_CRITICAL(&mux);
+    cached = state;
+    portEXIT_CRITICAL(&mux);
 }
 
-/* 完整初始化并启动 WiFi（首次开启时调用） */
-static bool wifi_up(void)
+static void post_event(const net_event_t *e)
 {
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    esp_err_t err = esp_wifi_init(&cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_wifi_init: %s", esp_err_to_name(err));
-        return false;
-    }
-    if (s_sta_netif == NULL) {
-        s_sta_netif = esp_netif_create_default_wifi_sta();
-    }
-    esp_wifi_set_storage(WIFI_STORAGE_RAM);
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-
-    config_store_get_str(CFG_WIFI_SSID, s_wifi_ssid, sizeof(s_wifi_ssid),
-                         WIFI_SSID_DEFAULT);
-    char pass[65];
-    config_store_get_str(CFG_WIFI_PASS, pass, sizeof(pass), WIFI_PASS_DEFAULT);
-
-    wifi_config_t wc;
-    memset(&wc, 0, sizeof(wc));
-    snprintf((char *)wc.sta.ssid, sizeof(wc.sta.ssid), "%.31s", s_wifi_ssid);
-    snprintf((char *)wc.sta.password, sizeof(wc.sta.password), "%.63s", pass);
-    wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-    /* WPA3 过渡兼容：PMF capable 但不强制（小米路由多为 WPA2/WPA3 混合） */
-    wc.sta.pmf_cfg.capable = true;
-    wc.sta.pmf_cfg.required = false;
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
-
-    err = esp_wifi_start();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_wifi_start: %s", esp_err_to_name(err));
-        esp_wifi_deinit();
-        return false;
-    }
-    /* WiFi 库的 "m f null" 等 WARN 在 UI 刷屏时每 100ms 一条，UART 输出
-       本身拖帧率；连接状态由本模块事件日志负责，库日志压到 ERROR */
-    esp_log_level_set("wifi", ESP_LOG_ERROR);
-    ESP_LOGI(TAG, "wifi on");
-    return true;
+    if (events && xQueueSend(events, e, 0) == pdTRUE) return;
+    portENTER_CRITICAL(&mux);
+    event_overflow = true;
+    portEXIT_CRITICAL(&mux);
 }
 
-/* 停止并反初始化，回收内部 RAM。teardown 顺序：stop → netif → deinit */
-static void wifi_down(void)
-{
-    esp_wifi_stop();
-    if (s_sta_netif != NULL) {
-        esp_netif_destroy(s_sta_netif);
-        s_sta_netif = NULL;
-    }
-    esp_wifi_deinit();
-    s_wifi_connected = false;
-    ESP_LOGI(TAG, "wifi off (memory released)");
-}
-
-/* NTP 对时：拿到 IP 后跑一次，把本地时间写进 RTC（PCF85063A）。
-   之后断网/重启都靠 RTC 走时，不需要频繁对时。 */
-static void ntp_sync_task(void *arg)
+static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
-    setenv("TZ", "CST-8", 1);   /* 中国标准时间 UTC+8 */
-    tzset();
+    net_event_t e = {0};
+    if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *p = data;
+        e.type = WIFI_IP;
+        snprintf(e.text, sizeof(e.text), IPSTR, IP2STR(&p->ip_info.ip));
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) e.type = WIFI_START;
+    else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) e.type = WIFI_DOWN;
+    else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) e.type = WIFI_SCAN_DONE;
+    else return;
+    post_event(&e);
+}
 
-    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
-    esp_err_t err = esp_netif_sntp_init(&cfg);
-    if (err == ESP_OK) {
-        if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(15000)) == ESP_OK) {
-            const time_t now = time(NULL);
-            struct tm tm_local;
-            localtime_r(&now, &tm_local);
-            rtc_time_t rt;
-            rtc_time_from_tm(&tm_local, &rt);
-            if (rtc_set_time(&rt) == ESP_OK) {
-                ESP_LOGI(TAG, "ntp synced: RTC = %04u-%02u-%02u %02u:%02u",
-                         rt.year, rt.month, rt.day, rt.hour, rt.minute);
-            } else {
-                ESP_LOGW(TAG, "ntp synced but RTC write failed");
+static void parse_eir(const uint8_t *eir, int len, char *name, size_t capacity)
+{
+    for (int pos = 0; eir && pos + 1 < len;) {
+        int n = eir[pos];
+        if (!n || pos + n >= len) break;
+        if (eir[pos+1] == ESP_BT_EIR_TYPE_CMPL_LOCAL_NAME || eir[pos+1] == ESP_BT_EIR_TYPE_SHORT_LOCAL_NAME) {
+            size_t count = (size_t)(n - 1);
+            if (count >= capacity) count = capacity - 1;
+            memcpy(name, eir + pos + 2, count);
+            name[count] = 0;
+            return;
+        }
+        pos += n + 1;
+    }
+}
+
+static void gap_callback(esp_bt_gap_cb_event_t id, esp_bt_gap_cb_param_t *p)
+{
+    if (id == ESP_BT_GAP_DISC_RES_EVT) {
+        net_bt_device_t d = {.rssi = -128};
+        memcpy(d.bda, p->disc_res.bda, 6);
+        for (int i = 0; i < p->disc_res.num_prop; ++i) {
+            esp_bt_gap_dev_prop_t *prop = &p->disc_res.prop[i];
+            if (!prop->val || prop->len <= 0) continue;
+            if (prop->type == ESP_BT_GAP_DEV_PROP_BDNAME) {
+                size_t n = prop->len;
+                if (n >= sizeof(d.name)) n = sizeof(d.name) - 1;
+                memcpy(d.name, prop->val, n);
+                d.name[n] = 0;
+            } else if (prop->type == ESP_BT_GAP_DEV_PROP_RSSI) d.rssi = *(int8_t *)prop->val;
+            else if (prop->type == ESP_BT_GAP_DEV_PROP_EIR) parse_eir(prop->val, prop->len, d.name, sizeof(d.name));
+        }
+        portENTER_CRITICAL(&mux);
+        if (inquiry_accept) {
+            int i;
+            for (i = 0; i < work_count && !same(working[i].bda, d.bda); ++i) {}
+            if (i < NET_SCAN_MAX) {
+                if (i == work_count) ++work_count;
+                if (!d.name[0] && working[i].name[0]) memcpy(d.name, working[i].name, sizeof(d.name));
+                working[i] = d;
             }
-        } else {
-            ESP_LOGW(TAG, "ntp sync timeout");
+        }
+        portEXIT_CRITICAL(&mux);
+        return;
+    }
+    if (id == ESP_BT_GAP_DISC_STATE_CHANGED_EVT) {
+        if (p->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED) {
+            portENTER_CRITICAL(&mux);
+            inquiry = false;
+            inquiry_accept = false;
+            inquiry_done = true;
+            portEXIT_CRITICAL(&mux);
+        }
+        return;
+    }
+    net_event_t e = {0};
+    switch (id) {
+    case ESP_BT_GAP_AUTH_CMPL_EVT:
+        e.type = GAP_AUTH;
+        e.status = p->auth_cmpl.stat;
+        memcpy(e.bda, p->auth_cmpl.bda, 6);
+        snprintf(e.text, sizeof(e.text), "%.63s", (char *)p->auth_cmpl.device_name);
+        break;
+    case ESP_BT_GAP_CFM_REQ_EVT:
+        e.type = GAP_CONFIRM;
+        memcpy(e.bda, p->cfm_req.bda, 6);
+        break;
+    case ESP_BT_GAP_PIN_REQ_EVT:
+        e.type = GAP_PIN;
+        e.flag = p->pin_req.min_16_digit;
+        memcpy(e.bda, p->pin_req.bda, 6);
+        break;
+    case ESP_BT_GAP_REMOVE_BOND_DEV_COMPLETE_EVT:
+        e.type = GAP_REMOVE;
+        e.status = p->remove_bond_dev_cmpl.status;
+        memcpy(e.bda, p->remove_bond_dev_cmpl.bda, 6);
+        portENTER_CRITICAL(&mux);
+        remove_completion = e;
+        remove_done = true;
+        portEXIT_CRITICAL(&mux);
+        return;
+    default: return;
+    }
+    post_event(&e);
+}
+
+static void lookup_name(const uint8_t bda[6], char *out, size_t len)
+{
+    char name[64] = "";
+    portENTER_CRITICAL(&mux);
+    for (int i = 0; i < scan_count; ++i) if (same(scan[i].bda, bda)) {
+        memcpy(name, scan[i].name, sizeof(name)); break;
+    }
+    if (!name[0]) for (int i = 0; i < bond_count; ++i) if (same(bonds[i].bda, bda)) {
+        memcpy(name, bonds[i].name, sizeof(name)); break;
+    }
+    portEXIT_CRITICAL(&mux);
+    if (!name[0]) snprintf(name, sizeof(name), "%02X:%02X:%02X:%02X:%02X:%02X",
+                           bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+    snprintf(out, len, "%s", name);
+}
+
+static void refresh_bonds(void)
+{
+    esp_bd_addr_t list[NET_SCAN_MAX];
+    int n = NET_SCAN_MAX;
+    net_bt_device_t result[NET_SCAN_MAX] = {0};
+    if (esp_bt_gap_get_bond_device_list(&n, list) != ESP_OK) return;
+    if (n > NET_SCAN_MAX) n = NET_SCAN_MAX;
+    uint8_t last[6];
+    size_t len = sizeof(last);
+    bool have_last = config_store_get_blob(CFG_LAST, last, &len) && len == sizeof(last);
+    recent_valid = false;
+    for (int i = 0; i < n; ++i) {
+        memcpy(result[i].bda, list[i], 6);
+        result[i].bonded = true;
+        result[i].rssi = -128;
+        lookup_name(list[i], result[i].name, sizeof(result[i].name));
+        if (have_last && same(last, list[i])) {
+            recent_valid = true;
+            memcpy(recent_peer, last, 6);
+            char saved_name[64];
+            if (config_store_get_str(CFG_LAST_NAME, saved_name, sizeof(saved_name), "") && saved_name[0])
+                snprintf(result[i].name, sizeof(result[i].name), "%s", saved_name);
+        }
+    }
+    portENTER_CRITICAL(&mux);
+    memcpy(bonds, result, sizeof(bonds));
+    bond_count = n;
+    for (int i = 0; i < scan_count; ++i) {
+        scan[i].bonded = false;
+        for (int j = 0; j < n; ++j) if (same(scan[i].bda, bonds[j].bda)) scan[i].bonded = true;
+    }
+    cached.bt_bond_revision = ++state.bt_bond_revision;
+    cached.bt_scan_revision = ++state.bt_scan_revision;
+    portEXIT_CRITICAL(&mux);
+}
+
+static bool bonded(const uint8_t bda[6])
+{
+    for (int i = 0; i < bond_count; ++i) if (same(bonds[i].bda, bda)) return true;
+    return false; /* ctrl-only; callback never changes bonds */
+}
+
+static void resolve_auto(bool available)
+{
+    auto_pending = false;
+    audio_service_boot_resolved(available);
+}
+
+static void cancel_auto(void)
+{
+    if (auto_pending) {
+        if (stack_present) recycle = true; /* cancel an attempt already in flight */
+        resolve_auto(false);
+    }
+    auto_pending = false;
+    target_pending = false;
+}
+
+static void prepare_auto(void)
+{
+    uint8_t bda[6];
+    size_t n = sizeof(bda);
+    if (!config_store_get_blob(CFG_LAST, bda, &n) || n != sizeof(bda) || !bonded(bda)) {
+        resolve_auto(false);
+        return;
+    }
+    memcpy(target, bda, 6);
+    target_pending = auto_pending = true;
+    auto_attempts = 0;
+}
+
+static void ntp_task(void *arg)
+{
+    (void)arg;
+    setenv("TZ", "CST-8", 1);
+    tzset();
+    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+    if (esp_netif_sntp_init(&cfg) == ESP_OK) {
+        if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(15000)) == ESP_OK) {
+            time_t now = time(NULL);
+            struct tm local;
+            localtime_r(&now, &local);
+            rtc_time_t rt;
+            rtc_time_from_tm(&local, &rt);
+            rtc_set_time(&rt);
         }
         esp_netif_sntp_deinit();
-    } else {
-        ESP_LOGW(TAG, "esp_netif_sntp_init: %s", esp_err_to_name(err));
     }
     vTaskDelete(NULL);
 }
 
-/* ------------------------------------------------------------------ */
-/* 蓝牙（仅使能，不连接；GAP 可发现/可连接，供将来 app 使用）            */
-/* ------------------------------------------------------------------ */
-
-static void bt_add_device(const uint8_t bda[6], const char *name, int8_t rssi)
+static esp_err_t wifi_up(void)
 {
-    portENTER_CRITICAL(&s_scan_mux);
-    for (int i = 0; i < s_bt_dev_count; i++) {
-        if (memcmp(s_bt_devs[i].bda, bda, 6) == 0) {
-            if (name != NULL && name[0] != '\0') {
-                snprintf(s_bt_devs[i].name, sizeof(s_bt_devs[i].name), "%s", name);
-            }
-            s_bt_devs[i].rssi = rssi;
-            portEXIT_CRITICAL(&s_scan_mux);
-            return;
-        }
-    }
-    if (s_bt_dev_count < NET_SCAN_MAX) {
-        net_bt_device_t *d = &s_bt_devs[s_bt_dev_count++];
-        memset(d, 0, sizeof(*d));
-        memcpy(d->bda, bda, 6);
-        snprintf(d->name, sizeof(d->name), "%s",
-                 (name != NULL && name[0] != '\0') ? name : "未知设备");
-        d->rssi = rssi;
-    }
-    portEXIT_CRITICAL(&s_scan_mux);
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    esp_err_t err = esp_wifi_init(&cfg);
+    if (err != ESP_OK) return err;
+    sta_netif = esp_netif_create_default_wifi_sta();
+    if (!sta_netif) { esp_wifi_deinit(); return ESP_ERR_NO_MEM; }
+    char pass[65];
+    config_store_get_str("wifi_ssid", state.ssid, sizeof(state.ssid), "Xiaomi_0333");
+    config_store_get_str("wifi_pass", pass, sizeof(pass), "13662888988");
+    wifi_config_t wc = {0};
+    snprintf((char *)wc.sta.ssid, sizeof(wc.sta.ssid), "%.31s", state.ssid);
+    snprintf((char *)wc.sta.password, sizeof(wc.sta.password), "%.63s", pass);
+    wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    wc.sta.pmf_cfg.capable = true;
+    err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    if (err == ESP_OK) err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    if (err == ESP_OK) err = esp_wifi_start();
+    if (err != ESP_OK) {
+        esp_netif_destroy_default_wifi(sta_netif);
+        sta_netif = NULL;
+        esp_wifi_deinit();
+    } else state.wifi_active = true;
+    memset(pass, 0, sizeof(pass));
+    return err;
 }
 
-static void bt_parse_eir(const uint8_t *eir, int len, char *name, size_t name_len)
+static esp_err_t wifi_down(void)
 {
-    int pos = 0;
-    while (eir != NULL && pos + 1 < len) {
-        const int l = eir[pos];
-        if (l == 0 || pos + l >= len) {
-            break;
-        }
-        const uint8_t type = eir[pos + 1];
-        if ((type == 0x08 || type == 0x09) && (l - 1) < (int)name_len) {
-            memcpy(name, eir + pos + 2, (size_t)(l - 1));
-            name[l - 1] = '\0';
-            return;
-        }
-        pos += l + 1;
-    }
+    if (!state.wifi_active) return ESP_OK;
+    esp_err_t err = esp_wifi_stop();
+    if (err != ESP_OK) return err;
+    if (sta_netif) { esp_netif_destroy_default_wifi(sta_netif); sta_netif = NULL; }
+    err = esp_wifi_deinit();
+    if (err != ESP_OK) return err;
+    state.wifi_active = state.wifi_connected = state.wifi_scanning = false;
+    state.ip[0] = 0;
+    state.rssi = 0;
+    return ESP_OK;
 }
 
-static void bt_gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
+static esp_err_t host_down(void)
 {
-    switch (event) {
-    case ESP_BT_GAP_DISC_RES_EVT: {
-        char name[64] = "";
-        int8_t rssi = -128;
-        for (int i = 0; i < param->disc_res.num_prop; i++) {
-            const esp_bt_gap_dev_prop_t *p = &param->disc_res.prop[i];
-            if (p->type == ESP_BT_GAP_DEV_PROP_BDNAME && p->val != NULL) {
-                const int l = (p->len < sizeof(name) - 1) ? p->len : (int)sizeof(name) - 1;
-                memcpy(name, p->val, (size_t)l);
-                name[l] = '\0';
-            } else if (p->type == ESP_BT_GAP_DEV_PROP_RSSI && p->val != NULL) {
-                rssi = *(const int8_t *)p->val;
-            } else if (p->type == ESP_BT_GAP_DEV_PROP_EIR && p->val != NULL) {
-                bt_parse_eir((const uint8_t *)p->val, p->len, name, sizeof(name));
-            }
-        }
-        bt_add_device(param->disc_res.bda, name, rssi);
-        break;
+    esp_err_t err;
+    if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED) {
+        err = esp_bluedroid_disable(); if (err != ESP_OK) return err;
     }
-    case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
-        if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED) {
-            s_bt_scanning = false;
-            ESP_LOGI(TAG, "bt discovery stopped (%d devices)", s_bt_dev_count);
-        }
-        break;
-    case ESP_BT_GAP_AUTH_CMPL_EVT:
-        ESP_LOGI(TAG, "bt auth complete, status=%d", param->auth_cmpl.stat);
-        break;
-    case ESP_BT_GAP_CFM_REQ_EVT:
-        esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
-        break;
-    case ESP_BT_GAP_PIN_REQ_EVT: {
-        esp_bt_pin_code_t pin = { '0', '0', '0', '0' };
-        esp_bt_gap_pin_reply(param->pin_req.bda, true, 4, pin);
-        break;
+    if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_INITIALIZED) {
+        err = esp_bluedroid_deinit(); if (err != ESP_OK) return err;
     }
-    default:
-        break;
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED) {
+        err = esp_bt_controller_disable(); if (err != ESP_OK) return err;
     }
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_INITED) {
+        err = esp_bt_controller_deinit(); if (err != ESP_OK) return err;
+    }
+    stack_present = state.bt_active = false;
+    return ESP_OK;
 }
 
-static bool bt_enable(void)
+static esp_err_t close_profile(void)
 {
-    /* Classic-only 配置下释放 BLE 控制器内存（上游同款）。
-       ⚠ S31 的 porting 层暂未实现（会打 "not implement yet" WARN，无害）；
-       释放是永久性的，重复调用会报错，只做一次 */
-    if (!s_ble_released) {
-        esp_err_t err = esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "bt mem_release(BLE): %s", esp_err_to_name(err));
+    uint32_t rev = bt_audio_profile_revision();
+    if (close_waiting && rev == close_revision && !retry_cleanup) {
+        if (now_ms() >= close_deadline) {
+            cleanup_failed |= FAIL_PROFILE;
+            state.bt_last_error = close_error == ESP_OK ? ESP_ERR_TIMEOUT : close_error;
         }
-        s_ble_released = true;
+        return ESP_ERR_TIMEOUT;
     }
+    if (!close_waiting) close_deadline = now_ms() + 5000;
+    close_waiting = true;
+    retry_cleanup = false;
+    close_revision = rev;
+    esp_err_t err = bt_audio_profile_needs_host_reset() ? ESP_ERR_INVALID_STATE : bt_audio_profile_close(0);
+    if (bt_audio_profile_needs_host_reset()) {
+        err = host_down();
+        if (err == ESP_OK) err = bt_audio_profile_host_stopped();
+    }
+    close_error = err;
+    if (err == ESP_OK) {
+        close_waiting = false;
+        profile_closed = true;
+        cleanup_failed &= ~FAIL_PROFILE;
+    } else if (err != ESP_ERR_TIMEOUT || now_ms() >= close_deadline) {
+        cleanup_failed |= FAIL_PROFILE;
+        state.bt_last_error = err;
+    }
+    return err;
+}
 
+static esp_err_t bt_up(void)
+{
+    if (!ble_released) {
+        esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+        ble_released = true;
+    }
     esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     esp_err_t err = esp_bt_controller_init(&cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "bt controller init: %s", esp_err_to_name(err));
-        return false;
-    }
+    if (err != ESP_OK) return err;
+    stack_present = true;
     err = esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "bt controller enable: %s", esp_err_to_name(err));
-        esp_bt_controller_deinit();
-        return false;
-    }
-
-    esp_bluedroid_config_t bd_cfg = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
-    err = esp_bluedroid_init_with_cfg(&bd_cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "bluedroid init: %s", esp_err_to_name(err));
-        goto fail_ctrl;
-    }
+    if (err != ESP_OK) goto fail;
+    esp_bluedroid_config_t bd = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
+    err = esp_bluedroid_init_with_cfg(&bd);
+    if (err != ESP_OK) goto fail;
     err = esp_bluedroid_enable();
+    if (err != ESP_OK) goto fail;
+    err = esp_bt_gap_register_callback(gap_callback);
+    if (err != ESP_OK) goto fail;
+    esp_bt_io_cap_t io = ESP_BT_IO_CAP_NONE;
+    esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &io, sizeof(io));
+    esp_bt_pin_code_t pin = {0};
+    esp_bt_gap_set_pin(ESP_BT_PIN_TYPE_VARIABLE, 0, pin);
+    esp_bt_gap_set_device_name(state.bt_name);
+    page_scan = false;
+    scan_mode_dirty = true;
+    esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+    const uint8_t *mac = esp_bt_dev_get_address();
+    if (mac) snprintf(state.bt_mac, sizeof(state.bt_mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                      mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    state.bt_active = true;
+    profile_closed = false;
+    err = bt_audio_profile_open(4000);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "bluedroid enable: %s", esp_err_to_name(err));
-        esp_bluedroid_deinit();
-        goto fail_ctrl;
+        ++open_failures;
+        open_retry_at = now_ms() + 1000;
+        cleanup_failed |= FAIL_OPEN;
+        recycle = true;
+        return err;
     }
-
-    esp_bt_gap_register_callback(bt_gap_callback);
-    config_store_get_str(CFG_BT_NAME, s_bt_name, sizeof(s_bt_name), BT_NAME_DEFAULT);
-    s_bt_discoverable = config_store_get_bool("bt_disc", true);
-    esp_bt_gap_set_device_name(s_bt_name);
-    /* 可发现 + 可连接（不主动连任何设备）。
-       ⚠ 参数顺序是 (connection_mode, discovery_mode)，反了会报
-       "invalid connection mode" 且设置不生效 */
-    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE,
-                             s_bt_discoverable ? ESP_BT_GENERAL_DISCOVERABLE
-                                               : ESP_BT_NON_DISCOVERABLE);
-
-    esp_bt_sp_param_t sp_param = ESP_BT_SP_IOCAP_MODE;
-    esp_bt_io_cap_t iocap = ESP_BT_IO_CAP_NONE;
-    esp_bt_gap_set_security_param(sp_param, &iocap, sizeof(iocap));
-
-    ESP_LOGI(TAG, "bt on (classic, name=%s, discoverable/connectable)", s_bt_name);
-    return true;
-
-fail_ctrl:
-    esp_bt_controller_disable();
-    esp_bt_controller_deinit();
-    return false;
+    open_failures = 0;
+    cleanup_failed &= ~FAIL_OPEN;
+    state.bt_last_error = ESP_OK;
+    refresh_bonds();
+    if (!target_pending && !reconnect_suppressed) prepare_auto();
+    return ESP_OK;
+fail:
+    if (host_down() != ESP_OK) cleanup_failed |= FAIL_RADIO;
+    return err;
 }
 
-/* 反初始化 host + 控制器，回收内部 RAM。顺序与 enable 相反 */
-static void bt_disable(void)
+static bool inquiry_busy(void)
 {
-    esp_bluedroid_disable();
-    esp_bluedroid_deinit();
-    esp_bt_controller_disable();
-    esp_bt_controller_deinit();
-    s_bt_scanning = false;
-    s_bt_dev_count = 0;
-    ESP_LOGI(TAG, "bt off (memory released)");
+    portENTER_CRITICAL(&mux);
+    bool busy = inquiry;
+    portEXIT_CRITICAL(&mux);
+    return busy;
 }
 
-/* ------------------------------------------------------------------ */
-/* 控制任务：开关命令串行执行（esp_wifi/bt 调用阻塞，不能进 LVGL 线程） */
-/* ------------------------------------------------------------------ */
+static void cancel_inquiry(void)
+{
+    if (inquiry_busy() && !inquiry_cancelled) {
+        esp_err_t err = esp_bt_gap_cancel_discovery();
+        inquiry_cancelled = true;
+        inquiry_deadline = now_ms() + 3000;
+        if (err != ESP_OK) { state.bt_last_error = err; cleanup_failed |= FAIL_INQUIRY; }
+    }
+}
 
-typedef struct {
-    bool is_bt;
-    bool on;
-} net_ctrl_msg_t;
+static void report_bt_offline(void)
+{
+    state.bt_connecting = state.bt_connected = state.bt_configured = state.bt_streaming = false;
+    state.bt_absolute_volume = false;
+}
 
-static QueueHandle_t s_ctrl_q;
-#define CTRL_STACK_BYTES (8 * 1024)
-static StaticTask_t s_ctrl_tcb;   /* TCB 必须内部 RAM */
+static esp_err_t bt_down(void)
+{
+    report_bt_offline();
+    cancel_auto();
+    scan_wanted = false;
+    bt_audio_profile_allow_incoming(NULL);
+    bt_audio_profile_interrupt();
+    if (!stack_present) return ESP_OK;
+    cancel_inquiry();
+    esp_err_t err = profile_closed ? ESP_OK : close_profile();
+    if (err != ESP_OK) return err;
+    if (forget_issued) return ESP_ERR_TIMEOUT;
+    if ((cleanup_failed & FAIL_RADIO) && !retry_cleanup) return ESP_FAIL;
+    retry_cleanup = false;
+    err = host_down();
+    if (err != ESP_OK) { cleanup_failed |= FAIL_RADIO; return err; }
+    portENTER_CRITICAL(&mux);
+    inquiry = inquiry_accept = inquiry_done = false;
+    bond_count = 0;
+    cached.bt_bond_revision = ++state.bt_bond_revision;
+    portEXIT_CRITICAL(&mux);
+    state.bt_scanning = false;
+    state.bt_connecting = state.bt_connected = state.bt_configured = state.bt_streaming = false;
+    state.bt_absolute_volume = false;
+    recycle = false;
+    if (forget_pending) { forget_pending = false; state.bt_last_error = ESP_ERR_INVALID_STATE; }
+    cleanup_failed &= ~(FAIL_PROFILE | FAIL_INQUIRY | FAIL_RADIO | FAIL_OPEN);
+    return ESP_OK;
+}
+
+static void set_radio(bool bluetooth, bool on, bool persist)
+{
+    if (bluetooth) {
+        reconnect_suppressed = !on;
+        if (!on) bt_audio_profile_allow_incoming(NULL);
+        state.bt_on = on;
+        if (persist) config_store_set_bool(CFG_BT_ON, on);
+        if (on) {
+            state.wifi_on = false;
+            if (persist) config_store_set_bool(CFG_WIFI_ON, false);
+        } else cancel_auto();
+    } else {
+        state.wifi_on = on;
+        if (persist) config_store_set_bool(CFG_WIFI_ON, on);
+        if (on) {
+            reconnect_suppressed = true;
+            bt_audio_profile_allow_incoming(NULL);
+            state.bt_on = false;
+            if (persist) config_store_set_bool(CFG_BT_ON, false);
+            cancel_auto();
+        }
+    }
+    retry_cleanup = true;
+    open_failures = 0;
+    cleanup_failed &= ~FAIL_RADIO;
+    if (bluetooth && on && state.bt_active && !target_pending && !state.bt_connected) prepare_auto();
+}
+
+static void handle_command(const command_msg_t *m)
+{
+    switch (m->cmd) {
+    case CMD_RESTORE:
+        if (config_store_get_bool(CFG_WIFI_ON, false)) {
+            set_radio(false, true, false);
+            resolve_auto(false);
+        } else if (config_store_get_bool(CFG_BT_ON, false)) set_radio(true, true, false);
+        else resolve_auto(false);
+        break;
+    case CMD_WIFI_SET: set_radio(false, m->on, true); break;
+    case CMD_BT_SET: set_radio(true, m->on, true); break;
+    case CMD_WIFI_CONFIG:
+        config_store_set_str("wifi_ssid", m->text);
+        config_store_set_str("wifi_pass", m->password);
+        set_radio(false, true, true);
+        if (wifi_down() != ESP_OK) cleanup_failed |= FAIL_RADIO;
+        break;
+    case CMD_WIFI_SCAN:
+        wifi_scan_wanted = m->on;
+        if (!m->on && state.wifi_active && state.wifi_scanning) esp_wifi_scan_stop();
+        break;
+    case CMD_BT_SCAN: scan_wanted = m->on; break;
+    case CMD_BT_NAME:
+        snprintf(state.bt_name, sizeof(state.bt_name), "%s", m->text);
+        config_store_set_str("bt_name", state.bt_name);
+        if (state.bt_active) state.bt_last_error = esp_bt_gap_set_device_name(state.bt_name);
+        break;
+    case CMD_BT_DISCOVERABLE:
+        state.bt_discoverable = m->on;
+        config_store_set_bool("bt_disc", m->on);
+        scan_mode_dirty = true;
+        break;
+    case CMD_CONNECT:
+        cancel_auto();
+        if (!state.bt_on) { state.bt_last_error = ESP_ERR_INVALID_STATE; break; }
+        reconnect_suppressed = false;
+        bt_audio_profile_allow_incoming(NULL);
+        retry_cleanup = true;
+        open_failures = 0;
+        if (state.bt_connected && same(state.bt_peer_bda, m->bda)) break;
+        memcpy(target, m->bda, 6);
+        target_pending = true;
+        recycle = !profile_closed;
+        break;
+    case CMD_DISCONNECT:
+        reconnect_suppressed = true;
+        bt_audio_profile_allow_incoming(NULL);
+        cancel_auto();
+        recycle = !profile_closed;
+        retry_cleanup = true;
+        break;
+    case CMD_FORGET:
+        reconnect_suppressed = true;
+        bt_audio_profile_allow_incoming(NULL);
+        cancel_auto();
+        if (!state.bt_active || forget_pending) { state.bt_last_error = ESP_ERR_INVALID_STATE; break; }
+        memcpy(forgotten, m->bda, 6);
+        forget_pending = true;
+        forget_issued = false;
+        recycle = !profile_closed; /* Also fence a CT-first incoming claim not yet published. */
+        retry_cleanup = true;
+        break;
+    }
+}
+
+static void handle_event(net_event_t *e)
+{
+    switch (e->type) {
+    case WIFI_START:
+        if (state.wifi_on && state.wifi_active) esp_wifi_connect();
+        break;
+    case WIFI_DOWN:
+        state.wifi_connected = false;
+        state.ip[0] = 0;
+        state.rssi = 0;
+        if (state.wifi_on && state.wifi_active && !shutdown_requested) esp_wifi_connect();
+        break;
+    case WIFI_IP:
+        if (!state.wifi_active || shutdown_requested) break;
+        state.wifi_connected = true;
+        snprintf(state.ip, sizeof(state.ip), "%.15s", e->text);
+        if (!ntp_started) {
+            ntp_started = xTaskCreate(ntp_task, "ntp_sync", 8192, NULL, 3, NULL) == pdPASS;
+        }
+        break;
+    case WIFI_SCAN_DONE: {
+        if (!state.wifi_active) break;
+        wifi_ap_record_t records[NET_SCAN_MAX];
+        uint16_t n = NET_SCAN_MAX;
+        if (esp_wifi_scan_get_ap_records(&n, records) == ESP_OK) {
+            net_wifi_ap_t list[NET_SCAN_MAX] = {0};
+            for (int i = 0; i < n; ++i) {
+                snprintf(list[i].ssid, sizeof(list[i].ssid), "%s", (char *)records[i].ssid);
+                list[i].rssi = records[i].rssi;
+                list[i].secure = records[i].authmode != WIFI_AUTH_OPEN;
+            }
+            portENTER_CRITICAL(&mux);
+            memcpy(wifi_aps, list, sizeof(list));
+            wifi_count = n;
+            portEXIT_CRITICAL(&mux);
+        }
+        esp_wifi_clear_ap_list();
+        state.wifi_scanning = false;
+        break;
+    }
+    case GAP_AUTH:
+        if (!state.bt_active) break;
+        if (e->status != ESP_BT_STATUS_SUCCESS) { state.bt_last_error = ESP_FAIL; break; }
+        refresh_bonds();
+        portENTER_CRITICAL(&mux);
+        for (int i = 0; i < bond_count; ++i) if (same(bonds[i].bda, e->bda) && e->text[0])
+            memcpy(bonds[i].name, e->text, sizeof(bonds[i].name));
+        cached.bt_bond_revision = ++state.bt_bond_revision;
+        portEXIT_CRITICAL(&mux);
+        break;
+    case GAP_CONFIRM:
+        if (state.bt_active) esp_bt_gap_ssp_confirm_reply(e->bda,
+            !shutdown_requested && same(state.bt_peer_bda, e->bda));
+        break;
+    case GAP_PIN: {
+        esp_bt_pin_code_t pin;
+        memset(pin, '0', sizeof(pin));
+        if (state.bt_active) esp_bt_gap_pin_reply(e->bda,
+            !shutdown_requested && same(state.bt_peer_bda, e->bda), e->flag ? 16 : 4, pin);
+        break;
+    }
+    case GAP_REMOVE:
+        if (!forget_issued || !same(forgotten, e->bda)) break;
+        forget_issued = forget_pending = false;
+        cleanup_failed &= ~FAIL_FORGET;
+        if (e->status != ESP_BT_STATUS_SUCCESS) state.bt_last_error = ESP_FAIL;
+        else if (!cleanup_failed) state.bt_last_error = ESP_OK;
+        if (e->status == ESP_BT_STATUS_SUCCESS) {
+            uint8_t last[6]; size_t n = sizeof(last);
+            if (config_store_get_blob(CFG_LAST, last, &n) && n == sizeof(last) && same(last, e->bda)) {
+                config_store_erase(CFG_LAST);
+                config_store_erase(CFG_LAST_NAME);
+            }
+        }
+        refresh_bonds();
+        break;
+    }
+}
+
+static void scan_tick(const bt_audio_profile_status_t *p)
+{
+    portENTER_CRITICAL(&mux);
+    if (inquiry_done) {
+        memcpy(scan, working, sizeof(scan));
+        scan_count = work_count;
+        for (int i = 0; i < scan_count; ++i)
+            for (int j = 0; j < bond_count; ++j)
+                if (same(scan[i].bda, bonds[j].bda)) scan[i].bonded = true;
+        inquiry_done = false;
+        cached.bt_scan_revision = ++state.bt_scan_revision;
+    }
+    bool busy = inquiry;
+    portEXIT_CRITICAL(&mux);
+    if (!busy) {
+        inquiry_cancelled = false;
+        cleanup_failed &= ~FAIL_INQUIRY;
+    }
+    net_bt_scan_pause_t reason = !state.bt_active ? NET_BT_SCAN_PAUSED_OFF :
+        recycle || forget_pending || cleanup_failed || p->fault || !p->ready ? NET_BT_SCAN_PAUSED_CONTROL :
+        target_pending || p->connecting || p->disconnecting || (p->connected && !p->configured) ? NET_BT_SCAN_PAUSED_CONNECTING :
+        p->streaming || p->stream_requested ? NET_BT_SCAN_PAUSED_STREAMING : NET_BT_SCAN_RUNNING;
+    state.bt_scan_paused = scan_wanted ? reason : NET_BT_SCAN_RUNNING;
+    if (busy && (!scan_wanted || reason != NET_BT_SCAN_RUNNING)) cancel_inquiry();
+    if (busy && inquiry_cancelled && now_ms() >= inquiry_deadline) {
+        state.bt_last_error = ESP_ERR_TIMEOUT;
+        cleanup_failed |= FAIL_INQUIRY; /* STOPPED, not elapsed time, releases the inquiry. */
+    }
+    if (!busy && scan_wanted && reason == NET_BT_SCAN_RUNNING) {
+        portENTER_CRITICAL(&mux);
+        memset(working, 0, sizeof(working));
+        work_count = 0;
+        inquiry_accept = inquiry = true;
+        portEXIT_CRITICAL(&mux);
+        esp_err_t err = esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 4, 0);
+        if (err != ESP_OK) {
+            portENTER_CRITICAL(&mux);
+            inquiry_accept = inquiry = false;
+            portEXIT_CRITICAL(&mux);
+            state.bt_last_error = err;
+            scan_wanted = false;
+        }
+    }
+    state.bt_scanning = inquiry_busy();
+    bt_audio_profile_set_inquiry_busy(state.bt_scanning);
+}
+
+static void incoming_tick(const bt_audio_profile_status_t *p)
+{
+    bool allow = state.bt_on && !state.wifi_on && !shutdown_requested && !reconnect_suppressed &&
+        recent_valid && bonded(recent_peer) && p->ready && !p->fault && !p->connected &&
+        !p->connecting && !p->disconnecting && !target_pending && !recycle && !forget_pending && !cleanup_failed;
+    bt_audio_profile_allow_incoming(allow ? recent_peer : NULL);
+    if (page_scan != allow || scan_mode_dirty) {
+        page_scan = allow;
+        scan_mode_dirty = false;
+        esp_err_t err = esp_bt_gap_set_scan_mode(allow ? ESP_BT_CONNECTABLE : ESP_BT_NON_CONNECTABLE,
+            state.bt_discoverable ? ESP_BT_GENERAL_DISCOVERABLE : ESP_BT_NON_DISCOVERABLE);
+        if (err != ESP_OK) {
+            bt_audio_profile_allow_incoming(NULL);
+            state.bt_last_error = err;
+        }
+    }
+}
+
+static void profile_tick(void)
+{
+    bt_audio_profile_status_t p;
+    bt_audio_profile_status(&p);
+    scan_tick(&p); /* close inquiry before CHECK_SRC_RDY/START */
+    bt_audio_profile_poll();
+    bt_audio_profile_status(&p);
+    state.bt_connecting = p.connecting || target_pending;
+    state.bt_connected = p.connected && !p.disconnecting && !p.fault;
+    state.bt_configured = p.configured && state.bt_connected;
+    state.bt_streaming = p.streaming && state.bt_configured;
+    state.bt_absolute_volume = p.absolute_volume;
+    state.bt_generation = p.generation;
+    state.bt_sample_rate = p.sample_rate;
+    state.bt_channels = p.channels;
+    memcpy(state.bt_peer_bda, target_pending ? target : p.peer_bda, 6);
+    lookup_name(state.bt_peer_bda, state.bt_peer_name, sizeof(state.bt_peer_name));
+    if (p.last_error != ESP_OK) state.bt_last_error = p.last_error;
+    if (p.configured && !p.fault && !p.disconnecting && saved_generation != p.generation) {
+        saved_generation = p.generation;
+        state.bt_last_error = ESP_OK;
+        config_store_set_blob(CFG_LAST, p.peer_bda, 6);
+        config_store_set_str(CFG_LAST_NAME, state.bt_peer_name);
+        refresh_bonds();
+        if (auto_pending) resolve_auto(true);
+    }
+    if (p.fault && !recycle && !profile_closed) {
+        recycle = true;
+        if (auto_pending && auto_attempts < 2) target_pending = true;
+        else if (auto_pending) resolve_auto(false);
+    }
+    incoming_tick(&p);
+    if (recycle) {
+        cancel_inquiry();
+        if (inquiry_busy()) return;
+        report_bt_offline();
+        if (close_profile() != ESP_OK) {
+            if ((cleanup_failed & FAIL_PROFILE) && auto_pending) resolve_auto(false);
+            return;
+        }
+        recycle = false;
+        if (!stack_present) return; /* failed-init host barrier; controller reopens if still wanted */
+    }
+    if (forget_pending && !forget_issued) {
+        esp_err_t err = esp_bt_gap_remove_bond_device(forgotten);
+        if (err != ESP_OK) { state.bt_last_error = err; forget_pending = false; }
+        else { forget_issued = true; forget_deadline = now_ms() + 3000; }
+    }
+    if (forget_issued && now_ms() >= forget_deadline) {
+        state.bt_last_error = ESP_ERR_TIMEOUT;
+        cleanup_failed |= FAIL_FORGET;
+    }
+    if (!state.bt_on || state.wifi_on || shutdown_requested || forget_pending ||
+        (cleanup_failed & ~FAIL_OPEN)) return;
+    if (profile_closed) {
+        if (open_failures >= 2 || now_ms() < open_retry_at) return;
+        profile_closed = false;
+        esp_err_t err = bt_audio_profile_open(4000);
+        if (err != ESP_OK) {
+            ++open_failures;
+            open_retry_at = now_ms() + 1000;
+            cleanup_failed |= FAIL_OPEN;
+            state.bt_last_error = err;
+            recycle = true;
+            return;
+        }
+        open_failures = 0;
+        cleanup_failed &= ~FAIL_OPEN;
+    }
+    if (target_pending) {
+        cancel_inquiry();
+        if (inquiry_busy()) return;
+        bt_audio_profile_allow_incoming(NULL);
+        if (auto_pending) ++auto_attempts;
+        esp_err_t err = bt_audio_profile_connect(target, auto_pending ? 5000 : 10000);
+        if (err == ESP_OK) target_pending = false;
+        else {
+            state.bt_last_error = err;
+            recycle = true; /* Preserve the latest target across an incoming-claim collision. */
+        }
+    }
+}
+
+static void controller_tick(void)
+{
+    /* Failures gate new work, never the completions needed to release resources. */
+    if (state.bt_active) profile_tick();
+    else if (stack_present) bt_audio_profile_poll();
+    if (state.wifi_active && (!state.wifi_on || state.bt_on)) {
+        if (cleanup_failed & FAIL_RADIO) return;
+        if (wifi_down() != ESP_OK) { cleanup_failed |= FAIL_RADIO; return; }
+    }
+    if (stack_present && (!state.bt_on || state.wifi_on)) {
+        if (bt_down() != ESP_OK) return;
+    }
+    if (cleanup_failed & (FAIL_RADIO | FAIL_PROFILE | FAIL_FORGET | FAIL_INQUIRY)) return;
+    if (state.bt_on && !stack_present && !state.wifi_active && open_failures < 2 && now_ms() >= open_retry_at) {
+        esp_err_t err = bt_up();
+        if (err != ESP_OK) {
+            state.bt_last_error = err;
+            if (!state.bt_active) cleanup_failed |= FAIL_RADIO;
+            resolve_auto(false);
+        }
+    } else if (state.wifi_on && !state.wifi_active && !stack_present) {
+        if (wifi_up() != ESP_OK) cleanup_failed |= FAIL_RADIO;
+    }
+    if (state.wifi_active && wifi_scan_wanted && !state.wifi_scanning) {
+        wifi_scan_config_t cfg = {0};
+        state.wifi_scanning = esp_wifi_scan_start(&cfg, false) == ESP_OK;
+        if (!state.wifi_scanning) wifi_scan_wanted = false;
+    }
+}
 
 static void net_ctrl_task(void *arg)
 {
-    net_ctrl_msg_t m;
+    (void)arg;
+    /* Includes recovery erase: no caller/PSRAM task can execute this Flash path. */
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        err = nvs_flash_erase();
+        if (err == ESP_OK) err = nvs_flash_init();
+    }
+    if (err == ESP_OK) err = esp_netif_init();
+    if (err == ESP_OK) {
+        err = esp_event_loop_create_default();
+        if (err == ESP_ERR_INVALID_STATE) err = ESP_OK;
+    }
+    if (err == ESP_OK) err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL, NULL);
+    if (err == ESP_OK) err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL, NULL);
+    config_store_get_str("bt_name", state.bt_name, sizeof(state.bt_name), BT_NAME_DEFAULT);
+    state.bt_discoverable = config_store_get_bool("bt_disc", true);
+    state.bt_last_error = err;
+    cleanup_failed = err != ESP_OK ? FAIL_RADIO : 0;
+    if (err != ESP_OK) audio_service_boot_resolved(false);
+    publish();
+    int64_t monitor_at = now_ms() + 10000;
     for (;;) {
-        if (xQueueReceive(s_ctrl_q, &m, portMAX_DELAY) != pdTRUE) {
-            continue;
+        command_msg_t m;
+        bool got = xQueueReceive(commands, &m, pdMS_TO_TICKS(20)) == pdTRUE;
+        portENTER_CRITICAL(&mux);
+        bool stop = shutdown_requested;
+        bool attempt = stop && !shutdown_attempted;
+        if (attempt) shutdown_attempted = true;
+        bool lost = event_overflow;
+        event_overflow = false;
+        portEXIT_CRITICAL(&mux);
+        if (attempt) {
+            reconnect_suppressed = true;
+            bt_audio_profile_allow_incoming(NULL);
+            cancel_auto();
+            wifi_scan_wanted = false;
+            retry_cleanup = true;
         }
-        if (m.is_bt) {
-            if (m.on) {
-                /* WiFi 与蓝牙互斥（硬件 RAM 只够同时开一个；先开 WiFi 再开
-                   BT 会初始化失败/崩溃）。开 BT 前先彻底关 WiFi。 */
-                if (s_wifi_active) {
-                    ESP_LOGW(TAG, "BT on: WiFi off first (mutually exclusive)");
-                    s_wifi_on = false;
-                    wifi_down();
-                    s_wifi_active = false;
-                }
-                if (!s_bt_active) {
-                    s_bt_active = bt_enable();
-                }
-            } else if (s_bt_active) {
-                bt_disable();
-                s_bt_active = false;
+        if (got && !stop && err == ESP_OK) handle_command(&m);
+        net_event_t e;
+        for (unsigned i = 0; i < 32 && xQueueReceive(events, &e, 0) == pdTRUE; ++i) handle_event(&e);
+        portENTER_CRITICAL(&mux);
+        bool removed = remove_done;
+        if (removed) { e = remove_completion; remove_done = false; }
+        portEXIT_CRITICAL(&mux);
+        if (removed) handle_event(&e);
+        if (lost) {
+            state.bt_last_error = ESP_ERR_NO_MEM;
+            if (state.bt_active) {
+                cancel_auto();
+                bt_audio_profile_interrupt();
+                recycle = true;
             }
-        } else {
-            if (m.on) {
-                if (s_bt_active) {
-                    ESP_LOGW(TAG, "WiFi on: BT off first (mutually exclusive)");
-                    s_bt_on = false;
-                    bt_disable();
-                    s_bt_active = false;
-                }
-                if (!s_wifi_active) {
-                    s_wifi_active = wifi_up();
-                }
-            } else if (s_wifi_active) {
-                wifi_down();
-                s_wifi_active = false;
-            }
+            if (state.wifi_active) state.wifi_scanning = false;
         }
-    }
-}
-
-static void net_ctrl_send(bool is_bt, bool on)
-{
-    const net_ctrl_msg_t m = { .is_bt = is_bt, .on = on };
-    if (xQueueSend(s_ctrl_q, &m, pdMS_TO_TICKS(100)) != pdTRUE) {
-        ESP_LOGW(TAG, "ctrl queue full, %s cmd dropped", is_bt ? "bt" : "wifi");
-    }
-}
-
-void net_infra_wifi_set(bool on)
-{
-    s_wifi_on = on;   /* 先更新意图：stop 触发的 DISCONNECTED 不再重连 */
-    config_store_set_bool(CFG_WIFI_ON, on);
-    if (on) {
-        config_store_set_bool(CFG_BT_ON, false);
-    }
-    net_ctrl_send(false, on);
-}
-
-void net_infra_bt_set(bool on)
-{
-    s_bt_on = on;
-    config_store_set_bool(CFG_BT_ON, on);
-    if (on) {
-        config_store_set_bool(CFG_WIFI_ON, false);
-    }
-    net_ctrl_send(true, on);
-}
-
-/* ------------------------------------------------------------------ */
-/* 监视任务：每 10s 打印内存账与无线状态（栈在 PSRAM）                  */
-/* ------------------------------------------------------------------ */
-
-#define MONITOR_STACK_BYTES  (6 * 1024)
-static StaticTask_t s_monitor_tcb;   /* TCB 必须内部 RAM */
-
-/* 真实任务级 CPU 占用（LVGL perf monitor 的 idle 钩子在 IDF 下没接，恒 100%，
-   不可信）。注意 uxTaskGetSystemState 的 pulTotalRunTime 返回的是单核时基
-   计数值（不是双核总和），直接拿它差分算占比会翻倍——用 esp_timer 实测
-   时间差 × 核数做分母（满载=100%）。 */
-#define MON_MAX_TASKS 32
-static TaskStatus_t s_ts_prev[MON_MAX_TASKS];
-static UBaseType_t s_ts_prev_cnt;
-static int64_t s_ts_prev_us;
-
-static void monitor_log_cpu(void)
-{
-    static TaskStatus_t cur[MON_MAX_TASKS];
-    uint32_t total = 0;
-    UBaseType_t cnt = uxTaskGetSystemState(cur, MON_MAX_TASKS, &total);
-    const int64_t now = esp_timer_get_time();
-    if (cnt == 0 || s_ts_prev_cnt == 0 || now <= s_ts_prev_us) {
-        goto snapshot;
-    }
-    const uint64_t dt = (uint64_t)(now - s_ts_prev_us) * configNUMBER_OF_CORES;
-    uint32_t idle = 0;
-    char line[192];
-    int off = snprintf(line, sizeof(line), "cpu:");
-    for (UBaseType_t i = 0; i < cnt && off < (int)sizeof(line) - 24; i++) {
-        uint32_t delta = cur[i].ulRunTimeCounter;
-        for (UBaseType_t j = 0; j < s_ts_prev_cnt; j++) {
-            if (s_ts_prev[j].xHandle == cur[i].xHandle) {
-                delta -= s_ts_prev[j].ulRunTimeCounter;
-                break;
+        if (!stop) controller_tick();
+        else {
+            if (state.bt_active) profile_tick();
+            else if (stack_present) bt_audio_profile_poll();
+            esp_err_t down_err = bt_down();
+            if (down_err == ESP_OK) {
+                if ((cleanup_failed & FAIL_RADIO) && !retry_cleanup) down_err = ESP_FAIL;
+                else {
+                    retry_cleanup = false;
+                    down_err = wifi_down();
+                    if (down_err != ESP_OK) cleanup_failed |= FAIL_RADIO;
+                }
+            }
+            if (down_err == ESP_OK || cleanup_failed) {
+                portENTER_CRITICAL(&mux);
+                shutdown_result = down_err;
+                portEXIT_CRITICAL(&mux);
+                xEventGroupSetBits(shutdown_event, SHUTDOWN_DONE);
             }
         }
-        const uint32_t pct = (uint32_t)((uint64_t)delta * 100 / dt);
-        if (strncmp(cur[i].pcTaskName, "IDLE", 4) == 0) {
-            idle += pct;
-        } else if (pct >= 2) {
-            off += snprintf(line + off, sizeof(line) - off, " %s=%u%%",
-                            cur[i].pcTaskName, (unsigned)pct);
+        publish();
+        if (now_ms() >= monitor_at) {
+            wifi_ap_record_t ap;
+            if (state.wifi_active && state.wifi_connected && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) state.rssi = ap.rssi;
+            ESP_LOGI(TAG, "mem internal=%u largest=%u DMA=%u PSRAM=%u wifi=%d bt=%d",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), state.wifi_active, state.bt_active);
+            monitor_at = now_ms() + 10000;
         }
     }
-    ESP_LOGI(TAG, "%s | total=%u%% (双核)", line,
-             (unsigned)(idle <= 100 ? 100 - idle : 0));
-snapshot:
-    memcpy(s_ts_prev, cur, cnt * sizeof(TaskStatus_t));
-    s_ts_prev_cnt = cnt;
-    s_ts_prev_us = now;
 }
-
-static void monitor_task(void *arg)
-{
-    for (;;) {
-        wifi_ap_record_t ap;
-        const bool linked = s_wifi_active && s_wifi_connected &&
-                            esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
-        if (linked) {
-            s_wifi_rssi = ap.rssi;
-        }
-        const char *wifi_st = !s_wifi_on ? "off" : (linked ? "linked" : "down");
-        ESP_LOGI(TAG, "mem: int free=%u largest=%u | dma free=%u largest=%u | "
-                      "psram free=%u | wifi=%s rssi=%d bt=%s",
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-                 wifi_st, linked ? (int)s_wifi_rssi : 0,
-                 s_bt_active ? "on" : "off");
-        size_t ib, pb, imax;
-        uint32_t ic, pc;
-        lvgl_mem_get_stats(&ib, &pb, &ic, &pc, &imax);
-        ESP_LOGI(TAG, "lvgl alloc: int=%uB/%u笔(max单笔%uB) psram=%uB/%u笔",
-                 (unsigned)ib, (unsigned)ic, (unsigned)imax,
-                 (unsigned)pb, (unsigned)pc);
-        monitor_log_cpu();
-        vTaskDelay(pdMS_TO_TICKS(10000));
-    }
-}
-
-/* 栈从 PSRAM 分配（非实时任务）；失败回退内部小栈，保证功能可用 */
-static void psram_stack_task_create(TaskFunction_t fn, const char *name,
-                                    StackType_t *stack, StaticTask_t *tcb,
-                                    UBaseType_t prio, size_t bytes)
-{
-    if (stack != NULL) {
-        xTaskCreateStaticPinnedToCore(fn, name, bytes / sizeof(StackType_t),
-                                      NULL, prio, stack, tcb, 0);
-    } else {
-        ESP_LOGW(TAG, "%s PSRAM stack alloc failed, use internal", name);
-        xTaskCreatePinnedToCore(fn, name, 4096, NULL, prio, NULL, 0);
-    }
-}
-
-static void monitor_start(void)
-{
-    StackType_t *stack = heap_caps_malloc(MONITOR_STACK_BYTES,
-                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    psram_stack_task_create(monitor_task, "net_mon", stack, &s_monitor_tcb,
-                            1, MONITOR_STACK_BYTES);
-}
-
-static void net_ctrl_start(void)
-{
-    s_ctrl_q = xQueueCreate(4, sizeof(net_ctrl_msg_t));
-    StackType_t *stack = heap_caps_malloc(CTRL_STACK_BYTES,
-                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    psram_stack_task_create(net_ctrl_task, "net_ctrl", stack, &s_ctrl_tcb,
-                            2, CTRL_STACK_BYTES);
-}
-
-/* ------------------------------------------------------------------ */
 
 void net_infra_init(void)
 {
-    /* WiFi 库的速率/功率 WARN 在连接阶段刷屏，UART 输出本身拖 UI 帧率；
-       连接状态由本模块日志负责。尽早压到 ERROR。 */
+    if (initialized) return;
+    bt_audio_profile_register_sink();
+    commands = xQueueCreateStatic(24, sizeof(command_msg_t), commands_storage, &commands_tcb);
+    events = xQueueCreateStatic(32, sizeof(net_event_t), events_storage, &events_tcb);
+    shutdown_event = xEventGroupCreateStatic(&shutdown_tcb);
+    shutdown_lock = xSemaphoreCreateMutexStatic(&shutdown_lock_tcb);
     esp_log_level_set("wifi", ESP_LOG_ERROR);
-
-    /* NVS：WiFi PHY 校准数据需要；损坏时擦除重建 */
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "nvs_flash_init: %s", esp_err_to_name(err));
-        return;
-    }
-
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-
-    /* 事件回调注册一次，跨 WiFi init/deinit 周期保持有效 */
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL, NULL));
-
-    net_ctrl_start();
-    monitor_start();
-    ESP_LOGI(TAG, "net_infra ready (wifi/bt default OFF, use UI switches)");
+    ctrl_task = xTaskCreateStaticPinnedToCore(net_ctrl_task, "net_ctrl", CTRL_STACK_BYTES,
+                                            NULL, 4, ctrl_stack, &ctrl_tcb, 0);
+    initialized = ctrl_task != NULL;
 }
 
-/* ------------------------------------------------------------------ */
-/* 连接页 API                                                          */
-/* ------------------------------------------------------------------ */
+static esp_err_t send_command(const command_msg_t *m)
+{
+    portENTER_CRITICAL(&mux);
+    bool stopped = shutdown_requested;
+    portEXIT_CRITICAL(&mux);
+    if (!initialized || stopped) return ESP_ERR_INVALID_STATE;
+    return xQueueSend(commands, m, 0) == pdTRUE ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+static esp_err_t send_bool(command_t cmd, bool on)
+{
+    command_msg_t m = {.cmd = cmd, .on = on};
+    return send_command(&m);
+}
 
 void net_infra_get_status(net_status_t *out)
 {
-    if (out == NULL) {
-        return;
-    }
-    memset(out, 0, sizeof(*out));
-    out->wifi_on = s_wifi_on;
-    out->wifi_active = s_wifi_active;
-    out->wifi_connected = s_wifi_connected;
-    out->wifi_scanning = s_wifi_scanning;
-    snprintf(out->ssid, sizeof(out->ssid), "%s", s_wifi_ssid);
-    snprintf(out->ip, sizeof(out->ip), "%s", s_wifi_ip);
-    out->rssi = s_wifi_rssi;
-    out->bt_on = s_bt_on;
-    out->bt_active = s_bt_active;
-    out->bt_scanning = s_bt_scanning;
-    out->bt_discoverable = s_bt_discoverable;
-    snprintf(out->bt_name, sizeof(out->bt_name), "%s", s_bt_name);
-    if (s_bt_active) {
-        const uint8_t *m = esp_bt_dev_get_address();
-        if (m != NULL) {
-            snprintf(out->bt_mac, sizeof(out->bt_mac),
-                     "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3],
-                     m[4], m[5]);
-        }
-    }
+    if (!out) return;
+    portENTER_CRITICAL(&mux);
+    *out = cached;
+    portEXIT_CRITICAL(&mux);
 }
 
 void net_infra_restore_saved(void)
 {
-    const bool wifi = config_store_get_bool(CFG_WIFI_ON, false);
-    const bool bt = config_store_get_bool(CFG_BT_ON, false);
-    if (wifi) {
-        ESP_LOGI(TAG, "restore saved state: WiFi on");
-        net_infra_wifi_set(true);
-    } else if (bt) {
-        ESP_LOGI(TAG, "restore saved state: BT on");
-        net_infra_bt_set(true);
+    if (send_bool(CMD_RESTORE, true) != ESP_OK) audio_service_boot_resolved(false);
+}
+void net_infra_wifi_set(bool on)
+{
+    if (send_bool(CMD_WIFI_SET, on) == ESP_OK && on) {
+        net_status_t st; net_infra_get_status(&st);
+        if (st.bt_connected) audio_service_interrupt();
     }
 }
-
+esp_err_t net_infra_bt_set(bool on)
+{
+    esp_err_t err = send_bool(CMD_BT_SET, on);
+    if (err == ESP_OK && !on) {
+        net_status_t st; net_infra_get_status(&st);
+        if (st.bt_connected) audio_service_interrupt();
+    }
+    return err;
+}
 void net_infra_wifi_configure(const char *ssid, const char *password)
 {
-    if (ssid == NULL) {
-        return;
+    if (!ssid) return;
+    command_msg_t m = {.cmd = CMD_WIFI_CONFIG};
+    snprintf(m.text, sizeof(m.text), "%s", ssid);
+    snprintf(m.password, sizeof(m.password), "%s", password ? password : "");
+    if (send_command(&m) == ESP_OK) {
+        net_status_t st; net_infra_get_status(&st);
+        if (st.bt_connected) audio_service_interrupt();
     }
-    config_store_set_str(CFG_WIFI_SSID, ssid);
-    config_store_set_str(CFG_WIFI_PASS, password != NULL ? password : "");
-    ESP_LOGI(TAG, "wifi credentials saved: %s", ssid);
-    net_infra_wifi_set(true);
-    /* 重启协议栈以应用新账号（串行执行：off → on） */
-    net_ctrl_send(false, false);
-    net_ctrl_send(false, true);
+}
+void net_infra_wifi_scan_start(void) { send_bool(CMD_WIFI_SCAN, true); }
+void net_infra_wifi_scan_stop(void) { send_bool(CMD_WIFI_SCAN, false); }
+esp_err_t net_infra_bt_scan_start(void) { return send_bool(CMD_BT_SCAN, true); }
+esp_err_t net_infra_bt_scan_stop(void) { return send_bool(CMD_BT_SCAN, false); }
+esp_err_t net_infra_bt_set_discoverable(bool on) { return send_bool(CMD_BT_DISCOVERABLE, on); }
+esp_err_t net_infra_bt_set_name(const char *name)
+{
+    if (!name || !name[0] || strlen(name) > 32) return ESP_ERR_INVALID_ARG;
+    command_msg_t m = {.cmd = CMD_BT_NAME};
+    snprintf(m.text, sizeof(m.text), "%s", name);
+    return send_command(&m);
 }
 
-static void wifi_scan_task(void *arg)
+static esp_err_t send_address(command_t cmd, const uint8_t *bda)
 {
-    (void)arg;
-    wifi_scan_config_t cfg = { 0 };
-    wifi_ap_record_t records[NET_SCAN_MAX];
-    uint16_t n = NET_SCAN_MAX;
-
-    esp_err_t err = esp_wifi_scan_start(&cfg, true);
+    if (!bda) return ESP_ERR_INVALID_ARG;
+    static const uint8_t zero[6] = {0};
+    if (same(bda, zero)) return ESP_ERR_INVALID_ARG;
+    command_msg_t m = {.cmd = cmd};
+    memcpy(m.bda, bda, 6);
+    esp_err_t err = send_command(&m);
     if (err == ESP_OK) {
-        err = esp_wifi_scan_get_ap_records(&n, records);
+        net_status_t st; net_infra_get_status(&st);
+        if (st.bt_connected && ((cmd == CMD_CONNECT && !same(st.bt_peer_bda, bda)) ||
+            (cmd == CMD_FORGET && same(st.bt_peer_bda, bda)))) audio_service_interrupt();
     }
+    return err;
+}
+esp_err_t net_infra_bt_connect(const uint8_t bda[6]) { return send_address(CMD_CONNECT, bda); }
+esp_err_t net_infra_bt_forget(const uint8_t bda[6]) { return send_address(CMD_FORGET, bda); }
+esp_err_t net_infra_bt_disconnect(void)
+{
+    esp_err_t err = send_bool(CMD_DISCONNECT, true);
     if (err == ESP_OK) {
-        portENTER_CRITICAL(&s_scan_mux);
-        s_wifi_ap_count = 0;
-        for (uint16_t i = 0; i < n && i < NET_SCAN_MAX; i++) {
-            net_wifi_ap_t *ap = &s_wifi_aps[s_wifi_ap_count++];
-            snprintf(ap->ssid, sizeof(ap->ssid), "%s",
-                     (const char *)records[i].ssid);
-            ap->rssi = records[i].rssi;
-            ap->secure = records[i].authmode != WIFI_AUTH_OPEN;
-        }
-        portEXIT_CRITICAL(&s_scan_mux);
-        ESP_LOGI(TAG, "wifi scan done: %d APs", s_wifi_ap_count);
-    } else {
-        ESP_LOGW(TAG, "wifi scan failed: %s", esp_err_to_name(err));
+        net_status_t st; net_infra_get_status(&st);
+        if (st.bt_connected) audio_service_interrupt();
     }
-    esp_wifi_clear_ap_list();
-    s_wifi_scanning = false;
-    vTaskDelete(NULL);
-}
-
-void net_infra_wifi_scan_start(void)
-{
-    if (!s_wifi_active) {
-        ESP_LOGW(TAG, "wifi scan ignored: WiFi is off");
-        return;
-    }
-    if (s_wifi_scanning) {
-        return;
-    }
-    s_wifi_scanning = true;
-    /* 不清空旧结果：扫描过程中列表保持可见，完成后再整体替换 */
-    if (task_create_psram_stack(wifi_scan_task, "wifi_scan", 6144, NULL, 2,
-                                NULL, 0) != pdPASS) {
-        s_wifi_scanning = false;
-    }
-}
-
-void net_infra_wifi_scan_stop(void)
-{
-    if (s_wifi_active && s_wifi_scanning) {
-        esp_wifi_scan_stop();
-    }
+    return err;
 }
 
 int net_infra_wifi_scan_count(void)
 {
-    return s_wifi_ap_count;
+    portENTER_CRITICAL(&mux); int n = wifi_count; portEXIT_CRITICAL(&mux); return n;
 }
-
-bool net_infra_wifi_scan_get(int idx, net_wifi_ap_t *out)
-{
-    if (out == NULL || idx < 0 || idx >= s_wifi_ap_count) {
-        return false;
-    }
-    portENTER_CRITICAL(&s_scan_mux);
-    *out = s_wifi_aps[idx];
-    portEXIT_CRITICAL(&s_scan_mux);
-    return true;
-}
-
-void net_infra_bt_set_name(const char *name)
-{
-    if (name == NULL || name[0] == '\0') {
-        return;
-    }
-    config_store_set_str(CFG_BT_NAME, name);
-    snprintf(s_bt_name, sizeof(s_bt_name), "%s", name);
-    if (s_bt_active) {
-        esp_bt_gap_set_device_name(s_bt_name);
-    }
-    ESP_LOGI(TAG, "bt name -> %s", s_bt_name);
-}
-
-void net_infra_bt_set_discoverable(bool on)
-{
-    s_bt_discoverable = on;
-    config_store_set_bool("bt_disc", on);
-    if (s_bt_active) {
-        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE,
-                                 on ? ESP_BT_GENERAL_DISCOVERABLE
-                                    : ESP_BT_NON_DISCOVERABLE);
-    }
-    ESP_LOGI(TAG, "bt discoverable -> %d", (int)on);
-}
-
-void net_infra_bt_scan_start(void)
-{
-    if (!s_bt_active) {
-        ESP_LOGW(TAG, "bt scan ignored: BT is off");
-        return;
-    }
-    /* 不清空旧结果：扫描过程中列表保持可见 */
-    esp_err_t err = esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY,
-                                               10, 0);
-    if (err == ESP_OK) {
-        s_bt_scanning = true;
-        ESP_LOGI(TAG, "bt discovery started");
-    } else {
-        ESP_LOGW(TAG, "bt discovery start failed: %s", esp_err_to_name(err));
-    }
-}
-
-void net_infra_bt_scan_stop(void)
-{
-    if (s_bt_active && s_bt_scanning) {
-        esp_bt_gap_cancel_discovery();
-    }
-}
-
 int net_infra_bt_scan_count(void)
 {
-    return s_bt_dev_count;
+    portENTER_CRITICAL(&mux); int n = scan_count; portEXIT_CRITICAL(&mux); return n;
 }
-
-bool net_infra_bt_scan_get(int idx, net_bt_device_t *out)
-{
-    if (out == NULL || idx < 0 || idx >= s_bt_dev_count) {
-        return false;
-    }
-    portENTER_CRITICAL(&s_scan_mux);
-    *out = s_bt_devs[idx];
-    portEXIT_CRITICAL(&s_scan_mux);
-    return true;
-}
-
 int net_infra_bt_bond_count(void)
 {
-    if (!s_bt_active) {
-        return 0;
-    }
-    return esp_bt_gap_get_bond_device_num();
+    portENTER_CRITICAL(&mux); int n = bond_count; portEXIT_CRITICAL(&mux); return n;
 }
-
+bool net_infra_wifi_scan_get(int idx, net_wifi_ap_t *out)
+{
+    if (!out) return false;
+    portENTER_CRITICAL(&mux);
+    bool ok = idx >= 0 && idx < wifi_count;
+    if (ok) *out = wifi_aps[idx];
+    portEXIT_CRITICAL(&mux);
+    return ok;
+}
+bool net_infra_bt_scan_get(int idx, net_bt_device_t *out)
+{
+    if (!out) return false;
+    portENTER_CRITICAL(&mux);
+    bool ok = idx >= 0 && idx < scan_count;
+    if (ok) *out = scan[idx];
+    portEXIT_CRITICAL(&mux);
+    return ok;
+}
 bool net_infra_bt_bond_get(int idx, net_bt_device_t *out)
 {
-    if (out == NULL || !s_bt_active || idx < 0) {
-        return false;
-    }
-    esp_bd_addr_t list[NET_SCAN_MAX];
-    int n = NET_SCAN_MAX;
-    if (esp_bt_gap_get_bond_device_list(&n, list) != ESP_OK || idx >= n) {
-        return false;
-    }
-    memset(out, 0, sizeof(*out));
-    memcpy(out->bda, list[idx], 6);
-    out->rssi = -128;
-    out->bonded = true;
-    snprintf(out->name, sizeof(out->name), "已配对设备");
-    /* 若扫描列表里有同名设备，补上名字 */
-    for (int i = 0; i < s_bt_dev_count; i++) {
-        if (memcmp(s_bt_devs[i].bda, out->bda, 6) == 0) {
-            snprintf(out->name, sizeof(out->name), "%s", s_bt_devs[i].name);
-            break;
-        }
-    }
-    return true;
+    if (!out) return false;
+    portENTER_CRITICAL(&mux);
+    bool ok = idx >= 0 && idx < bond_count;
+    if (ok) *out = bonds[idx];
+    portEXIT_CRITICAL(&mux);
+    return ok;
 }
 
-void net_infra_bt_forget(const uint8_t bda[6])
+esp_err_t net_infra_shutdown(uint32_t timeout_ms)
 {
-    if (!s_bt_active || bda == NULL) {
-        return;
+    if (!initialized) return ESP_OK;
+    if (xTaskGetCurrentTaskHandle() == ctrl_task) return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(shutdown_lock, 0) != pdTRUE) return ESP_ERR_INVALID_STATE;
+    bool done = (xEventGroupGetBits(shutdown_event) & SHUTDOWN_DONE) != 0;
+    portENTER_CRITICAL(&mux);
+    bool first = !shutdown_requested;
+    esp_err_t result = shutdown_result;
+    portEXIT_CRITICAL(&mux);
+    if (done && result == ESP_OK) { xSemaphoreGive(shutdown_lock); return ESP_OK; }
+    if (first || done) {
+        xEventGroupClearBits(shutdown_event, SHUTDOWN_DONE);
+        portENTER_CRITICAL(&mux);
+        shutdown_requested = true;
+        shutdown_attempted = false;
+        portEXIT_CRITICAL(&mux);
+        net_status_t st; net_infra_get_status(&st);
+        if (st.bt_connected) audio_service_interrupt();
     }
-    esp_bt_gap_remove_bond_device((uint8_t *)bda);
+    EventBits_t bits = xEventGroupWaitBits(shutdown_event, SHUTDOWN_DONE, pdFALSE, pdTRUE, pdMS_TO_TICKS(timeout_ms));
+    portENTER_CRITICAL(&mux);
+    result = shutdown_result;
+    portEXIT_CRITICAL(&mux);
+    xSemaphoreGive(shutdown_lock);
+    return (bits & SHUTDOWN_DONE) ? result : ESP_ERR_TIMEOUT;
 }

@@ -11,10 +11,8 @@
 #include "freertos/task.h"
 
 #include "core/api/pod_audio.h"
-#include "core/hardware/audio/mp3_player.h"
 #include "core/hardware/display.h"
 #include "core/hardware/touch.h"
-#include "core/player/player_controller.h"
 #include "core/storage/config_store.h"
 #include "core/utils/power_service.h"
 #include "core/utils/sleep_timer.h"
@@ -72,8 +70,8 @@ static volatile bool s_run;
 
 static void beep(uint16_t freq, uint16_t ms, bool decay)
 {
-    /* IDLE 也入队（播放任务起播后消费，TTL 防诈尸） */
-    mp3_player_beep(freq, ms, decay);
+    /* System tones are independent of any media producer. */
+    pod_audio_beep_ex(freq, ms, decay);
 }
 
 static void vol_step(int8_t delta)
@@ -90,7 +88,7 @@ static void vol_step(int8_t delta)
 
 static void double_tap_action(void)
 {
-    player_controller_toggle();
+    pod_audio_media_command(AUDIO_COMMAND_TOGGLE);
     /* 提示音已由两次按下沿的"叮"覆盖，这里不再叠加 */
     sleep_timer_note_activity();
     ESP_LOGI(TAG, "gesture: double tap -> toggle");
@@ -100,11 +98,11 @@ static void drag_fire(drag_dir_t dir)
 {
     switch (dir) {
     case DIR_RIGHT:
-        player_controller_next();
+        pod_audio_media_command(AUDIO_COMMAND_NEXT);
         beep(DING2_FREQ_HZ, DING2_MS, true);
         break;
     case DIR_LEFT:
-        player_controller_prev();
+        pod_audio_media_command(AUDIO_COMMAND_PREVIOUS);
         beep(DING2_FREQ_HZ, DING2_MS, true);
         break;
     case DIR_UP:

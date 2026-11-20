@@ -1,6 +1,9 @@
 #include "esp_log.h"
 #include "core/api/pod.h"
 #include "core/diag/mem_log.h"
+#if CONFIG_POD_AUDIO_SELFTEST
+#include "core/diag/audio_selftest.h"
+#endif
 #if CONFIG_POD_FONT_CHARSET_DUMP
 #include "core/diag/font_charset_dump.h"
 #endif
@@ -91,6 +94,8 @@ extern "C" void app_main(void)
     /* 3.1 电源服务：CPU 调频 + 自动息屏 + 触摸活动统计 */
     power_service_init();
     mem_log_mark("power_service");
+    pod_audio_init();
+    mem_log_mark("pod_audio");
 
     /* 3.2 睡眠定时器（默认关闭，按 config_store 的 sleep_auto 决定是否开机自启） */
     sleep_timer_init();
@@ -147,11 +152,9 @@ extern "C" void app_main(void)
 
     /* 5.0 恢复上次的 WiFi/BT 开关状态（异步；UI 首帧之后才启动协议栈） */
     net_infra_restore_saved();
-
-    /* 5.1 音频在开机阶段初始化：按键调音量/提示音不必在 4KB 按键任务里
-          初始化 I2S/DAC；WiFi/BT 尚未开启，内部 RAM 余量足够。 */
-    pod_audio_init();
-    mem_log_mark("pod_audio");
+#if CONFIG_POD_AUDIO_SELFTEST
+    audio_selftest_start();
+#endif
 
 #if CONFIG_POD_UI_SELFTEST
     if (lvgl_port_lock(0)) {

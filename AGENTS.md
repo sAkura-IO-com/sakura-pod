@@ -120,7 +120,10 @@ const ui_page_desc_t foo_page_desc = {
   `translit_han_data.c` 由 pypinyin + Unihan 生成（约 0.2MB flash）。
 - 扫描/标签缓冲、目录指针数组必须放 PSRAM，内部 RAM 留给 SDMMC DMA；
   标签缓冲有长度上限，ID3 帧长为 0 要立即退出。
-- 首次升级扫描约 3~4 分钟（2000 首逐文件读标签），之后直接 mmap 复用。
+- 全量扫描 2000 首约 3~5 秒：`core/storage/fat_fast.c` 每目录一次性建
+  簇号索引（FAT 取 SFN、exFAT 取 `fs->dirbuf`），手动 FIL + `funopen`
+  绕过 fopen 的 O(n²) 目录线性查找；标签解析只读头部小窗口。
+  之后直接 mmap 复用。扫描期文件夹/歌曲页显示「正在扫描曲库… N 首」。
 
 ## 硬件与统一 API
 
@@ -219,8 +222,9 @@ const ui_page_desc_t foo_page_desc = {
 - 自动化测试开关：`core/net/net_infra.h` 的 `NET_AUTO_ENABLE_ON_PAGE`（默认 0）
   置 1 后，进入 WiFi/蓝牙页面会自动开启对应无线并开始扫描；正式固件保持 0。
 - 扫描过程中**不清空列表**，完成后再整体替换；退出页面停止扫描。
-- **注意**：蓝牙目前只做 GAP 发现/配对/绑定管理，没有 A2DP Source 音频链路；
-  音频连接需要后续移植 zyf 项目的 `bt_service`/`bt_audio`。
+- 蓝牙音频：A2DP Source + AVRCP 已实现（`core/net/bt_audio_profile.c`），
+  系统音频经 `audio_service` 路由到有线 I2S/DAC 或蓝牙 PCM 桥接；
+  媒体异步命令与蓝牙 PCM 写入/进度/清空都携带 `epoch`，不要退回旧接口。
 - 无线开启时内存策略：LVGL 对象全放 PSRAM、绘制缓冲固定 /16，保证内部 RAM
   留下 ≥64KB 连续块给 WiFi/BT；代价是 UI 帧率低于纯本地场景（约 23fps vs 30fps）。
 - 上电恢复无线开关在 `net_infra_restore_saved()`，必须发生在 UI 首帧之后。

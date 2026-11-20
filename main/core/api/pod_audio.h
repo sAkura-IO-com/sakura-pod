@@ -1,12 +1,6 @@
-/**
- * @file pod_audio.h
- * @brief 声音统一接口（I2S1 + CS43131，懒加载）
- */
 #pragma once
 
-#include <stdbool.h>
-#include <stdint.h>
-
+#include "core/audio/audio_types.h"
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -16,33 +10,63 @@ extern "C" {
 #define POD_AUDIO_VOLUME_MIN 0
 #define POD_AUDIO_VOLUME_MAX 30
 
+typedef audio_stream_t pod_audio_stream_t;
+typedef audio_stream_config_t pod_audio_stream_config_t;
+typedef audio_stream_status_t pod_audio_stream_status_t;
+typedef audio_system_status_t pod_audio_system_status_t;
+typedef audio_session_t pod_audio_session_t;
+typedef audio_session_cb_t pod_audio_session_cb_t;
+typedef audio_session_event_t pod_audio_session_event_t;
+
 typedef struct {
     bool playing;
     bool paused;
     uint32_t position_s;
     uint32_t duration_s;
-    uint8_t volume;      /* 0..30 */
+    uint8_t volume;
 } pod_audio_status_t;
 
-/** 首次使用时初始化 I2S/DAC/输出任务（幂等）。 */
 esp_err_t pod_audio_init(void);
 bool pod_audio_ready(void);
-
-/** 音量 0..30（0 = 静音）。会写入 config_store 延迟落盘。 */
 esp_err_t pod_audio_set_volume(uint8_t level);
 uint8_t pod_audio_volume(void);
-
-/** 合成提示音（正弦）。 */
 esp_err_t pod_audio_beep(uint16_t hz, uint16_t ms);
+esp_err_t pod_audio_beep_ex(uint16_t hz, uint16_t ms, bool decay);
 
-/** 播放文件（mp3/flac/ogg，异步，需已在播放器上下文中）。 */
+esp_err_t pod_audio_stream_open(const pod_audio_stream_config_t *config, pod_audio_stream_t *stream);
+/* PCM is copied; partial writes are reported. Total timeout: 0 polls, UINT32_MAX is invalid. */
+esp_err_t pod_audio_stream_write(pod_audio_stream_t stream, const int16_t *pcm,
+                                  size_t frames, uint32_t timeout_ms, size_t *written);
+esp_err_t pod_audio_stream_pause(pod_audio_stream_t stream);
+uint32_t pod_audio_intent_epoch(void);
+esp_err_t pod_audio_stream_resume_at(pod_audio_stream_t stream, uint32_t epoch);
+/* Synchronous conveniences capture the current epoch; not for queued work. */
+esp_err_t pod_audio_stream_resume(pod_audio_stream_t stream);
+esp_err_t pod_audio_stream_flush(pod_audio_stream_t stream);
+esp_err_t pod_audio_stream_drain(pod_audio_stream_t stream, uint32_t timeout_ms);
+esp_err_t pod_audio_stream_close(pod_audio_stream_t stream);
+esp_err_t pod_audio_stream_set_gain(pod_audio_stream_t stream, uint16_t gain_q15);
+esp_err_t pod_audio_stream_get_status(pod_audio_stream_t stream, pod_audio_stream_status_t *status);
+void pod_audio_system_status(pod_audio_system_status_t *status);
+
+/* Session callbacks run without the audio lock; enqueue application work and return. */
+pod_audio_session_t pod_audio_session_register(pod_audio_session_cb_t callback, void *context);
+void pod_audio_session_unregister(pod_audio_session_t session);
+esp_err_t pod_audio_session_activate_at(pod_audio_session_t session, uint32_t epoch);
+esp_err_t pod_audio_session_activate(pod_audio_session_t session);
+void pod_audio_session_set_state(pod_audio_session_t session, bool playing);
+void pod_audio_media_command(audio_command_t command);
+void pod_audio_pause_all(void);
+bool pod_audio_media_blocked(void);
+void pod_audio_set_fade(uint16_t gain_q15);
+esp_err_t pod_audio_shutdown(uint32_t timeout_ms);
+
 esp_err_t pod_audio_play(const char *path);
 void pod_audio_pause(void);
 void pod_audio_resume(void);
 void pod_audio_stop(void);
 void pod_audio_next(void);
 void pod_audio_prev(void);
-
 void pod_audio_status(pod_audio_status_t *out);
 
 #ifdef __cplusplus

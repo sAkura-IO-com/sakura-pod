@@ -1,4 +1,5 @@
 #include "core/music/tag_reader.h"
+#include "core/storage/fat_fast.h"
 
 #include <ctype.h>
 #include <stdbool.h>
@@ -13,6 +14,12 @@
 #define TAG_MAX_TEXT 192
 #define TAG_BUF_MAX  (512u * 1024u)
 #define TAG_COMMENT_MAX (128u * 1024u)
+/* 扫描性能：标签文本几乎总在文件头部。先读小窗口，命中即停；
+   只有窗口不够（大封面 APIC / 超长 Vorbis comment）才沿文件流继续，
+   避免每首歌整段读入几百 KB 的封面/音频数据。 */
+#define TAG_ID3_WINDOW (4u * 1024u)
+#define TAG_OGG_INITIAL (4u * 1024u)
+#define TAG_FRAME_MAX 1024u
 
 static uint8_t *tag_alloc(size_t n)
 {
@@ -140,24 +147,31 @@ static uint32_t le32_at(const uint8_t *p, size_t len, size_t off)
     return rd32le(p + off);
 }
 
-/* Vorbis comment payload（不含 packet type/vendor 前缀） */
-static void parse_vorbis_comments(const uint8_t *p, size_t len, char *title,
+/* Vorbis comment payload（不含 packet type/vendor 前缀）。
+   返回 true = 可以停止读取：TITLE/ARTIST 都已拿到，或整个列表已解析完；
+   false = 缓冲截断且字段不全，调用方可扩大读取后重试。
+   内嵌封面（METADATA_BLOCK_PICTURE base64）可达几百 KB，只要两个字段
+   先命中就不必读完整个 packet。 */
+static bool parse_vorbis_comments(const uint8_t *p, size_t len, char *title,
                                   size_t title_len, char *artist,
                                   size_t artist_len)
 {
-    if (p == NULL || len < 8) return;
+    if (p == NULL || len < 8) return false;
+    bool got_title = (title != NULL && title[0] != '\0');
+    bool got_artist = (artist != NULL && artist[0] != '\0');
     uint32_t vendor_len = le32_at(p, len, 0);
-    if (vendor_len > len - 4) return;
+    if (vendor_len > len - 4) return got_title && got_artist;
     size_t off = 4 + vendor_len;
-    if (off + 4 > len) return;
+    if (off + 4 > len) return got_title && got_artist;
     uint32_t count = le32_at(p, len, off);
     off += 4;
-    if (count > 4096) return;
+    if (count > 4096) return got_title && got_artist;
     char value[TAG_MAX_TEXT];
     for (uint32_t i = 0; i < count; i++) {
+        if (off + 4 > len) return false;
         uint32_t n = le32_at(p, len, off);
         off += 4;
-        if (n > len - off) break;
+        if (n > len - off) return false;
         const uint8_t *s = p + off;
         off += n;
         const uint8_t *eq = memchr(s, '=', n);
@@ -169,11 +183,15 @@ static void parse_vorbis_comments(const uint8_t *p, size_t len, char *title,
         value[vlen] = '\0';
         if (klen == 5 && strncasecmp((const char *)s, "TITLE", 5) == 0) {
             set_field(title, title_len, value);
+            got_title = (title[0] != '\0');
         } else if (klen == 6 &&
                    strncasecmp((const char *)s, "ARTIST", 6) == 0) {
             set_field(artist, artist_len, value);
+            got_artist = (artist[0] != '\0');
         }
+        if (got_title && got_artist) return true;
     }
+    return true;
 }
 
 static void id3_frame_text(char *out, size_t out_len, const uint8_t *data,
@@ -184,6 +202,18 @@ static void id3_frame_text(char *out, size_t out_len, const uint8_t *data,
     if (enc > 3) enc = 0;
     copy_encoded(out, out_len, data + 1, len - 1, enc);
     trim_text(out);
+}
+
+static bool id3_text_frame(const char *id, bool v22, bool *is_title)
+{
+    if (v22) {
+        if (strcmp(id, "TT2") == 0) { *is_title = true; return true; }
+        if (strcmp(id, "TP1") == 0) { *is_title = false; return true; }
+    } else {
+        if (strcmp(id, "TIT2") == 0) { *is_title = true; return true; }
+        if (strcmp(id, "TPE1") == 0) { *is_title = false; return true; }
+    }
+    return false;
 }
 
 static bool parse_id3v2(FILE *f, char *title, size_t title_len, char *artist,
@@ -198,45 +228,91 @@ static bool parse_id3v2(FILE *f, char *title, size_t title_len, char *artist,
     uint32_t size = syncsafe32(h + 6);
     if (size == 0) return false;
     if (size > TAG_BUF_MAX) size = TAG_BUF_MAX;
-    uint8_t *buf = tag_alloc(size);
+    const bool v22 = (ver == 2);
+    const size_t hdr = v22 ? 6u : 10u;
+    bool got_title = false, got_artist = false;
+
+    const size_t win = size < TAG_ID3_WINDOW ? size : TAG_ID3_WINDOW;
+    uint8_t *buf = tag_alloc(win);
     if (buf == NULL) return false;
-    if (fread(buf, 1, size, f) != size) {
+    if (fread(buf, 1, win, f) != win) {
         free(buf);
         return false;
     }
-    const bool v22 = (ver == 2);
     size_t off = 0;
     int guard = 0;
-    bool got = false;
-    while (off + (v22 ? 6u : 10u) <= size && guard++ < 4096) {
+    while (off + hdr <= win && guard++ < 4096) {
         char id[5] = { 0 };
         uint32_t fsz;
         if (v22) {
             memcpy(id, buf + off, 3);
             fsz = rd24be(buf + off + 3);
-            off += 6;
         } else {
             memcpy(id, buf + off, 4);
             fsz = (ver >= 4) ? syncsafe32(buf + off + 4)
                              : rd32be(buf + off + 4);
-            off += 10;
         }
-        if (id[0] == 0) break;
-        if (fsz == 0) break;
-        if (fsz > size - off) break;
-        if ((v22 && strcmp(id, "TT2") == 0) ||
-            (!v22 && strcmp(id, "TIT2") == 0)) {
-            id3_frame_text(title, title_len, buf + off, fsz);
-            got = true;
-        } else if ((v22 && strcmp(id, "TP1") == 0) ||
-                   (!v22 && strcmp(id, "TPE1") == 0)) {
-            id3_frame_text(artist, artist_len, buf + off, fsz);
-            got = true;
+        if (id[0] == 0 || fsz == 0) break;
+        if (off + hdr + fsz > win) break;
+        if (fsz > size - off - hdr) break;
+        bool is_title;
+        if (id3_text_frame(id, v22, &is_title)) {
+            if (is_title) {
+                id3_frame_text(title, title_len, buf + off + hdr, fsz);
+                got_title = true;
+            } else {
+                id3_frame_text(artist, artist_len, buf + off + hdr, fsz);
+                got_artist = true;
+            }
         }
-        off += fsz;
+        off += hdr + fsz;
+        if (got_title && got_artist) {
+            free(buf);
+            return true;
+        }
     }
     free(buf);
-    return got;
+
+    /* 窗口未覆盖整个 tag（常见于文本帧后跟着大封面 APIC）：沿文件流逐帧
+       继续，文本帧只读头部，其余帧直接 seek 跳过，不读图像数据。 */
+    if (fseek(f, (long)(10 + off), SEEK_SET) != 0) {
+        return got_title || got_artist;
+    }
+    uint8_t hb[10];
+    uint8_t fb[TAG_FRAME_MAX];
+    size_t pos = off;
+    while (pos + hdr <= size && guard++ < 4096) {
+        if (fread(hb, 1, hdr, f) != hdr) break;
+        char id[5] = { 0 };
+        uint32_t fsz;
+        if (v22) {
+            memcpy(id, hb, 3);
+            fsz = rd24be(hb + 3);
+        } else {
+            memcpy(id, hb, 4);
+            fsz = (ver >= 4) ? syncsafe32(hb + 4) : rd32be(hb + 4);
+        }
+        if (id[0] == 0 || fsz == 0) break;
+        if (fsz > size - pos - hdr) break;
+        bool is_title;
+        if (id3_text_frame(id, v22, &is_title)) {
+            size_t rn = fsz < sizeof(fb) ? fsz : sizeof(fb);
+            if (fread(fb, 1, rn, f) != rn) break;
+            if (is_title) {
+                id3_frame_text(title, title_len, fb, rn);
+                got_title = true;
+            } else {
+                id3_frame_text(artist, artist_len, fb, rn);
+                got_artist = true;
+            }
+            if (fsz > rn && fseek(f, (long)(fsz - rn), SEEK_CUR) != 0) break;
+        } else if (fseek(f, (long)fsz, SEEK_CUR) != 0) {
+            break;
+        }
+        pos += hdr + fsz;
+        if (got_title && got_artist) break;
+    }
+    return got_title || got_artist;
 }
 
 static void parse_id3v1(FILE *f, char *title, size_t title_len, char *artist,
@@ -309,14 +385,31 @@ static void parse_ogg(FILE *f, char *title, size_t title_len, char *artist,
     uint8_t *buf = tag_alloc(cap);
     if (buf == NULL) return;
     fseek(f, 0, SEEK_SET);
-    size_t n = fread(buf, 1, cap, f);
+    /* comment 头在第二个 Ogg page，通常几 KB；先读小窗口，
+       只有签名未命中或 comment 列表被截断时才继续读到上限。 */
+    size_t n = fread(buf, 1, TAG_OGG_INITIAL, f);
     static const uint8_t sig[] = { 0x03, 'v', 'o', 'r', 'b', 'i', 's' };
-    for (size_t i = 0; i + sizeof(sig) <= n; i++) {
-        if (memcmp(buf + i, sig, sizeof(sig)) == 0) {
-            parse_vorbis_comments(buf + i + sizeof(sig), n - i - sizeof(sig),
-                                  title, title_len, artist, artist_len);
-            break;
+    size_t sig_off = SIZE_MAX;
+    for (;;) {
+        if (sig_off == SIZE_MAX) {
+            for (size_t i = 0; i + sizeof(sig) <= n; i++) {
+                if (memcmp(buf + i, sig, sizeof(sig)) == 0) {
+                    sig_off = i;
+                    break;
+                }
+            }
         }
+        bool complete = false;
+        if (sig_off != SIZE_MAX) {
+            complete = parse_vorbis_comments(buf + sig_off + sizeof(sig),
+                                             n - sig_off - sizeof(sig),
+                                             title, title_len, artist,
+                                             artist_len);
+        }
+        if (complete || n >= cap) break;
+        size_t more = fread(buf + n, 1, cap - n, f);
+        if (more == 0) break;
+        n += more;
     }
     free(buf);
 }
@@ -328,7 +421,8 @@ void tag_reader_read(const char *path, char *title, size_t title_len,
     if (artist != NULL && artist_len > 0) artist[0] = '\0';
     if (path == NULL) return;
 
-    FILE *f = fopen(path, "rb");
+    FILE *f = fat_fast_open(path);
+    if (f == NULL) f = fopen(path, "rb");
     if (f == NULL) return;
 
     const char *dot = strrchr(path, '.');

@@ -114,6 +114,13 @@ menu "SakuraPod 应用配置"
         help
             用于无人值守验证新页面和定制键盘能否正常构建。
 
+    config POD_AUDIO_SELFTEST
+        bool "开机四路音频混音自测（会发声，调试用）"
+        default n
+        help
+            同时输出四路不同采样率的 PCM，混入提示音并独立关闭一路，
+            20 秒后停止，串口输出帧数、路由和内存。正式固件关闭。
+
     config POD_POWER_SELFTEST
         bool "开机自测：息屏/亮屏 + 盲操任务（调试用）"
         default n

@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "core/net/net_infra.h"
+#include "core/api/pod.h"
 #include "core/ui/ui_font.h"
 #include "core/ui/ui_gesture.h"
 #include "core/ui/ui_header.h"
@@ -18,7 +18,6 @@
 #include "core/ui/ui_widget.h"
 
 #include "esp_log.h"
-#include "esp_timer.h"
 
 static const char *TAG = "app_bt";
 
@@ -35,12 +34,34 @@ static lv_obj_t *s_toggle_sw;
 static lv_obj_t *s_bond_box;
 static lv_obj_t *s_nearby_box;
 static lv_timer_t *s_tick;
-static int s_bond_seen = -1;
-static int s_scan_seen = -1;
-#if NET_AUTO_ENABLE_ON_PAGE
+static int64_t s_bond_seen = -1;
+static int64_t s_scan_seen = -1;
 static bool s_auto_started;
-#endif
-static int64_t s_last_scan_us;
+static bool s_scan_requested;
+static bool s_last_on;
+static bool s_last_connected;
+static bool s_last_connecting;
+static uint32_t s_last_generation;
+static pod_bt_scan_pause_t s_last_scan_paused;
+static lv_obj_t *s_nearby_title;
+static bt_arg_t *s_detail;
+static lv_timer_t *s_detail_tick;
+static lv_obj_t *s_detail_bond;
+static lv_obj_t *s_detail_audio;
+static lv_obj_t *s_detail_error;
+static lv_obj_t *s_detail_connect;
+static lv_obj_t *s_detail_connect_text;
+static lv_obj_t *s_detail_forget;
+
+static bool command_ok(esp_err_t err, const char *accepted)
+{
+    if (err != ESP_OK) {
+        ui_toast_show(err == ESP_ERR_NO_MEM ? "操作繁忙，请重试" : "蓝牙操作失败");
+        return false;
+    }
+    if (accepted) ui_toast_show(accepted);
+    return true;
+}
 
 static void bda_str(const uint8_t bda[6], char *buf, size_t len)
 {
@@ -54,16 +75,70 @@ static void bda_str(const uint8_t bda[6], char *buf, size_t len)
 
 static void detail_connect_cb(lv_event_t *e)
 {
-    (void)e;
-    ui_toast_show_ms("请在蓝牙设备上选择 SakuraPod 完成配对/连接", 3500);
+    const bt_arg_t *device = lv_obj_get_user_data(lv_event_get_target(e));
+    if (!device) return;
+    pod_bt_status_t status;
+    pod_bt_get_status(&status);
+    bool current = memcmp(status.peer_bda, device->bda, 6) == 0;
+    if (current && (status.connected || status.connecting)) {
+        command_ok(pod_bt_disconnect(), "正在断开蓝牙…");
+    } else {
+        command_ok(pod_bt_connect(device->bda), "正在连接蓝牙…");
+    }
 }
 
 static void detail_forget_cb(lv_event_t *e)
 {
-    bt_arg_t *ap = (bt_arg_t *)lv_obj_get_user_data(lv_event_get_target(e));
-    if (ap == NULL) return;
-    net_infra_bt_forget(ap->bda);
-    ui_toast_show("已删除配对记录");
+    const bt_arg_t *device = lv_obj_get_user_data(lv_event_get_target(e));
+    if (device) command_ok(pod_bt_forget(device->bda), "正在删除配对…");
+}
+
+static void detail_tick_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    if (!s_detail) return;
+    pod_bt_status_t status;
+    pod_bt_get_status(&status);
+    bool current = memcmp(status.peer_bda, s_detail->bda, 6) == 0;
+    bool connected = current && status.connected;
+    bool connecting = current && status.connecting;
+    bool bonded = false;
+    for (int i = 0, count = pod_bt_bond_count(); i < count; ++i) {
+        pod_bt_device_t device;
+        if (pod_bt_bond_get(i, &device) && memcmp(device.bda, s_detail->bda, 6) == 0) {
+            bonded = true;
+            break;
+        }
+    }
+    ui_config_row_set_value(s_detail_bond, bonded ? "已配对" : "未配对");
+    pod_audio_system_status_t audio;
+    pod_audio_system_status(&audio);
+    const char *state = !status.on ? "蓝牙已关闭" : connecting ? "连接中" :
+                        connected ? (status.configured ? "已连接" : "音频准备中") : "未连接";
+    if (connected && audio.route == AUDIO_ROUTE_BLUETOOTH) state = "当前音频输出";
+    ui_config_row_set_value(s_detail_audio, state);
+    lv_label_set_text(s_detail_connect_text, connecting ? "取消连接" : connected ? "断开连接" : "连接");
+    if (status.active) lv_obj_remove_state(s_detail_connect, LV_STATE_DISABLED);
+    else lv_obj_add_state(s_detail_connect, LV_STATE_DISABLED);
+    if (bonded) lv_obj_remove_flag(s_detail_forget, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(s_detail_forget, LV_OBJ_FLAG_HIDDEN);
+    bool failed = current && status.last_error != ESP_OK;
+    if (failed) {
+        ui_config_row_set_value(s_detail_error, esp_err_to_name(status.last_error));
+        lv_obj_remove_flag(s_detail_error, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_detail_error, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void detail_exit(ui_page_t *page)
+{
+    (void)page;
+    if (s_detail_tick) lv_timer_delete(s_detail_tick);
+    s_detail_tick = NULL;
+    s_detail = NULL;
+    s_detail_bond = s_detail_audio = s_detail_error = NULL;
+    s_detail_connect = s_detail_connect_text = s_detail_forget = NULL;
 }
 
 static void detail_destroy(void *arg)
@@ -105,32 +180,27 @@ static void bt_detail_build(ui_page_t *page, void *arg)
         snprintf(rssi, sizeof(rssi), "%d dBm", (int)ap->rssi);
         ui_config_row(list, "信号强度", rssi, NULL);
     }
-    bool is_bonded = false;
-    const int bn = net_infra_bt_bond_count();
-    for (int i = 0; i < bn && ap != NULL; i++) {
-        net_bt_device_t d;
-        if (net_infra_bt_bond_get(i, &d) && memcmp(d.bda, ap->bda, 6) == 0) {
-            is_bonded = true;
-            break;
-        }
-    }
-    ui_config_row(list, "配对状态", is_bonded ? "已配对" : "未配对", NULL);
-    ui_config_row(list, "音频连接", "需设备端发起（A2DP 待接入）", NULL);
-
-    lv_obj_t *connect = ui_menu_row(list, LV_SYMBOL_BLUETOOTH, 0x3B82F6,
-                                    0x8B5CF6, "连接", detail_connect_cb);
-    lv_obj_set_user_data(connect, ap);
-    if (is_bonded) {
-        lv_obj_t *forget = ui_menu_row(list, LV_SYMBOL_TRASH, 0xEF4444,
-                                       0xF97316, "删除配对", detail_forget_cb);
-        lv_obj_set_user_data(forget, ap);
-    }
+    s_detail = ap;
+    s_detail_bond = ui_config_row(list, "配对状态", "--", NULL);
+    s_detail_audio = ui_config_row(list, "音频连接", "--", NULL);
+    s_detail_error = ui_config_row(list, "连接错误", "", NULL);
+    lv_obj_add_flag(s_detail_error, LV_OBJ_FLAG_HIDDEN);
+    s_detail_connect = ui_menu_row(list, LV_SYMBOL_BLUETOOTH, 0x3B82F6,
+                                   0x3B82F6, "连接", detail_connect_cb);
+    s_detail_connect_text = lv_obj_get_child(s_detail_connect, 1);
+    lv_obj_set_user_data(s_detail_connect, ap);
+    s_detail_forget = ui_menu_row(list, LV_SYMBOL_TRASH, 0xEF4444,
+                                  0xEF4444, "删除配对", detail_forget_cb);
+    lv_obj_set_user_data(s_detail_forget, ap);
+    s_detail_tick = lv_timer_create(detail_tick_cb, 500, NULL);
+    detail_tick_cb(NULL);
 }
 
 static const ui_page_desc_t k_bt_detail_page = {
     .id = "bt_detail",
     .title = "设备详情",
     .build = bt_detail_build,
+    .on_exit = detail_exit,
     .on_destroy = detail_destroy,
 };
 
@@ -146,14 +216,14 @@ static lv_timer_t *s_cfg_tick;
 static void cfg_tick_cb(lv_timer_t *t)
 {
     (void)t;
-    net_status_t st;
-    net_infra_get_status(&st);
+    pod_bt_status_t st;
+    pod_bt_get_status(&st);
     if (s_name_row != NULL) {
-        ui_config_row_set_value(s_name_row, st.bt_name[0] ? st.bt_name : "--");
+        ui_config_row_set_value(s_name_row, st.name[0] ? st.name : "--");
     }
     if (s_disc_row != NULL) {
-        ui_config_row_set_value(s_disc_row, st.bt_discoverable ? "开" : "关");
-        ui_toggle_row_set(s_disc_sw, st.bt_discoverable);
+        ui_config_row_set_value(s_disc_row, st.discoverable ? "开" : "关");
+        ui_toggle_row_set(s_disc_sw, st.discoverable);
     }
 }
 
@@ -161,24 +231,25 @@ static void name_done(const char *text, bool accepted, void *ctx)
 {
     (void)ctx;
     if (!accepted || text[0] == '\0') return;
-    net_infra_bt_set_name(text);
+    if (!command_ok(pod_bt_set_name(text), NULL)) return;
     if (s_name_row != NULL) ui_config_row_set_value(s_name_row, text);
 }
 
 static void name_row_cb(lv_event_t *e)
 {
     (void)e;
-    net_status_t st;
-    net_infra_get_status(&st);
-    ui_input_open("蓝牙名称", st.bt_name, 31, false, name_done, NULL);
+    pod_bt_status_t st;
+    pod_bt_get_status(&st);
+    ui_input_open("蓝牙名称", st.name, 31, false, name_done, NULL);
 }
 
 static void disc_row_cb(lv_event_t *e)
 {
-    net_status_t st;
-    net_infra_get_status(&st);
-    const bool on = !st.bt_discoverable;
-    net_infra_bt_set_discoverable(on);
+    (void)e;
+    pod_bt_status_t st;
+    pod_bt_get_status(&st);
+    const bool on = !st.discoverable;
+    if (!command_ok(pod_bt_set_discoverable(on), NULL)) return;
     ui_toggle_row_set(s_disc_sw, on);
     if (s_disc_row != NULL) ui_config_row_set_value(s_disc_row, on ? "开" : "关");
 }
@@ -200,14 +271,14 @@ static void bt_settings_build(ui_page_t *page, void *arg)
     lv_obj_set_style_pad_row(list, UI_ROW_GAP, 0);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
 
-    net_status_t st;
-    net_infra_get_status(&st);
+    pod_bt_status_t st;
+    pod_bt_get_status(&st);
     s_name_row = ui_config_row(list, "本机名称",
-                               st.bt_name[0] ? st.bt_name : "--", name_row_cb);
+                               st.name[0] ? st.name : "--", name_row_cb);
     s_disc_row = ui_toggle_row(list, "可被发现",
-                               st.bt_discoverable ? "开" : "关",
-                               st.bt_discoverable, disc_row_cb, &s_disc_sw);
-    ui_config_row(list, "本机 MAC", st.bt_mac[0] ? st.bt_mac : "--", NULL);
+                               st.discoverable ? "开" : "关",
+                               st.discoverable, disc_row_cb, &s_disc_sw);
+    ui_config_row(list, "本机 MAC", st.mac[0] ? st.mac : "--", NULL);
 
     if (s_cfg_tick != NULL) lv_timer_delete(s_cfg_tick);
     s_cfg_tick = lv_timer_create(cfg_tick_cb, 1000, NULL);
@@ -237,33 +308,33 @@ static const ui_page_desc_t k_bt_settings_page = {
 /* 主页面                                                              */
 /* ------------------------------------------------------------------ */
 
-static void open_detail(const net_bt_device_t *d)
+static void device_row_cb(lv_event_t *e)
 {
-    bt_arg_t *ap = calloc(1, sizeof(*ap));
-    if (ap == NULL) return;
-    memcpy(ap->bda, d->bda, 6);
-    snprintf(ap->name, sizeof(ap->name), "%s", d->name);
-    ap->rssi = d->rssi;
-    ap->bonded = d->bonded;
-    if (ui_page_open(&k_bt_detail_page, ap) == NULL) free(ap);
+    const bt_arg_t *device = lv_obj_get_user_data(lv_event_get_target(e));
+    if (!device) return;
+    bt_arg_t *arg = malloc(sizeof(*arg));
+    if (!arg) return;
+    *arg = *device;
+    if (!ui_page_open(&k_bt_detail_page, arg)) free(arg);
 }
 
-static void bond_row_cb(lv_event_t *e)
+static void device_row_delete_cb(lv_event_t *e)
 {
-    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
-    const uint32_t idx = (uint32_t)(uintptr_t)lv_obj_get_user_data(row);
-    net_bt_device_t d;
-    if (!net_infra_bt_bond_get((int)idx, &d)) return;
-    open_detail(&d);
+    free(lv_obj_get_user_data(lv_event_get_target(e)));
 }
 
-static void nearby_row_cb(lv_event_t *e)
+static void device_row(lv_obj_t *parent, const pod_bt_device_t *device, const char *subtitle)
 {
-    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
-    const uint32_t idx = (uint32_t)(uintptr_t)lv_obj_get_user_data(row);
-    net_bt_device_t d;
-    if (!net_infra_bt_scan_get((int)idx, &d)) return;
-    open_detail(&d);
+    bt_arg_t *arg = calloc(1, sizeof(*arg));
+    if (!arg) return;
+    memcpy(arg->bda, device->bda, sizeof(arg->bda));
+    snprintf(arg->name, sizeof(arg->name), "%s", device->name);
+    arg->rssi = device->rssi;
+    arg->bonded = device->bonded;
+    lv_obj_t *row = ui_list_row(parent, arg->name, subtitle, device_row_cb);
+    lv_obj_set_style_text_font(lv_obj_get_child(row, 0), ui_font_row_title(), 0);
+    lv_obj_set_user_data(row, arg);
+    lv_obj_add_event_cb(row, device_row_delete_cb, LV_EVENT_DELETE, NULL);
 }
 
 static void settings_row_cb(lv_event_t *e)
@@ -272,115 +343,130 @@ static void settings_row_cb(lv_event_t *e)
     ui_page_open(&k_bt_settings_page, NULL);
 }
 
+static int device_snapshot(bool bonds, pod_bt_device_t **devices, pod_bt_status_t *status)
+{
+    pod_bt_get_status(status);
+    int count = status->on ? (bonds ? pod_bt_bond_count() : pod_bt_scan_count()) : 0;
+    *devices = count ? malloc((size_t)count * sizeof(**devices)) : NULL;
+    if (count && !*devices) return -1;
+    for (int i = 0; i < count; ++i) {
+        bool found = bonds ? pod_bt_bond_get(i, &(*devices)[i]) : pod_bt_scan_get(i, &(*devices)[i]);
+        if (!found) goto retry;
+    }
+    pod_bt_status_t after;
+    pod_bt_get_status(&after);
+    if (status->on != after.on || (bonds ? status->bond_revision != after.bond_revision :
+                                         status->scan_revision != after.scan_revision)) goto retry;
+    return count;
+retry:
+    free(*devices);
+    *devices = NULL;
+    return -1;
+}
+
 static void bond_rebuild(void)
 {
-    if (s_bond_box == NULL) return;
-    const int32_t y = s_scroll ? lv_obj_get_scroll_y(s_scroll) : 0;
+    if (!s_bond_box) return;
+    pod_bt_status_t status;
+    pod_bt_device_t *devices;
+    int count = device_snapshot(true, &devices, &status);
+    if (count < 0) return;
+    int32_t y = s_scroll ? lv_obj_get_scroll_y(s_scroll) : 0;
     lv_obj_clean(s_bond_box);
-    net_status_t st;
-    net_infra_get_status(&st);
-    if (!st.bt_on) {
-        ui_section_label(s_bond_box, "蓝牙已关闭");
-        if (s_scroll) lv_obj_scroll_to_y(s_scroll, y, LV_ANIM_OFF);
-        return;
-    }
-    const int n = net_infra_bt_bond_count();
-    for (int i = 0; i < n; i++) {
-        net_bt_device_t d;
-        if (!net_infra_bt_bond_get(i, &d)) continue;
+    for (int i = 0; i < count; ++i) {
         char mac[24];
-        bda_str(d.bda, mac, sizeof(mac));
-        lv_obj_t *row = ui_list_row(s_bond_box, d.name, mac, bond_row_cb);
-        lv_obj_set_user_data(row, (void *)(uintptr_t)i);
+        bda_str(devices[i].bda, mac, sizeof(mac));
+        bool current = memcmp(devices[i].bda, status.peer_bda, 6) == 0;
+        const char *subtitle = current && status.connected ? "已连接" :
+                               current && status.connecting ? "连接中" : mac;
+        device_row(s_bond_box, &devices[i], subtitle);
     }
-    if (n == 0) {
-        ui_section_label(s_bond_box, "暂无已配对设备");
-    }
+    if (!count) ui_section_label(s_bond_box, status.on ? "暂无已配对设备" : "蓝牙已关闭");
+    free(devices);
+    s_bond_seen = status.bond_revision;
     if (s_scroll) lv_obj_scroll_to_y(s_scroll, y, LV_ANIM_OFF);
 }
 
 static void nearby_rebuild(void)
 {
-    if (s_nearby_box == NULL) return;
-    const int32_t y = s_scroll ? lv_obj_get_scroll_y(s_scroll) : 0;
+    if (!s_nearby_box) return;
+    pod_bt_status_t status;
+    pod_bt_device_t *devices;
+    int count = device_snapshot(false, &devices, &status);
+    if (count < 0) return;
+    int32_t y = s_scroll ? lv_obj_get_scroll_y(s_scroll) : 0;
     lv_obj_clean(s_nearby_box);
-    net_status_t st;
-    net_infra_get_status(&st);
-    if (!st.bt_on) {
-        ui_section_label(s_nearby_box, "蓝牙已关闭 · 请开启");
-        if (s_scroll) lv_obj_scroll_to_y(s_scroll, y, LV_ANIM_OFF);
-        return;
-    }
-    const int n = net_infra_bt_scan_count();
-    for (int i = 0; i < n; i++) {
-        net_bt_device_t d;
-        if (!net_infra_bt_scan_get(i, &d)) continue;
+    for (int i = 0; i < count; ++i) {
         char rssi[24];
-        snprintf(rssi, sizeof(rssi), "%d dBm", (int)d.rssi);
-        lv_obj_t *row = ui_list_row(s_nearby_box, d.name, rssi, nearby_row_cb);
-        lv_obj_set_user_data(row, (void *)(uintptr_t)i);
+        snprintf(rssi, sizeof(rssi), "%d dBm", (int)devices[i].rssi);
+        bool current = memcmp(devices[i].bda, status.peer_bda, 6) == 0;
+        const char *subtitle = current && status.connected ? "已连接" :
+                               current && status.connecting ? "连接中" : rssi;
+        device_row(s_nearby_box, &devices[i], subtitle);
     }
-    if (n == 0) {
-        ui_section_label(s_nearby_box, "正在扫描…");
+    if (!count) {
+        const char *text = !status.on ? "蓝牙已关闭 · 请开启" :
+                           status.scan_paused == POD_BT_SCAN_PAUSED_STREAMING ? "音频播放期间暂停扫描" :
+                           status.connecting ? "正在连接设备…" : "等待扫描结果…";
+        ui_section_label(s_nearby_box, text);
     }
+    free(devices);
+    s_scan_seen = status.scan_revision;
     if (s_scroll) lv_obj_scroll_to_y(s_scroll, y, LV_ANIM_OFF);
 }
 
 static void toggle_cb(lv_event_t *e)
 {
-    net_status_t st;
-    net_infra_get_status(&st);
-    const bool on = !st.bt_on;
-#if NET_AUTO_ENABLE_ON_PAGE
+    (void)e;
+    pod_bt_status_t status;
+    pod_bt_get_status(&status);
+    bool on = !status.on;
     s_auto_started = true;
-#endif
-    net_infra_bt_set(on);
+    if (!command_ok(pod_bt_set(on), on ? "正在开启蓝牙…" : "正在关闭蓝牙…")) return;
     ui_toggle_row_set(s_toggle_sw, on);
+    s_scan_requested = false;
     s_bond_seen = s_scan_seen = -1;
-    bond_rebuild();
-    nearby_rebuild();
-    ui_toast_show(on ? "正在开启蓝牙…" : "蓝牙已关闭");
 }
 
-static void tick_cb(lv_timer_t *t)
+static void tick_cb(lv_timer_t *timer)
 {
-    (void)t;
-    net_status_t st;
-    net_infra_get_status(&st);
-
-    if (s_toggle_row != NULL) {
-        ui_config_row_set_value(s_toggle_row,
-                                st.bt_on ? (st.bt_active ? "开启" : "启动中")
-                                         : "关闭");
-        ui_toggle_row_set(s_toggle_sw, st.bt_on);
+    (void)timer;
+    pod_bt_status_t status;
+    pod_bt_get_status(&status);
+    if (s_toggle_row) {
+        const char *value = !status.on ? "关闭" : status.connected ? "已连接" :
+                            status.connecting ? "连接中" : status.active ? "开启" :
+                            status.last_error != ESP_OK ? "启动失败" : "启动中";
+        ui_config_row_set_value(s_toggle_row, value);
+        ui_toggle_row_set(s_toggle_sw, status.on);
     }
-    #if NET_AUTO_ENABLE_ON_PAGE
-    if (!st.bt_on && !s_auto_started) {
+    if (pod_bt_auto_enable_on_page() && !status.on && !s_auto_started) {
         s_auto_started = true;
-        net_infra_bt_set(true);
+        command_ok(pod_bt_set(true), NULL);
     }
-#endif
-    if (!st.bt_on) {
+    if (status.on != s_last_on || status.connected != s_last_connected ||
+        status.connecting != s_last_connecting || status.generation != s_last_generation) {
         s_bond_seen = s_scan_seen = -1;
-        return;
+        s_last_on = status.on;
+        s_last_connected = status.connected;
+        s_last_connecting = status.connecting;
+        s_last_generation = status.generation;
     }
-    if (!st.bt_active) return;
-
-    const int bonds = net_infra_bt_bond_count();
-    if (bonds != s_bond_seen) {
-        s_bond_seen = bonds;
-        bond_rebuild();
+    if (status.scan_paused != s_last_scan_paused) {
+        s_scan_seen = -1;
+        s_last_scan_paused = status.scan_paused;
     }
-    const int nearby = net_infra_bt_scan_count();
-    if (nearby != s_scan_seen) {
-        s_scan_seen = nearby;
-        nearby_rebuild();
+    if (s_nearby_title) {
+        const char *title = status.scanning ? "附近的蓝牙 · 扫描中" :
+                            status.on && status.scan_paused != POD_BT_SCAN_NOT_PAUSED ?
+                            "附近的蓝牙 · 扫描已暂停" : "附近的蓝牙";
+        lv_label_set_text(s_nearby_title, title);
     }
-
-    const int64_t now = esp_timer_get_time();
-    if (!st.bt_scanning && now - s_last_scan_us > 8LL * 1000000LL) {
-        s_last_scan_us = now;
-        net_infra_bt_scan_start();
+    if (s_bond_seen != status.bond_revision) bond_rebuild();
+    if (s_scan_seen != status.scan_revision) nearby_rebuild();
+    if (!status.on) s_scan_requested = false;
+    if (status.on && status.active && !s_scan_requested) {
+        s_scan_requested = pod_bt_scan_start() == ESP_OK;
     }
 }
 
@@ -423,7 +509,7 @@ static void bt_build(ui_page_t *page, void *arg)
     lv_obj_set_style_pad_row(s_bond_box, UI_ROW_GAP, 0);
     lv_obj_set_flex_flow(s_bond_box, LV_FLEX_FLOW_COLUMN);
 
-    ui_section_label(s_scroll, "附近的蓝牙（持续扫描中）");
+    s_nearby_title = ui_section_label(s_scroll, "附近的蓝牙");
     s_nearby_box = lv_obj_create(s_scroll);
     lv_obj_remove_flag(s_nearby_box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_width(s_nearby_box, LV_PCT(100));
@@ -440,10 +526,10 @@ static void bt_build(ui_page_t *page, void *arg)
 
     s_bond_seen = -1;
     s_scan_seen = -1;
-#if NET_AUTO_ENABLE_ON_PAGE
     s_auto_started = false;
-#endif
-    s_last_scan_us = esp_timer_get_time() - 8LL * 1000000LL;
+    s_scan_requested = false;
+    s_last_on = s_last_connected = s_last_connecting = false;
+    s_last_generation = 0;
     bond_rebuild();
     nearby_rebuild();
 
@@ -456,7 +542,7 @@ static void bt_build(ui_page_t *page, void *arg)
 static void bt_exit(ui_page_t *page)
 {
     (void)page;
-    net_infra_bt_scan_stop();
+    pod_bt_scan_stop();
     if (s_tick != NULL) {
         lv_timer_delete(s_tick);
         s_tick = NULL;
@@ -466,11 +552,11 @@ static void bt_exit(ui_page_t *page)
     s_toggle_sw = NULL;
     s_bond_box = NULL;
     s_nearby_box = NULL;
+    s_nearby_title = NULL;
+    s_scan_requested = false;
     s_bond_seen = -1;
     s_scan_seen = -1;
-#if NET_AUTO_ENABLE_ON_PAGE
     s_auto_started = false;
-#endif
 }
 
 const ui_page_desc_t app_bt_page_desc = {

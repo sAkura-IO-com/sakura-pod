@@ -11,8 +11,9 @@ extern "C" {
 
 /** 初始化电源服务：固定 CPU 频率 320MHz、订阅触摸活动、启动 */
 void power_service_init(void);
+void power_service_set_audio_active(bool active);
 
-/** 息屏（全黑 + 挂起 LVGL + CPU 锁 80MHz）。已息屏时直接返回 */
+/** 息屏后保留音频负载所需频率，空闲时降到 80MHz。 */
 void power_service_screen_off(void);
 
 /** 亮屏（恢复亮度 + 恢复 LVGL + CPU 恢复 320MHz）。未息屏时直接返回 */
