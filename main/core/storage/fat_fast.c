@@ -11,6 +11,7 @@
 static const char *TAG = "fat_fast";
 
 #define FF_MAX_ENTRIES 4096u
+#define FF_IO_BUF_SIZE (16u * 1024u)
 
 typedef struct {
     uint32_t clust;
@@ -103,20 +104,26 @@ void fat_fast_dir_begin(const char *vfs_dir_path)
     s_idx.fs = fs;
 }
 
+typedef struct {
+    FIL fil;
+    char *io_buf;
+} ff_file_t;
+
 /* ---- funopen 回调：把 FIL 包装成 FILE*，复用现有标签解析器 ---- */
 
 static int ff_read(void *cookie, char *buf, int n)
 {
-    FIL *f = cookie;
+    ff_file_t *file = cookie;
     UINT br = 0;
-    FRESULT fr = f_read(f, buf, (UINT)n, &br);
+    FRESULT fr = f_read(&file->fil, buf, (UINT)n, &br);
     if (fr != FR_OK) return -1;
     return (int)br;
 }
 
 static fpos_t ff_seek(void *cookie, fpos_t off, int whence)
 {
-    FIL *f = cookie;
+    ff_file_t *file = cookie;
+    FIL *f = &file->fil;
     FSIZE_t base;
     switch (whence) {
     case SEEK_SET: base = 0; break;
@@ -132,9 +139,10 @@ static fpos_t ff_seek(void *cookie, fpos_t off, int whence)
 
 static int ff_close(void *cookie)
 {
-    FIL *f = cookie;
-    f_close(f);
-    free(f);
+    ff_file_t *file = cookie;
+    f_close(&file->fil);
+    free(file->io_buf);
+    free(file);
     return 0;
 }
 
@@ -160,11 +168,18 @@ FILE *fat_fast_open(const char *full_path)
     /* FIL 的扇区缓冲会直接进 SDMMC DMA，必须放内部 DMA 可用内存。
        FF_USE_DYN_BUFFERS=1：buf 是动态指针，f_lseek 不会替它分配，
        这里必须预分配（f_close 会释放）。 */
-    FIL *f = heap_caps_calloc(1, sizeof(FIL), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    if (f == NULL) return NULL;
-    f->buf = heap_caps_malloc(512, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    if (f->buf == NULL) {
-        free(f);
+    ff_file_t *file = heap_caps_calloc(1, sizeof(ff_file_t),
+                                       MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (file == NULL) return NULL;
+    FIL *f = &file->fil;
+    f->buf = heap_caps_malloc(512, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA |
+                                   MALLOC_CAP_CACHE_ALIGNED);
+    file->io_buf = heap_caps_malloc(FF_IO_BUF_SIZE, MALLOC_CAP_SPIRAM |
+                                    MALLOC_CAP_8BIT | MALLOC_CAP_CACHE_ALIGNED);
+    if (f->buf == NULL || file->io_buf == NULL) {
+        free(file->io_buf);
+        free(f->buf);
+        free(file);
         return NULL;
     }
     f->obj.fs = s_idx.fs;
@@ -174,10 +189,15 @@ FILE *fat_fast_open(const char *full_path)
     f->obj.objsize = hit->size;
     f->obj.stat = hit->stat;
     f->flag = FA_READ;
-    FILE *fp = funopen(f, ff_read, NULL, ff_seek, ff_close);
+    FILE *fp = funopen(file, ff_read, NULL, ff_seek, ff_close);
     if (fp == NULL) {
+        free(file->io_buf);
         free(f->buf);
-        free(f);
+        free(file);
+        return NULL;
+    }
+    if (setvbuf(fp, file->io_buf, _IOFBF, FF_IO_BUF_SIZE) != 0) {
+        fclose(fp);
         return NULL;
     }
     return fp;

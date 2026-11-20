@@ -48,12 +48,14 @@ struct audio_decoder {
  * 默认 PSRAM（不挤占内部 DMA 池）；若日志显示读错误，再排查 SDMMC 兼容性。 */
 static char *attach_io_buf(FILE *fp, size_t size)
 {
-    char *buf = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char *buf = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT |
+                                       MALLOC_CAP_CACHE_ALIGNED);
     if (!buf) {
-        buf = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        buf = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT |
+                                     MALLOC_CAP_CACHE_ALIGNED);
     }
     if (!buf) {
-        buf = malloc(size);
+        buf = heap_caps_malloc(size, MALLOC_CAP_8BIT | MALLOC_CAP_CACHE_ALIGNED);
     }
     if (!buf) {
         ESP_LOGW(TAG, "io_buf alloc %u failed, fallback to stdio default",

@@ -23,8 +23,9 @@
 
 static uint8_t *tag_alloc(size_t n)
 {
-    uint8_t *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (p == NULL) p = heap_caps_malloc(n, MALLOC_CAP_8BIT);
+    uint8_t *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT |
+                                     MALLOC_CAP_CACHE_ALIGNED);
+    if (p == NULL) p = heap_caps_malloc(n, MALLOC_CAP_8BIT | MALLOC_CAP_CACHE_ALIGNED);
     return p;
 }
 

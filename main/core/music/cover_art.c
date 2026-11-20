@@ -1,4 +1,5 @@
 #include "core/music/cover_art.h"
+#include "core/storage/fat_fast.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -27,8 +28,15 @@ static const char *TAG = "cover_art";
 
 static void *ca_alloc(size_t size)
 {
-    void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    return p ? p : malloc(size);
+    void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT |
+                                     MALLOC_CAP_CACHE_ALIGNED);
+    return p ? p : heap_caps_malloc(size, MALLOC_CAP_8BIT | MALLOC_CAP_CACHE_ALIGNED);
+}
+
+static FILE *ca_open(const char *path)
+{
+    FILE *f = fat_fast_open(path);
+    return f ? f : fopen(path, "rb");
 }
 
 static uint32_t ca_be32(const uint8_t *p)
@@ -136,7 +144,7 @@ static const uint8_t *ca_apic_payload(const uint8_t *p, const uint8_t *end,
 /* 按帧读取 ID3；无关帧只 seek，返回的 JPEG 复用图片帧缓冲。 */
 static esp_err_t ca_id3_find(const char *path, uint8_t **out, uint32_t *out_len)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = ca_open(path);
     if (f == NULL) {
         return ESP_ERR_NOT_FOUND;
     }
@@ -362,7 +370,7 @@ static bool ca_skip_id3_prefix(FILE *f)
 
 static esp_err_t ca_flac_find(const char *path, uint8_t **out, uint32_t *out_len)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = ca_open(path);
     if (f == NULL) {
         return ESP_ERR_NOT_FOUND;
     }
@@ -626,7 +634,7 @@ static bool ca_packet_append(ca_packet_t *pkt, const uint8_t *data, size_t len)
 
 static esp_err_t ca_ogg_find(const char *path, uint8_t **out, uint32_t *out_len)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = ca_open(path);
     if (f == NULL) {
         return ESP_ERR_NOT_FOUND;
     }
@@ -823,7 +831,7 @@ static esp_err_t ca_folder_find(const char *song_path, uint8_t **out,
         return ESP_ERR_INVALID_SIZE;
     }
 
-    FILE *f = fopen(img_path, "rb");
+    FILE *f = ca_open(img_path);
     if (f == NULL) {
         return ESP_ERR_NOT_FOUND;
     }

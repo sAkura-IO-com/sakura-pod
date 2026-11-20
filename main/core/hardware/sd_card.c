@@ -6,6 +6,7 @@
 
 #include "driver/gpio.h"
 #include "driver/sdmmc_host.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
 #include "sd_protocol_defs.h"
@@ -26,6 +27,7 @@ static const char *TAG = "sd_card";
 static bool s_mounted = false;
 /* 挂载得到的卡句柄（卸载时传给 esp_vfs_fat_sdcard_unmount） */
 static sdmmc_card_t *s_card = NULL;
+static void *s_dma_bounce = NULL;
 
 /* 列出目录内容（最多 20 项），用于验证挂载后可读 */
 static void sd_card_list_dir(const char *path)
@@ -53,6 +55,11 @@ esp_err_t sd_card_init(void)
     /* SDMMC 主机：S31 默认槽位 0（IOMUX 引脚 20~25），4-bit，40MHz 高速 */
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;   /* 40MHz */
+    host.unaligned_multi_block_rw_max_chunk_size = 1;
+    void *bounce = heap_caps_malloc(512, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA |
+                                         MALLOC_CAP_CACHE_ALIGNED);
+    if (bounce == NULL) return ESP_ERR_NO_MEM;
+    host.dma_aligned_buffer = bounce;
 
     /* SDMMC 槽位：4-bit 引脚配置（DAT0-3 与 CMD 已有外部 10k 上拉，故不启用内部弱上拉，保持总线特性与硬件一致） */
     sdmmc_slot_config_t slot_config = SDMMC_SLOT_CONFIG_DEFAULT();
@@ -80,9 +87,11 @@ esp_err_t sd_card_init(void)
         } else {
             ESP_LOGE(TAG, "SD card init failed: %s", esp_err_to_name(ret));
         }
+        free(bounce);
         return ret;
     }
     s_card = card;
+    s_dma_bounce = bounce;
 
     sdmmc_card_print_info(stdout, card);
 
@@ -175,6 +184,8 @@ esp_err_t sd_card_deinit(void)
         return ret;
     }
     sdmmc_host_deinit();
+    free(s_dma_bounce);
+    s_dma_bounce = NULL;
     s_mounted = false;
     s_card = NULL;
     ESP_LOGI(TAG, "SD card unmounted, sdmmc host deinit");
