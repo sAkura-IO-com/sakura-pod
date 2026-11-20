@@ -17,8 +17,8 @@ static const char *TAG = "audio";
 #define AUDIO_I2S_NUM       I2S_NUM_1
 #define AUDIO_BUF_FRAMES    512u
 #define AUDIO_FRAME_BYTES   (2u * sizeof(int32_t))
-#define I2S_DMA_DESC_NUM    8u
-#define I2S_DMA_FRAME_NUM   511u
+#define I2S_DMA_DESC_NUM    6u
+#define I2S_DMA_FRAME_NUM   384u
 #define I2S_DMA_BUF_BYTES   (I2S_DMA_FRAME_NUM * AUDIO_FRAME_BYTES)
 #define I2S_DRAIN_EOFS      (I2S_DMA_DESC_NUM + 1u)
 
@@ -41,7 +41,7 @@ static DRAM_ATTR struct {
     uint64_t due[I2S_DRAIN_EOFS];
 } s_progress;
 
-/* DMA EOF 含静音，实际提交水位必须等完整 8 描述符周期再加 1 个 EOF 才保守确认。 */
+/* DMA EOF 含静音，实际提交水位必须等完整描述符周期再加 1 个 EOF 才保守确认。 */
 static bool IRAM_ATTR audio_on_sent(i2s_chan_handle_t handle,
                                     i2s_event_data_t *event, void *user_data)
 {
