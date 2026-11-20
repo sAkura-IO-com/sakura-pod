@@ -41,7 +41,8 @@ static void row_click_cb(lv_event_t *e)
         lv_tick_elaps(v->last_scroll_tick) < 300) {
         return;
     }
-    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
+    /* 事件可能从文字容器冒泡过来；必须用回调所在的行对象算 y */
+    lv_obj_t *row = (lv_obj_t *)lv_event_get_current_target(e);
     const int32_t off = (v->row_h - UI_MENU_ROW_H) / 2;
     const int32_t idx = (lv_obj_get_y(row) - off) / v->row_h;
     if (idx >= 0 && (uint32_t)idx < v->count) {
@@ -80,6 +81,7 @@ static lv_obj_t *row_create(ui_vlist_t *v)
     /* row children: [0]=text column (title/sub), [1]=right label */
     lv_obj_t *col = lv_obj_create(row);
     lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(col, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_opa(col, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(col, 0, 0);
     lv_obj_set_style_radius(col, 0, 0);
@@ -138,6 +140,15 @@ static void rebind(ui_vlist_t *v)
     }
 }
 
+static void clear_pressed_rows(ui_vlist_t *v)
+{
+    for (uint32_t i = 0; i < v->pool; i++) {
+        if (v->rows[i] != NULL) {
+            lv_obj_clear_state(v->rows[i], LV_STATE_PRESSED);
+        }
+    }
+}
+
 static void scroll_cb(lv_event_t *e)
 {
     ui_vlist_t *v = lv_event_get_user_data(e);
@@ -158,7 +169,10 @@ static void scroll_cb(lv_event_t *e)
 static void scroll_begin_cb(lv_event_t *e)
 {
     ui_vlist_t *v = lv_event_get_user_data(e);
-    if (v != NULL) v->last_scroll_tick = lv_tick_get();
+    if (v != NULL) {
+        v->last_scroll_tick = lv_tick_get();
+        clear_pressed_rows(v);
+    }
 }
 
 static void scroll_end_cb(lv_event_t *e)

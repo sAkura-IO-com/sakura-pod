@@ -1613,19 +1613,33 @@ static void music_selftest_task(void *arg)
                      lv_label_get_text(sh));
         }
     }
-    if (s_song_v != NULL && ui_vlist_count(s_song_v) > 0) {
-        lv_obj_t *srow = ui_vlist_row(s_song_v, 0);
-        if (srow != NULL) {
-            lv_obj_send_event(srow, LV_EVENT_CLICKED, NULL);
+    if (s_song_v != NULL && ui_vlist_count(s_song_v) > 1) {
+        lv_obj_t *r0 = ui_vlist_row(s_song_v, 0);
+        lv_obj_t *r1 = ui_vlist_row(s_song_v, 1);
+        if (r0 != NULL) {
+            lv_obj_add_state(r0, LV_STATE_PRESSED);
+            ui_vlist_scroll_by(s_song_v, 40);
+            ESP_LOGI("music_selftest", "hover_cleared=%d col_clickable=%d",
+                     (int)!lv_obj_has_state(r0, LV_STATE_PRESSED),
+                     (int)lv_obj_has_flag(lv_obj_get_child(r1, 0),
+                                          LV_OBJ_FLAG_CLICKABLE));
+            ui_vlist_scroll_to(s_song_v, 0, false);
+        }
+        if (r1 != NULL) {
+            const playlist_dir_entry_t *d1 = playlist_dir_at(s_selected_dir);
+            uint32_t exp = (d1 != NULL && s_song_map != NULL)
+                               ? d1->song_start + s_song_map[1]
+                               : 0;
+            lv_obj_send_event(r1, LV_EVENT_CLICKED, NULL);
             lvgl_port_unlock();
             vTaskDelay(pdMS_TO_TICKS(700));
             if (lvgl_port_lock(0)) {
                 player_controller_status_t pst;
                 player_controller_get_status(&pst);
                 ESP_LOGI("music_selftest",
-                         "song_click cur=%u playing=%d title='%s'",
-                         (unsigned)pst.cur_global, (int)pst.playing,
-                         pst.title);
+                         "song_click expected=%u cur=%u playing=%d title='%s'",
+                         (unsigned)exp, (unsigned)pst.cur_global,
+                         (int)pst.playing, pst.title);
             }
         }
     }
