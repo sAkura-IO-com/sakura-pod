@@ -53,6 +53,9 @@ bool ui_vlist_is_scrolling(const ui_vlist_t *v);
 /* 调试/自测：返回池中第 i 个行对象（0..pool-1） */
 lv_obj_t *ui_vlist_row(ui_vlist_t *v, uint32_t i);
 
+/* 调试/自测：返回当前绑定到数据下标 idx 的行对象 */
+lv_obj_t *ui_vlist_row_for_index(ui_vlist_t *v, uint32_t idx);
+
 #ifdef __cplusplus
 }
 #endif

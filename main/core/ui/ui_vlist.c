@@ -15,6 +15,7 @@ struct ui_vlist {
     lv_obj_t *viewport;
     lv_obj_t *content;
     lv_obj_t **rows;
+    uint32_t *row_idx;          /* 每行当前绑定的数据下标；稳定重绑用 */
     uint32_t pool;
     uint32_t count;
     int32_t row_h;
@@ -35,18 +36,28 @@ static void row_click_cb(lv_event_t *e)
     if (v == NULL || v->click == NULL) {
         return;
     }
+    /* 横向翻页/边缘手势期间不触发列表点击 */
+    if (ui_gesture_did_drag()) {
+        return;
+    }
     /* 滚动防误触：最近 300ms 内发生过滚动就不命中。
        不能用粘滞 bool：程序化 scroll_to 可能只发 SCROLL 不发 SCROLL_END。 */
     if (v->last_scroll_tick != 0 &&
         lv_tick_elaps(v->last_scroll_tick) < 300) {
         return;
     }
-    /* 事件可能从文字容器冒泡过来；必须用回调所在的行对象算 y */
+    /* 事件可能从文字容器冒泡过来；用行对象当前绑定的数据索引，
+       不要从 y 反算（滚动/稳定重绑后位置与绑定索引可能不同步）。 */
     lv_obj_t *row = (lv_obj_t *)lv_event_get_current_target(e);
-    const int32_t off = (v->row_h - UI_MENU_ROW_H) / 2;
-    const int32_t idx = (lv_obj_get_y(row) - off) / v->row_h;
-    if (idx >= 0 && (uint32_t)idx < v->count) {
-        v->click((uint32_t)idx, v->ctx);
+    uint32_t idx = UINT32_MAX;
+    for (uint32_t j = 0; j < v->pool; j++) {
+        if (v->rows[j] == row) {
+            idx = v->row_idx[j];
+            break;
+        }
+    }
+    if (idx < v->count) {
+        v->click(idx, v->ctx);
     }
 }
 
@@ -57,6 +68,7 @@ static void vlist_delete_cb(lv_event_t *e)
         return;
     }
     free(v->rows);
+    free(v->row_idx);
     free(v);
 }
 
@@ -124,18 +136,59 @@ static lv_obj_t *row_create(ui_vlist_t *v)
 
 static void rebind(ui_vlist_t *v)
 {
-    for (uint32_t i = 0; i < v->pool; i++) {
-        lv_obj_t *row = v->rows[i];
-        const uint32_t idx = v->first + i;
-        if (idx >= v->count) {
-            lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
-            continue;
+    if (v->pool == 0) return;
+    const uint32_t nvis = (v->count > v->first)
+                              ? (((v->count - v->first) < v->pool)
+                                     ? (v->count - v->first)
+                                     : v->pool)
+                              : 0;
+    int32_t slot[v->pool];
+    bool used[v->pool];
+    for (uint32_t j = 0; j < v->pool; j++) {
+        slot[j] = -1;
+        used[j] = false;
+    }
+
+    /* 1. 仍然可见的条目：优先保留原来的行对象，marquee 不被打断 */
+    for (uint32_t k = 0; k < nvis; k++) {
+        const uint32_t idx = v->first + k;
+        for (uint32_t j = 0; j < v->pool; j++) {
+            if (!used[j] && v->row_idx[j] == idx) {
+                slot[k] = (int32_t)j;
+                used[j] = true;
+                break;
+            }
         }
+    }
+    /* 2. 新进入视口的条目：复用离开视口的行对象 */
+    for (uint32_t k = 0; k < nvis; k++) {
+        if (slot[k] >= 0) continue;
+        for (uint32_t j = 0; j < v->pool; j++) {
+            if (!used[j]) {
+                slot[k] = (int32_t)j;
+                used[j] = true;
+                break;
+            }
+        }
+    }
+
+    const int32_t off = (v->row_h - UI_MENU_ROW_H) / 2;
+    for (uint32_t k = 0; k < nvis; k++) {
+        const int32_t j = slot[k];
+        if (j < 0) continue;
+        const uint32_t idx = v->first + k;
+        lv_obj_t *row = v->rows[j];
         lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
-        const int32_t off = (v->row_h - UI_MENU_ROW_H) / 2;
         lv_obj_set_pos(row, 0, (int32_t)idx * v->row_h + off);
-        if (v->bind != NULL) {
-            v->bind(row, idx, v->ctx);
+        if (v->row_idx[j] != idx) {
+            v->row_idx[j] = idx;
+            if (v->bind != NULL) v->bind(row, idx, v->ctx);
+        }
+    }
+    for (uint32_t j = 0; j < v->pool; j++) {
+        if (!used[j]) {
+            lv_obj_add_flag(v->rows[j], LV_OBJ_FLAG_HIDDEN);
+            v->row_idx[j] = UINT32_MAX;
         }
     }
 }
@@ -225,12 +278,16 @@ ui_vlist_t *ui_vlist_create(lv_obj_t *parent, int32_t w, int32_t h,
 
     v->pool = (uint32_t)(h / row_h) + 2;
     v->rows = calloc(v->pool, sizeof(lv_obj_t *));
-    if (v->rows == NULL) {
+    v->row_idx = calloc(v->pool, sizeof(uint32_t));
+    if (v->rows == NULL || v->row_idx == NULL) {
+        free(v->rows);
+        free(v->row_idx);
         free(v);
         return NULL;
     }
     for (uint32_t i = 0; i < v->pool; i++) {
         v->rows[i] = row_create(v);
+        v->row_idx[i] = UINT32_MAX;
     }
 
     lv_obj_add_event_cb(v->viewport, scroll_cb, LV_EVENT_SCROLL, v);
@@ -257,12 +314,14 @@ void ui_vlist_set_count(ui_vlist_t *v, uint32_t count)
     lv_obj_set_height(v->content, ch);
     lv_obj_scroll_to_y(v->viewport, 0, LV_ANIM_OFF);
     v->last_scroll_tick = 0;   /* 页面构建/换数据不算用户滚动 */
+    for (uint32_t j = 0; j < v->pool; j++) v->row_idx[j] = UINT32_MAX;
     rebind(v);
 }
 
 void ui_vlist_refresh(ui_vlist_t *v)
 {
     if (v != NULL) {
+        for (uint32_t j = 0; j < v->pool; j++) v->row_idx[j] = UINT32_MAX;
         rebind(v);
     }
 }
@@ -287,9 +346,15 @@ void ui_vlist_set_text(lv_obj_t *row, const char *title, const char *right)
     lv_obj_t *r = lv_obj_get_child(row, 1);
     lv_obj_t *l = (col != NULL) ? lv_obj_get_child(col, 0) : NULL;
     lv_obj_t *sub = (col != NULL) ? lv_obj_get_child(col, 1) : NULL;
-    if (l != NULL && title != NULL) lv_label_set_text(l, title);
+    if (l != NULL && title != NULL &&
+        strcmp(lv_label_get_text(l), title) != 0) {
+        lv_label_set_text(l, title);
+    }
     if (sub != NULL) lv_obj_add_flag(sub, LV_OBJ_FLAG_HIDDEN);
-    if (r != NULL) lv_label_set_text(r, (right != NULL) ? right : "");
+    if (r != NULL) {
+        const char *rt = (right != NULL) ? right : "";
+        if (strcmp(lv_label_get_text(r), rt) != 0) lv_label_set_text(r, rt);
+    }
 }
 
 void ui_vlist_set_text2(lv_obj_t *row, const char *title, const char *sub,
@@ -300,17 +365,24 @@ void ui_vlist_set_text2(lv_obj_t *row, const char *title, const char *sub,
     lv_obj_t *r = lv_obj_get_child(row, 1);
     lv_obj_t *l = (col != NULL) ? lv_obj_get_child(col, 0) : NULL;
     lv_obj_t *sb = (col != NULL) ? lv_obj_get_child(col, 1) : NULL;
-    if (l != NULL && title != NULL) lv_label_set_text(l, title);
+    if (l != NULL && title != NULL &&
+        strcmp(lv_label_get_text(l), title) != 0) {
+        lv_label_set_text(l, title);
+    }
     if (sb != NULL) {
         if (sub != NULL && sub[0] != '\0') {
-            lv_label_set_text(sb, sub);
+            if (strcmp(lv_label_get_text(sb), sub) != 0) {
+                lv_label_set_text(sb, sub);
+            }
             lv_obj_clear_flag(sb, LV_OBJ_FLAG_HIDDEN);
         } else {
-            lv_label_set_text(sb, "");
             lv_obj_add_flag(sb, LV_OBJ_FLAG_HIDDEN);
         }
     }
-    if (r != NULL) lv_label_set_text(r, (right != NULL) ? right : "");
+    if (r != NULL) {
+        const char *rt = (right != NULL) ? right : "";
+        if (strcmp(lv_label_get_text(r), rt) != 0) lv_label_set_text(r, rt);
+    }
 }
 
 void ui_vlist_row_set_highlight(lv_obj_t *row, bool on)
@@ -399,4 +471,13 @@ lv_obj_t *ui_vlist_row(ui_vlist_t *v, uint32_t i)
 {
     if (v == NULL || i >= v->pool) return NULL;
     return v->rows[i];
+}
+
+lv_obj_t *ui_vlist_row_for_index(ui_vlist_t *v, uint32_t idx)
+{
+    if (v == NULL) return NULL;
+    for (uint32_t j = 0; j < v->pool; j++) {
+        if (v->row_idx[j] == idx) return v->rows[j];
+    }
+    return NULL;
 }

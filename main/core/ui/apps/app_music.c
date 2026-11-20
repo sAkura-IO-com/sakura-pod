@@ -109,6 +109,9 @@ static ui_vlist_t *s_song_v;
 static uint32_t *s_song_map;          /* display -> in-dir index */
 static uint32_t s_song_map_count;
 static uint32_t s_song_map_dir = UINT32_MAX;
+static uint32_t *s_song_scroll;      /* 每个文件夹歌曲列表上次滚动位置 */
+static uint32_t s_song_scroll_n;
+static uint32_t s_dir_total = UINT32_MAX;
 static int16_t s_group_start[27];     /* A-Z/# -> display index */
 static int32_t s_current_display = -1;
 static lv_obj_t *s_index_bar;
@@ -859,9 +862,19 @@ static void dir_bind(lv_obj_t *row, uint32_t idx, void *ctx)
     ui_vlist_row_set_highlight(row, st.has_current && st.cur_dir == idx);
 }
 
+static void song_scroll_save(void)
+{
+    if (s_song_v == NULL || s_song_scroll == NULL ||
+        s_selected_dir >= s_song_scroll_n) {
+        return;
+    }
+    s_song_scroll[s_selected_dir] = ui_vlist_first_index(s_song_v);
+}
+
 static void dir_click(uint32_t idx, void *ctx)
 {
     (void)ctx;
+    song_scroll_save();
     s_selected_dir = idx;
     s_user_selected_dir = true;
     s_dir_click_pending = true;
@@ -915,7 +928,10 @@ static void music_refresh_dirs(void)
 {
     if (s_dir_v == NULL) return;
     uint32_t n = (s_m.state == M_READY) ? playlist_dir_count() : 0;
-    ui_vlist_set_count(s_dir_v, n);
+    if (n != s_dir_total) {
+        s_dir_total = n;
+        ui_vlist_set_count(s_dir_v, n);
+    }
     if (s_dir_status != NULL) {
         if (s_m.state == M_SCANNING) {
             lv_label_set_text(s_dir_status, "正在扫描曲库…");
@@ -948,23 +964,41 @@ static void music_refresh_songs(void)
 {
     if (s_song_v == NULL) return;
     music_select_default_dir();
+    const uint32_t dcount = playlist_dir_count();
+    if (dcount != s_song_scroll_n) {
+        free(s_song_scroll);
+        s_song_scroll = (dcount > 0) ? calloc(dcount, sizeof(uint32_t)) : NULL;
+        s_song_scroll_n = dcount;
+    }
     const playlist_dir_entry_t *d = playlist_dir_at(s_selected_dir);
     uint32_t n = 0;
+    bool reset = false;
     if (s_m.state == M_READY && d != NULL) {
         n = d->song_count;
         if (s_song_header != NULL) {
             ui_header_set_title(s_song_header,
                                 playlist_get_string(d->name_str));
         }
-        if (s_song_map_dir != s_selected_dir || s_song_map_count != n) {
+        if (s_song_map_dir != s_selected_dir || s_song_map_count != n ||
+            ui_vlist_count(s_song_v) != n) {
             song_map_build(s_selected_dir, n);
+            reset = true;
         }
     } else {
         song_map_free();
         if (s_song_header != NULL) ui_header_set_title(s_song_header, "音乐");
+        reset = (ui_vlist_count(s_song_v) != 0);
     }
+
     update_current_display();
-    ui_vlist_set_count(s_song_v, n);
+    if (reset) {
+        ui_vlist_set_count(s_song_v, n);
+        /* 回到同一文件夹/切到另一个文件夹时恢复各自上次的位置 */
+        if (s_song_scroll != NULL && s_selected_dir < s_song_scroll_n) {
+            ui_vlist_scroll_to(s_song_v, s_song_scroll[s_selected_dir], false);
+        }
+    }
+
     if (s_ring_btn != NULL) {
         if (n == 0) lv_obj_add_flag(s_ring_btn, LV_OBJ_FLAG_HIDDEN);
         else lv_obj_clear_flag(s_ring_btn, LV_OBJ_FLAG_HIDDEN);
@@ -1412,6 +1446,10 @@ static void music_rescan(void)
     s_selected_dir = UINT32_MAX;
     s_user_selected_dir = false;
     s_dir_click_pending = false;
+    free(s_song_scroll);
+    s_song_scroll = NULL;
+    s_song_scroll_n = 0;
+    s_dir_total = UINT32_MAX;
     music_refresh_dirs();
     music_refresh_songs();
     music_boot_start();
@@ -1426,6 +1464,9 @@ static void page_changed(uint32_t page, void *ctx)
 {
     (void)ctx;
     const uint32_t prev = s_page_idx;
+    if (prev == MUSIC_PAGE_SONGS && page != MUSIC_PAGE_SONGS) {
+        song_scroll_save();
+    }
     s_page_idx = page;
     if (page == MUSIC_PAGE_FOLDERS) {
         music_refresh_dirs();
@@ -1603,6 +1644,12 @@ static void music_selftest_task(void *arg)
 
     if (s_dir_v != NULL && ui_vlist_count(s_dir_v) > 1) {
         ui_gesture_pager_scroll_to(MUSIC_PAGE_FOLDERS, false);
+        lv_obj_t *fr0 = ui_vlist_row(s_dir_v, 0);
+        lv_obj_t *fr1 = ui_vlist_row(s_dir_v, 1);
+        ESP_LOGI("music_selftest", "folder_rows='%s' | '%s' count=%u",
+                 lv_label_get_text(lv_obj_get_child(lv_obj_get_child(fr0, 0), 0)),
+                 lv_label_get_text(lv_obj_get_child(lv_obj_get_child(fr1, 0), 0)),
+                 (unsigned)ui_vlist_count(s_dir_v));
         lv_obj_t *frow = ui_vlist_row(s_dir_v, 1);
         if (frow != NULL) {
             lv_obj_send_event(frow, LV_EVENT_CLICKED, NULL);
@@ -1623,8 +1670,35 @@ static void music_selftest_task(void *arg)
                      (int)!lv_obj_has_state(r0, LV_STATE_PRESSED),
                      (int)lv_obj_has_flag(lv_obj_get_child(r1, 0),
                                           LV_OBJ_FLAG_CLICKABLE));
+            const char *t_before = lv_label_get_text(
+                lv_obj_get_child(lv_obj_get_child(r1, 0), 0));
+            char before[128];
+            snprintf(before, sizeof(before), "%s", t_before ? t_before : "");
+            ui_vlist_scroll_to(s_song_v, 1, false);
+            const char *t_after = lv_label_get_text(
+                lv_obj_get_child(lv_obj_get_child(r1, 0), 0));
+            ESP_LOGI("music_selftest",
+                     "stable_rebind same=%d first=%u long_mode=%d title='%s'",
+                     (int)(t_after != NULL && strcmp(before, t_after) == 0),
+                     (unsigned)ui_vlist_first_index(s_song_v),
+                     (int)lv_label_get_long_mode(
+                         lv_obj_get_child(lv_obj_get_child(r1, 0), 0)),
+                     t_after ? t_after : "");
             ui_vlist_scroll_to(s_song_v, 0, false);
         }
+        ui_vlist_scroll_to(s_song_v, 5, false);
+        const uint32_t scroll_before = ui_vlist_first_index(s_song_v);
+        ui_gesture_pager_scroll_to(MUSIC_PAGE_HOME, false);
+        s_dir_click_pending = true;
+        ui_gesture_pager_scroll_to(MUSIC_PAGE_SONGS, false);
+        const char *pt = lv_label_get_text(
+            lv_obj_get_child(lv_obj_get_child(ui_vlist_row(s_song_v, 0), 0), 0));
+        ESP_LOGI("music_selftest",
+                 "scroll_persist before=%u after=%u dir=%u row0='%s'",
+                 (unsigned)scroll_before, (unsigned)ui_vlist_first_index(s_song_v),
+                 (unsigned)s_selected_dir, pt ? pt : "");
+        ui_vlist_scroll_to(s_song_v, 0, false);
+        r1 = ui_vlist_row_for_index(s_song_v, 1);
         if (r1 != NULL) {
             const playlist_dir_entry_t *d1 = playlist_dir_at(s_selected_dir);
             uint32_t exp = (d1 != NULL && s_song_map != NULL)
