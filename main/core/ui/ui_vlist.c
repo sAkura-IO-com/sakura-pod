@@ -23,8 +23,7 @@ struct ui_vlist {
     ui_vlist_click_cb_t click;
     void *ctx;
     const lv_font_t *text_font;
-    bool scrolling;
-    uint32_t scroll_end_tick;
+    uint32_t last_scroll_tick;   /* 最近一次滚动事件；用于 300ms 防误触 */
 };
 
 #define VLIST_HL_BG   lv_color_hex(0x193A55)
@@ -36,10 +35,10 @@ static void row_click_cb(lv_event_t *e)
     if (v == NULL || v->click == NULL) {
         return;
     }
-    /* 滚动防误触：滚动中，或刚结束滚动 300ms 内的点击不命中 */
-    if (v->scrolling ||
-        (v->scroll_end_tick != 0 &&
-         lv_tick_elaps(v->scroll_end_tick) < 300)) {
+    /* 滚动防误触：最近 300ms 内发生过滚动就不命中。
+       不能用粘滞 bool：程序化 scroll_to 可能只发 SCROLL 不发 SCROLL_END。 */
+    if (v->last_scroll_tick != 0 &&
+        lv_tick_elaps(v->last_scroll_tick) < 300) {
         return;
     }
     lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
@@ -159,18 +158,13 @@ static void scroll_cb(lv_event_t *e)
 static void scroll_begin_cb(lv_event_t *e)
 {
     ui_vlist_t *v = lv_event_get_user_data(e);
-    if (v != NULL) {
-        v->scrolling = true;
-    }
+    if (v != NULL) v->last_scroll_tick = lv_tick_get();
 }
 
 static void scroll_end_cb(lv_event_t *e)
 {
     ui_vlist_t *v = lv_event_get_user_data(e);
-    if (v != NULL) {
-        v->scrolling = false;
-        v->scroll_end_tick = lv_tick_get();
-    }
+    if (v != NULL) v->last_scroll_tick = lv_tick_get();
 }
 
 ui_vlist_t *ui_vlist_create(lv_obj_t *parent, int32_t w, int32_t h,
@@ -248,6 +242,7 @@ void ui_vlist_set_count(ui_vlist_t *v, uint32_t count)
     }
     lv_obj_set_height(v->content, ch);
     lv_obj_scroll_to_y(v->viewport, 0, LV_ANIM_OFF);
+    v->last_scroll_tick = 0;   /* 页面构建/换数据不算用户滚动 */
     rebind(v);
 }
 
@@ -268,6 +263,7 @@ void ui_vlist_scroll_to(ui_vlist_t *v, uint32_t index, bool anim)
     }
     lv_obj_scroll_to_y(v->viewport, (int32_t)index * v->row_h,
                        anim ? LV_ANIM_ON : LV_ANIM_OFF);
+    v->last_scroll_tick = 0;   /* 程序化定位不锁点击 */
 }
 
 void ui_vlist_set_text(lv_obj_t *row, const char *title, const char *right)
@@ -375,13 +371,14 @@ void ui_vlist_scroll_by(ui_vlist_t *v, int32_t dy)
 {
     if (v == NULL || dy == 0) return;
     lv_obj_scroll_by(v->viewport, 0, dy, LV_ANIM_OFF);
+    v->last_scroll_tick = 0;   /* 圆环/索引的程序化滚动不锁点击 */
 }
 
 bool ui_vlist_is_scrolling(const ui_vlist_t *v)
 {
     if (v == NULL) return false;
-    return v->scrolling ||
-           (v->scroll_end_tick != 0 && lv_tick_elaps(v->scroll_end_tick) < 300);
+    return v->last_scroll_tick != 0 &&
+           lv_tick_elaps(v->last_scroll_tick) < 300;
 }
 
 lv_obj_t *ui_vlist_row(ui_vlist_t *v, uint32_t i)

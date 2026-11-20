@@ -1601,6 +1601,35 @@ static void music_selftest_task(void *arg)
     ESP_LOGI("music_selftest", "tagless_count=%u", (unsigned)tagless);
     ui_status_bar_flash_volume(10);
 
+    if (s_dir_v != NULL && ui_vlist_count(s_dir_v) > 1) {
+        ui_gesture_pager_scroll_to(MUSIC_PAGE_FOLDERS, false);
+        lv_obj_t *frow = ui_vlist_row(s_dir_v, 1);
+        if (frow != NULL) {
+            lv_obj_send_event(frow, LV_EVENT_CLICKED, NULL);
+            lv_obj_t *sh = lv_obj_get_child(s_song_header, 0);
+            ESP_LOGI("music_selftest",
+                     "folder_click selected=%u page=%u header='%s'",
+                     (unsigned)s_selected_dir, (unsigned)s_page_idx,
+                     lv_label_get_text(sh));
+        }
+    }
+    if (s_song_v != NULL && ui_vlist_count(s_song_v) > 0) {
+        lv_obj_t *srow = ui_vlist_row(s_song_v, 0);
+        if (srow != NULL) {
+            lv_obj_send_event(srow, LV_EVENT_CLICKED, NULL);
+            lvgl_port_unlock();
+            vTaskDelay(pdMS_TO_TICKS(700));
+            if (lvgl_port_lock(0)) {
+                player_controller_status_t pst;
+                player_controller_get_status(&pst);
+                ESP_LOGI("music_selftest",
+                         "song_click cur=%u playing=%d title='%s'",
+                         (unsigned)pst.cur_global, (int)pst.playing,
+                         pst.title);
+            }
+        }
+    }
+
     player_controller_deinit();
     lvgl_port_unlock();
     vTaskDelay(pdMS_TO_TICKS(300));
