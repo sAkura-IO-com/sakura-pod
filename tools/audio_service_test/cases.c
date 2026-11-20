@@ -44,15 +44,21 @@ static void write_all(audio_stream_t id, const int16_t *p, size_t frames)
     CHECK(audio_service_write(id, p, frames, 1000, &written) == ESP_OK);
     CHECK(written == frames);
 }
+/* The mixer oracle produces pre-route PCM; Bluetooth applies a fixed 0.5 gain. */
+static int output_sample(int which, int sample)
+{
+    return which == BT ? sample / 2 : sample;
+}
 static void exact(int which, size_t start, const int16_t *expected, size_t frames)
 {
     int16_t *actual = malloc(frames * 2 * sizeof(*actual)); CHECK(actual);
     host_capture(which, start, frames, actual);
     for (size_t i = 0; i < frames * 2; ++i) {
-        if (actual[i] != expected[i]) {
+        int wanted = output_sample(which, expected[i]);
+        if (actual[i] != wanted) {
             fprintf(stderr, "sink=%d frame=%zu channel=%zu got=%d expected=%d\n",
-                    which, start + i / 2, i % 2, actual[i], expected[i]);
-            CHECK(actual[i] == expected[i]);
+                    which, start + i / 2, i % 2, actual[i], wanted);
+            CHECK(actual[i] == wanted);
         }
     }
     free(actual);
@@ -65,6 +71,8 @@ static unsigned count_pair(int which, size_t start, int left, int right)
     size_t n = host_sink(which).captured - start;
     int16_t *pcm = malloc((n ? n : 1) * 2 * sizeof(*pcm)); CHECK(pcm);
     host_capture(which, start, n, pcm);
+    left = output_sample(which, left);
+    right = output_sample(which, right);
     unsigned count = 0;
     for (size_t i = 0; i < n; ++i) if (pcm[2 * i] == left && pcm[2 * i + 1] == right) ++count;
     free(pcm);
@@ -75,10 +83,12 @@ static unsigned mono_output(int which, size_t start, int value, bool beep)
     size_t n = host_sink(which).captured - start;
     int16_t *pcm = malloc((n ? n : 1) * 2 * sizeof(*pcm)); CHECK(pcm);
     host_capture(which, start, n, pcm);
+    value = output_sample(which, value);
+    int threshold = output_sample(which, 1000);
     unsigned count = 0;
     for (size_t i = 0; i < n; ++i) {
         CHECK(pcm[2 * i] == pcm[2 * i + 1]);
-        if (beep) { if (abs(pcm[2 * i]) > 1000) ++count; }
+        if (beep) { if (abs(pcm[2 * i]) > threshold) ++count; }
         else {
             CHECK(pcm[2 * i] == 0 || pcm[2 * i] == value);
             if (pcm[2 * i] == value) ++count;
@@ -601,9 +611,10 @@ static void bt_restart(unsigned mode)
     int16_t delivered[2048];
     CHECK(delivered_frames <= 1024);
     host_capture(BT, 1024, delivered_frames, delivered);
+    int prompt_level = output_sample(BT, 2345);
     for (size_t i = 0; i < delivered_frames; ++i) {
         CHECK(delivered[2 * i] == -delivered[2 * i + 1]);
-        CHECK(delivered[2 * i] == 0 || delivered[2 * i] == 2345);
+        CHECK(delivered[2 * i] == 0 || delivered[2 * i] == prompt_level);
     }
     uint64_t completed = host_sink(BT).submitted;
     host_sink_complete(BT, completed);

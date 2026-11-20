@@ -370,6 +370,7 @@ static esp_err_t wifi_down(void)
 
 static esp_err_t host_down(void)
 {
+    audio_service_radio_ready();
     esp_err_t err;
     if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED) {
         err = esp_bluedroid_disable(); if (err != ESP_OK) return err;
@@ -424,8 +425,11 @@ static esp_err_t bt_up(void)
         esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
         ble_released = true;
     }
+    esp_err_t err = audio_service_prepare_radio(1200);
+    if (err != ESP_OK) return err;
+    ESP_LOGI(TAG, "bt_up: controller init after audio barrier");
     esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    esp_err_t err = esp_bt_controller_init(&cfg);
+    err = esp_bt_controller_init(&cfg);
     if (err != ESP_OK) return err;
     stack_present = true;
     err = esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT);
@@ -463,6 +467,7 @@ static esp_err_t bt_up(void)
     state.bt_last_error = ESP_OK;
     refresh_bonds();
     if (!target_pending && !reconnect_suppressed) prepare_auto();
+    if (!target_pending) audio_service_radio_ready();
     return ESP_OK;
 fail:
     if (host_down() != ESP_OK) cleanup_failed |= FAIL_RADIO;

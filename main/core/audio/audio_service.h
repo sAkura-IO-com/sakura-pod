@@ -39,6 +39,8 @@ void audio_service_register_bt(const audio_bt_sink_t *sink);
 void audio_service_bt_update(const audio_bt_status_t *status);
 void audio_service_remote_volume(uint8_t volume);
 void audio_service_boot_resolved(bool bluetooth_available);
+esp_err_t audio_service_prepare_radio(uint32_t timeout_ms);
+void audio_service_radio_ready(void);
 void audio_service_interrupt(void);
 bool audio_service_media_blocked(void);
 bool audio_service_needs_performance(void);

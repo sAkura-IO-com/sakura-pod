@@ -14,8 +14,8 @@ extern "C" {
 #define AUDIO_VOL_LEVEL_MIN     1u
 #define AUDIO_VOL_LEVEL_MAX     30u
 #define AUDIO_VOL_LEVEL_DEFAULT 16u
-#define AUDIO_VOL_PERCENT_MIN   35u
-#define AUDIO_VOL_PERCENT_MAX   85u
+#define AUDIO_VOL_PERCENT_MIN   40u
+#define AUDIO_VOL_PERCENT_MAX   90u
 
 /* All sink operations belong to the single renderer, including getters. */
 esp_err_t audio_wired_start(uint32_t sample_rate, uint8_t volume);

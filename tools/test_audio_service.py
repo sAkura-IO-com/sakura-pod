@@ -32,9 +32,11 @@ STUBS = {
  #include <stddef.h>
  #define MALLOC_CAP_SPIRAM 1u
  #define MALLOC_CAP_8BIT 2u
+ #define MALLOC_CAP_DMA 4u
  void *heap_caps_malloc(size_t n, unsigned caps);
  void *heap_caps_calloc(size_t n, size_t size, unsigned caps);
  void heap_caps_free(void *p);
+ size_t heap_caps_get_largest_free_block(unsigned caps);
  """,
     "dsps_dotprod.h": """#pragma once
  #include "esp_err.h"

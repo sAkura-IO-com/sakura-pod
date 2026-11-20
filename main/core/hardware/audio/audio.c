@@ -87,7 +87,7 @@ static void progress_submit(size_t frames)
     portEXIT_CRITICAL(&s_progress_lock);
 }
 
-/* 保持原档位映射：1..30 -> 35..85%，0x00 为 DAC 最大音量。 */
+/* 有线输出校准：1..30 -> 40..90%，较原映射整体提高约 6.5 dB；0x00 为 DAC 最大音量。 */
 static uint8_t volume_reg(uint8_t volume)
 {
     if (volume == AUDIO_VOL_LEVEL_MUTE) return 0xFF;

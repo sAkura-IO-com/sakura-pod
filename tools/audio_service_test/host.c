@@ -89,6 +89,11 @@ void *heap_caps_calloc(size_t n, size_t width, unsigned caps)
     return calloc(n, width);
 }
 void heap_caps_free(void *p) { free(p); }
+size_t heap_caps_get_largest_free_block(unsigned caps)
+{
+    CHECK(caps == MALLOC_CAP_DMA);
+    return 64 * 1024;
+}
 esp_err_t dsps_dotprod_f32(const float *a, const float *b, float *out, int n)
 {
     float sum = 0;

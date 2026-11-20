@@ -22,6 +22,7 @@
 #define PROGRESS_TIMEOUT_US 1000000LL
 #define CONTROL_TIMEOUT_MS 1200
 #define RENDER_LOCK_MS 10
+#define BT_OUTPUT_GAIN_Q15 16384u
 
 static const char *TAG = "audio_service";
 
@@ -109,6 +110,9 @@ static atomic_uint s_active_session;
 static atomic_uint s_shutdown_request;
 static atomic_uint s_shutdown_ack;
 static atomic_uint s_boot_result;
+static atomic_bool s_radio_preparing;
+static atomic_uint s_radio_request;
+static atomic_uint s_radio_ack;
 static atomic_uint s_gate_waiters;
 static int16_t *s_chunk;
 
@@ -282,6 +286,7 @@ static void renderer_task(void *arg)
     audio_route_t route = AUDIO_ROUTE_NONE;
     audio_bt_sink_t bt_sink = {0};
     uint32_t output_epoch = atomic_load(&s_epoch), stopped_request = 0;
+    uint32_t radio_request = 0;
     uint32_t bt_generation = 0, pcm_epoch = 0, rate = 48000;
     uint32_t volume_generation = 0, volume_revision = 0;
     bool volume_bound = false, volume_capable = false;
@@ -314,6 +319,18 @@ static void renderer_task(void *arg)
             reset_needed = true;
             send_wait = receipt_wait = stream_wait = lock_wait = 0;
             last_work = -(IDLE_STOP_MS * 1000LL);
+        }
+        uint32_t radio = atomic_load(&s_radio_request);
+        if (radio != radio_request) {
+            audio_wired_stop();
+            pending = offset = 0;
+            if (gate_held) { xSemaphoreGive(s_render_gate); gate_held = false; }
+            radio_request = radio;
+            clock_locked = false;
+            route = AUDIO_ROUTE_NONE;
+            applied_volume = 255;
+            reset_needed = true;
+            send_wait = receipt_wait = stream_wait = lock_wait = 0;
         }
 
         audio_bt_progress_t progress = {0};
@@ -355,6 +372,14 @@ static void renderer_task(void *arg)
                 output_epoch == atomic_load(&s_epoch)) {
                 atomic_store(&s_shutdown_ack, stopped_request);
             }
+            set_performance(false);
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (atomic_load(&s_radio_preparing)) {
+            s_status.route = AUDIO_ROUTE_NONE;
+            atomic_store(&s_radio_ack, radio);
+            xSemaphoreGive(s_lock);
             set_performance(false);
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
             continue;
@@ -537,9 +562,11 @@ static void renderer_task(void *arg)
             }
             clock_locked = true;
             last_work = esp_timer_get_time();
-            uint32_t gain = 32768;
+            uint32_t gain = route == AUDIO_ROUTE_BLUETOOTH ? BT_OUTPUT_GAIN_Q15 : 32768u;
             if (volume.value == 0) gain = 0;
-            else if (route == AUDIO_ROUTE_BLUETOOTH && !bt.absolute_volume) gain = volume.value * 32768u / 30u;
+            else if (route == AUDIO_ROUTE_BLUETOOTH && !bt.absolute_volume) {
+                gain = volume.value * BT_OUTPUT_GAIN_Q15 / 30u;
+            }
             if (gain != 32768) {
                 for (unsigned i = 0; i < AUDIO_RENDER_FRAMES * 2; ++i) {
                     s_chunk[i] = (int16_t)((int32_t)s_chunk[i] * (int32_t)gain / 32768);
@@ -749,6 +776,7 @@ void audio_service_bt_update(const audio_bt_status_t *status)
     }
     s_bt = *status;
     portEXIT_CRITICAL(&s_guard);
+    if (status->configured) audio_service_radio_ready();
     if (lost) audio_service_interrupt();
     wake_renderer();
 }
@@ -756,6 +784,32 @@ void audio_service_bt_update(const audio_bt_status_t *status)
 void audio_service_remote_volume(uint8_t volume)
 {
     update_volume(volume, VOLUME_REMOTE);
+}
+
+esp_err_t audio_service_prepare_radio(uint32_t timeout_ms)
+{
+    if (!atomic_load(&s_inited)) return ESP_ERR_INVALID_STATE;
+    atomic_store(&s_radio_preparing, true);
+    uint32_t request = atomic_fetch_add(&s_radio_request, 1) + 1;
+    wake_renderer();
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    while (atomic_load(&s_radio_ack) != request) {
+        if (esp_timer_get_time() >= deadline) {
+            atomic_store(&s_radio_preparing, false);
+            wake_renderer();
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    ESP_LOGI(TAG, "radio prepare %u: wired DMA released (largest=%u)", (unsigned)request,
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+    return ESP_OK;
+}
+
+void audio_service_radio_ready(void)
+{
+    atomic_store(&s_radio_preparing, false);
+    wake_renderer();
 }
 
 void audio_service_interrupt(void)
