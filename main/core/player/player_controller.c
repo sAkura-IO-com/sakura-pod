@@ -71,6 +71,7 @@ typedef enum {
     CMD_SET_SHUFFLE,/* 设置随机播放开关（arg=0/1） */
     CMD_FINISHED,   /* 播放结束（自然播完/坏曲/无法播放，arg=mp3_player_stop_reason_t） */
     CMD_STOP,       /* 停止 */
+    CMD_PUBLISH_TRACKS,
 } player_cmd_t;
 
 typedef struct {
@@ -119,6 +120,10 @@ static bool              s_shuffle_inited = false; /* shuffle_player 缓存已�
 /* 命令队列与控制器任务句柄 */
 static QueueHandle_t s_queue = NULL;
 static TaskHandle_t s_task = NULL;
+static player_track_callback_t s_track_callback;
+static player_track_window_t s_track_window;
+static bool s_track_publishing;
+static bool s_track_stopping;
 
 /* ------------------------------------------------------------------ */
 /* 位置计算辅助                                                        */
@@ -311,6 +316,47 @@ static uint32_t player_auto_next(void)
     return player_manual_next();
 }
 
+static void player_publish_tracks(void)
+{
+    taskENTER_CRITICAL(&s_event_mux);
+    player_track_callback_t callback = !s_track_stopping && s_ready && s_has_current
+                                         ? s_track_callback : NULL;
+    s_track_publishing = callback != NULL;
+    taskEXIT_CRITICAL(&s_event_mux);
+    if (callback == NULL) return;
+
+    const player_loop_mode_t loop = s_loop;
+    uint32_t next = s_cur_global < s_song_count - 1 ? s_cur_global + 1
+                     : loop == PLAYER_LOOP_ALL ? 0 : s_cur_global;
+    uint32_t prev = s_cur_global > 0 ? s_cur_global - 1
+                     : loop == PLAYER_LOOP_ALL ? s_song_count - 1 : s_cur_global;
+    uint32_t auto_next = next;
+    if (s_shuffle && s_shuffle_valid) {
+        const playlist_dir_entry_t *dir = playlist_dir_at(s_shuffle_dir);
+        int32_t n = shuffle_player_get_index_at(s_shuffle_pos + 1);
+        int32_t p = shuffle_player_get_index_at(s_shuffle_pos > 0 ? s_shuffle_pos - 1 : 0);
+        next = dir->song_start + (n >= 0 && (uint32_t)n < dir->song_count ? (uint32_t)n : 0);
+        prev = dir->song_start + (p >= 0 && (uint32_t)p < dir->song_count ? (uint32_t)p : 0);
+        auto_next = next;
+    } else if (loop == PLAYER_LOOP_LIST) {
+        const playlist_dir_entry_t *dir = playlist_dir_at(s_cur_dir);
+        auto_next = s_cur_global + 1 < dir->song_start + dir->song_count
+                        ? s_cur_global + 1 : dir->song_start;
+    }
+    if (loop == PLAYER_LOOP_SINGLE) auto_next = s_cur_global;
+
+    const uint32_t songs[PLAYER_TRACK_WINDOW_SIZE] = { s_cur_global, next, prev, auto_next };
+    for (unsigned i = 0; i < PLAYER_TRACK_WINDOW_SIZE; i++) {
+        s_track_window.tracks[i].global = songs[i];
+        playlist_build_path(songs[i], s_track_window.tracks[i].path,
+                            sizeof(s_track_window.tracks[i].path));
+    }
+    callback(&s_track_window);
+    taskENTER_CRITICAL(&s_event_mux);
+    s_track_publishing = false;
+    taskEXIT_CRITICAL(&s_event_mux);
+}
+
 /* ------------------------------------------------------------------ */
 /* 元信息与播放                                                         */
 /* ------------------------------------------------------------------ */
@@ -350,6 +396,7 @@ static void player_play_global(uint32_t global)
         return;
     }
     player_update_meta(global);
+    player_publish_tracks();
     ESP_LOGI(TAG, "play #%u [%s] %s",
              (unsigned)global, s_dir_name, s_song_name);
     esp_err_t r = mp3_player_play(s_path_buf);
@@ -539,7 +586,11 @@ static void player_task(void *arg)
             }
             break;
         }
-        case CMD_SET_SHUFFLE: player_cmd_set_shuffle(msg.arg != 0); break;
+        case CMD_SET_SHUFFLE:
+            player_cmd_set_shuffle(msg.arg != 0);
+            player_publish_tracks();
+            break;
+        case CMD_PUBLISH_TRACKS: player_publish_tracks(); break;
         case CMD_FINISHED: {
             /* 播放结束收口（arg = mp3_player_stop_reason_t） */
             mp3_player_stop_reason_t reason = (mp3_player_stop_reason_t)msg.arg;
@@ -634,6 +685,9 @@ esp_err_t player_controller_init(void)
         s_loop = PLAYER_LOOP_LIST;
     }
 
+    taskENTER_CRITICAL(&s_event_mux);
+    s_track_stopping = false;
+    taskEXIT_CRITICAL(&s_event_mux);
     s_ready = true;
     s_bad_skip_count = 0;   /* 每次初始化清空坏曲计数 */
 
@@ -737,6 +791,18 @@ void player_controller_deinit(void)
     /* 2. 取消自然播完回调（避免播放任务向已删队列投递 CMD_FINISHED） */
     mp3_player_set_stopped_callback(NULL);
 
+    /* 不能把控制任务挂起在通知回调持有的锁内。 */
+    taskENTER_CRITICAL(&s_event_mux);
+    s_track_stopping = true;
+    taskEXIT_CRITICAL(&s_event_mux);
+    for (;;) {
+        taskENTER_CRITICAL(&s_event_mux);
+        bool publishing = s_track_publishing;
+        taskEXIT_CRITICAL(&s_event_mux);
+        if (!publishing) break;
+        vTaskDelay(1);
+    }
+
     /* 3. 挂起控制器任务（Core0，可能阻塞在 xQueueReceive） */
     if (s_task != NULL) {
         vTaskSuspend(s_task);
@@ -747,6 +813,11 @@ void player_controller_deinit(void)
         vQueueDelete(s_queue);
         s_queue = NULL;
     }
+
+    taskENTER_CRITICAL(&s_event_mux);
+    player_track_callback_t callback = s_track_callback;
+    taskEXIT_CRITICAL(&s_event_mux);
+    if (callback != NULL) callback(NULL);
 
     /* 5. 卸载播放列表（munmap + 清空指针） */
     playlist_deinit();
@@ -805,6 +876,7 @@ void player_controller_set_loop_mode(player_loop_mode_t mode)
     s_loop = mode;
     /* 同步持久化到 NVS，开机自动恢复 */
     config_store_set_loop_mode((uint8_t)mode);
+    player_post_cmd(CMD_PUBLISH_TRACKS, 0);
 }
 
 player_loop_mode_t player_controller_get_loop_mode(void)
@@ -869,6 +941,14 @@ void player_controller_get_status(player_controller_status_t *out)
 const char *player_controller_get_current_path(void)
 {
     return s_path_buf;
+}
+
+void player_controller_set_track_callback(player_track_callback_t callback)
+{
+    taskENTER_CRITICAL(&s_event_mux);
+    s_track_callback = callback;
+    taskEXIT_CRITICAL(&s_event_mux);
+    if (s_ready) player_post_cmd(CMD_PUBLISH_TRACKS, 0);
 }
 
 bool player_controller_take_event(player_event_t *out)

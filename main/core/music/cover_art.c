@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -15,7 +16,7 @@ static const char *TAG = "cover_art";
 
 /* 单张封面上限：常见 1000x1000 JPEG 约 100~500KB，2MB 足够且不会让 PSRAM 峰值过高 */
 #define CA_MAX_JPEG          (2u * 1024u * 1024u)
-/* ID3 标签/FLAC 图片块上限（含 padding 与其它帧） */
+/* ID3 标签上限（含 padding 与其它帧；只读取所需图片帧） */
 #define CA_MAX_TAG           (4u * 1024u * 1024u)
 #define CA_MAX_PICTURE_BLOCK (CA_MAX_JPEG + 4096u)
 /* OGG 注释包（含 base64 图片）上限 */
@@ -77,7 +78,7 @@ static const uint8_t *ca_skip_id3_string(const uint8_t *p, const uint8_t *end,
                                          uint8_t encoding)
 {
     if (encoding == 1 || encoding == 2) {   /* UTF-16 with BOM / UTF-16BE */
-        while (p + 1 < end) {
+        while (end - p >= 2) {
             if (p[0] == 0 && p[1] == 0) {
                 return p + 2;
             }
@@ -89,7 +90,7 @@ static const uint8_t *ca_skip_id3_string(const uint8_t *p, const uint8_t *end,
     return z ? z + 1 : end;
 }
 
-/* 解析 APIC/PIC 帧体，返回 JPEG 指针（指向 tag 内部；不复制） */
+/* 解析 APIC/PIC 帧体，返回 JPEG 指针（指向帧缓冲内部；不复制） */
 static const uint8_t *ca_apic_payload(const uint8_t *p, const uint8_t *end,
                                       uint8_t ver_major, uint32_t *jpeg_len,
                                       bool *is_front)
@@ -132,7 +133,7 @@ static const uint8_t *ca_apic_payload(const uint8_t *p, const uint8_t *end,
     return p;
 }
 
-/* 读取 ID3 标签并找 APIC。成功时返回新分配的 JPEG 缓冲 */
+/* 按帧读取 ID3；无关帧只 seek，返回的 JPEG 复用图片帧缓冲。 */
 static esp_err_t ca_id3_find(const char *path, uint8_t **out, uint32_t *out_len)
 {
     FILE *f = fopen(path, "rb");
@@ -140,121 +141,155 @@ static esp_err_t ca_id3_find(const char *path, uint8_t **out, uint32_t *out_len)
         return ESP_ERR_NOT_FOUND;
     }
 
+    esp_err_t result = ESP_ERR_NOT_FOUND;
+    uint8_t *best = NULL;
+    uint32_t best_len = 0;
     uint8_t hdr[10];
     if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
         memcmp(hdr, "ID3", 3) != 0) {
-        fclose(f);
-        return ESP_ERR_NOT_FOUND;
+        goto done;
     }
 
     uint8_t ver_major = hdr[3];
     uint8_t flags = hdr[5];
-    uint32_t body = ca_synchsafe32(hdr + 6);
-    /* v2.4 footer 标志：标签末尾额外 10 字节 */
-    size_t total = 10u + (size_t)body + ((flags & 0x10) ? 10u : 0u);
-    if (body == 0 || total > CA_MAX_TAG) {
-        fclose(f);
-        return ESP_ERR_INVALID_SIZE;
+    if (ver_major < 2 || ver_major > 4 || hdr[4] == 0xFF ||
+        (flags & (ver_major == 2 ? 0x3F : ver_major == 3 ? 0x1F : 0x0F)) ||
+        (flags & 0x80) || (ver_major == 2 && (flags & 0x40))) {
+        /* 不支持 tag unsynchronisation / v2.2 compression，不当作普通帧解析。 */
+        result = ESP_ERR_INVALID_RESPONSE;
+        goto done;
+    }
+    if ((hdr[6] | hdr[7] | hdr[8] | hdr[9]) & 0x80) {
+        result = ESP_ERR_INVALID_SIZE;
+        goto done;
+    }
+    uint32_t remaining = ca_synchsafe32(hdr + 6);
+    /* v2.4 footer 不计入 body，但必须存在于文件中。 */
+    size_t total = 10u + (size_t)remaining + ((flags & 0x10) ? 10u : 0u);
+    if (remaining == 0 || total > CA_MAX_TAG) {
+        result = ESP_ERR_INVALID_SIZE;
+        goto done;
     }
 
-    uint8_t *tag = ca_alloc(total);
-    if (tag == NULL) {
-        fclose(f);
-        return ESP_ERR_NO_MEM;
+    /* seek 可越过 EOF；fstat 校验截断，同时避免 SEEK_END 遍历 FAT 簇链。 */
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || st.st_size < (off_t)total) {
+        result = ESP_ERR_INVALID_RESPONSE;
+        goto done;
     }
-    if (fseek(f, 0, SEEK_SET) != 0 ||
-        fread(tag, 1, total, f) != total) {
-        free(tag);
-        fclose(f);
-        return ESP_ERR_INVALID_RESPONSE;
-    }
-    fclose(f);
 
-    const uint8_t *p = tag + 10;
-    const uint8_t *end = tag + 10 + body;   /* 不含 footer */
-
-    /* 扩展头：v2.3 的长度不含自身，v2.4 含自身 */
+    /* 扩展头：v2.3 长度不含自身且至少 6，v2.4 含自身且至少 6。 */
     if (flags & 0x40) {
-        if (end - p < 4) {
-            free(tag);
-            return ESP_ERR_INVALID_SIZE;
+        uint8_t ext_hdr[4];
+        if (remaining < sizeof(ext_hdr)) {
+            result = ESP_ERR_INVALID_SIZE;
+            goto done;
         }
-        uint32_t ext = (ver_major >= 4) ? ca_synchsafe32(p) : ca_be32(p);
-        size_t skip = (ver_major >= 4) ? ext : (size_t)ext + 4u;
-        if (skip > (size_t)(end - p)) {
-            free(tag);
-            return ESP_ERR_INVALID_SIZE;
+        if (fread(ext_hdr, 1, sizeof(ext_hdr), f) != sizeof(ext_hdr)) {
+            result = ESP_ERR_INVALID_RESPONSE;
+            goto done;
         }
-        p += skip;
+        if (ver_major == 4 &&
+            ((ext_hdr[0] | ext_hdr[1] | ext_hdr[2] | ext_hdr[3]) & 0x80)) {
+            result = ESP_ERR_INVALID_SIZE;
+            goto done;
+        }
+        uint32_t ext = ver_major == 4 ? ca_synchsafe32(ext_hdr) : ca_be32(ext_hdr);
+        /* 先检查再加 4，防止非法 v2.3 长度溢出。 */
+        if (ext < 6 || ext > remaining - (ver_major == 3 ? 4u : 0u)) {
+            result = ESP_ERR_INVALID_SIZE;
+            goto done;
+        }
+        uint32_t skip = ext + (ver_major == 3 ? 4u : 0u);
+        if (fseek(f, (long)(skip - sizeof(ext_hdr)), SEEK_CUR) != 0) {
+            result = ESP_ERR_INVALID_RESPONSE;
+            goto done;
+        }
+        remaining -= skip;
     }
 
-    uint8_t *best = NULL;
-    uint32_t best_len = 0;
+    size_t hdr_len = ver_major == 2 ? 6u : 10u;
+    size_t id_len = ver_major == 2 ? 3u : 4u;
+    while (remaining >= hdr_len) {
+        uint8_t frame_hdr[10];
+        if (fread(frame_hdr, 1, hdr_len, f) != hdr_len) {
+            result = ESP_ERR_INVALID_RESPONSE;
+            break;
+        }
+        remaining -= hdr_len;
+        if (frame_hdr[0] == 0) {
+            break;   /* padding：后续字节无需读取 */
+        }
+        for (size_t i = 0; i < id_len; i++) {
+            if (!((frame_hdr[i] >= 'A' && frame_hdr[i] <= 'Z') ||
+                  (frame_hdr[i] >= '0' && frame_hdr[i] <= '9'))) {
+                result = ESP_ERR_INVALID_RESPONSE;
+                goto done;
+            }
+        }
 
-    while (p < end) {
-        const uint8_t *id = p;
         uint32_t size;
-        size_t hdr_len;
-
         if (ver_major == 2) {
-            if (end - p < 6) {
-                break;
-            }
-            size = ((uint32_t)p[3] << 16) | ((uint32_t)p[4] << 8) | p[5];
-            hdr_len = 6;
+            size = ((uint32_t)frame_hdr[3] << 16) |
+                   ((uint32_t)frame_hdr[4] << 8) | frame_hdr[5];
         } else {
-            if (end - p < 10) {
+            if (ver_major == 4 &&
+                ((frame_hdr[4] | frame_hdr[5] | frame_hdr[6] | frame_hdr[7]) & 0x80)) {
+                result = ESP_ERR_INVALID_SIZE;
                 break;
             }
-            size = (ver_major >= 4) ? ca_synchsafe32(p + 4) : ca_be32(p + 4);
-            hdr_len = 10;
+            size = ver_major == 4 ? ca_synchsafe32(frame_hdr + 4) : ca_be32(frame_hdr + 4);
         }
-
-        /* 全 0 表示进入 padding */
-        if (id[0] == 0 || size == 0) {
-            break;
-        }
-        if ((size_t)size > (size_t)(end - (p + hdr_len))) {
+        if (size == 0 || size > remaining) {
+            result = ESP_ERR_INVALID_SIZE;
             break;
         }
 
-        bool is_apic = (ver_major == 2)
-                           ? (memcmp(id, "PIC", 3) == 0)
-                           : (memcmp(id, "APIC", 4) == 0);
-        if (is_apic) {
+        bool is_apic = memcmp(frame_hdr, ver_major == 2 ? "PIC" : "APIC", id_len) == 0;
+        /* 不解码压缩/加密/分组/unsync/DLI 帧；状态标志不改变帧体布局。 */
+        bool plain = ver_major == 2 || frame_hdr[9] == 0;
+        if (is_apic && plain && size <= CA_MAX_PICTURE_BLOCK) {
+            uint8_t *frame = ca_alloc(size);
+            if (frame == NULL) {
+                result = ESP_ERR_NO_MEM;
+                break;
+            }
+            if (fread(frame, 1, size, f) != size) {
+                free(frame);
+                result = ESP_ERR_INVALID_RESPONSE;
+                break;
+            }
             uint32_t jlen = 0;
             bool front = false;
-            const uint8_t *jpg = ca_apic_payload(p + hdr_len,
-                                                 p + hdr_len + size,
+            const uint8_t *jpg = ca_apic_payload(frame, frame + size,
                                                  ver_major, &jlen, &front);
-            if (jpg != NULL) {
-                uint8_t *copy = ca_copy_jpeg(jpg, jlen);
-                if (copy != NULL && front) {
-                    free(best);
-                    *out = copy;
-                    *out_len = jlen;
-                    free(tag);
-                    return ESP_OK;
+            if (jpg != NULL && (front || best == NULL)) {
+                /* 保留可直接 free 的分配起点，不再为 JPEG 分配/复制第二份缓冲。 */
+                memmove(frame, jpg, jlen);
+                free(best);
+                best = frame;
+                best_len = jlen;
+                if (front) {
+                    break;
                 }
-                if (copy != NULL && best == NULL) {
-                    best = copy;
-                    best_len = jlen;
-                } else {
-                    free(copy);
-                }
+            } else {
+                free(frame);
             }
+        } else if (fseek(f, (long)size, SEEK_CUR) != 0) {
+            result = ESP_ERR_INVALID_RESPONSE;
+            break;
         }
-
-        p += hdr_len + size;
+        remaining -= size;
     }
 
-    free(tag);
+done:
+    fclose(f);
     if (best != NULL) {
         *out = best;
         *out_len = best_len;
         return ESP_OK;
     }
-    return ESP_ERR_NOT_FOUND;
+    return result;
 }
 
 /* FLAC：PICTURE 元数据块 */

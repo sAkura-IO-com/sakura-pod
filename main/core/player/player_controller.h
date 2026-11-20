@@ -97,6 +97,21 @@ void player_controller_get_status(player_controller_status_t *out);
 /** 获取当前歌曲的完整播放路径（"/sdcard/..."） */
 const char *player_controller_get_current_path(void);
 
+#define PLAYER_TRACK_WINDOW_SIZE 4
+
+typedef struct {
+    uint32_t global;
+    char path[512];
+} player_track_ref_t;
+
+typedef struct {
+    player_track_ref_t tracks[PLAYER_TRACK_WINDOW_SIZE];
+} player_track_window_t;
+
+/* 控制任务内同步通知当前/手动下一首/上一首/自动下一首；NULL 表示曲库失效，回调不能阻塞或操作 UI。 */
+typedef void (*player_track_callback_t)(const player_track_window_t *window);
+void player_controller_set_track_callback(player_track_callback_t callback);
+
 /** 播放器需要用户知晓的坏曲/异常事件（UI 轮询拉取展示 toast） */
 typedef enum {
     PLAYER_EVENT_NONE = 0,           /* 无事件 */

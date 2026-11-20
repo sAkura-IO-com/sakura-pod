@@ -87,6 +87,43 @@ static void cover_log_signature(const char *how, const lv_image_dsc_t *img)
 
 /* 软件解码（espressif/esp_jpeg / tjpgd）—— 兜底路径 */
 
+/* 短边保留至少 240px，避免居中裁剪时放大低分辨率像素。 */
+#define COVER_SW_TARGET_SIZE  240
+
+/* 库的头部读取和 skip 回调缺少边界检查；先验证到 SOS，避免越界和尺寸乘法溢出。 */
+static esp_err_t cover_sw_get_info(const uint8_t *jpeg, uint32_t len,
+                                  esp_jpeg_image_output_t *info)
+{
+    if (len < 5) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (jpeg[0] != 0xFF || jpeg[1] != 0xD8) {
+        return ESP_FAIL;
+    }
+    bool have_frame = false;
+    uint32_t pos = 2;
+    while (len - pos >= 4) {
+        const uint8_t *seg = jpeg + pos;
+        uint32_t size = ((uint32_t)seg[2] << 8) | seg[3];
+        if (seg[0] != 0xFF || size <= 2 || size > len - pos - 2) {
+            return ESP_FAIL;
+        }
+        if (seg[1] == 0xC0) { /* SOF0: precision, H, W, components */
+            if (have_frame || size < 8 || size != 8U + 3U * seg[9]) {
+                return ESP_FAIL;
+            }
+            info->height = ((uint16_t)seg[5] << 8) | seg[6];
+            info->width = ((uint16_t)seg[7] << 8) | seg[8];
+            have_frame = true;
+        } else if (seg[1] == 0xDA) { /* SOS: components, selectors, scan params */
+            return have_frame && size == 6U + 2U * seg[4] &&
+                   pos + 2 + size < len ? ESP_OK : ESP_FAIL;
+        }
+        pos += 2 + size;
+    }
+    return ESP_FAIL;
+}
+
 static esp_err_t cover_decode_sw(const uint8_t *jpeg, uint32_t len,
                                  lv_image_dsc_t *out)
 {
@@ -101,35 +138,36 @@ static esp_err_t cover_decode_sw(const uint8_t *jpeg, uint32_t len,
             .swap_color_bytes = 0,
         },
     };
-    esp_jpeg_image_output_t info;
-    esp_err_t r = esp_jpeg_get_image_info(&cfg, &info);
+    esp_jpeg_image_output_t info = {0};
+    esp_err_t r = cover_sw_get_info(jpeg, len, &info);
     if (r != ESP_OK || info.width == 0 || info.height == 0) {
         ESP_LOGE(TAG, "jpeg info failed: %s (w=%u h=%u)",
                  esp_err_to_name(r), (unsigned)info.width, (unsigned)info.height);
         return (r != ESP_OK) ? r : ESP_FAIL;
     }
-    /* 防御异常尺寸：内嵌/目录封面常见 1000x1000，允许到 4096 并在超过 1024 时用软件解码的 1/2、1/4 缩放 */
+    /* 防御异常尺寸；保持软件 4096、硬件 512 的上限不变。 */
     if (info.width > 4096 || info.height > 4096) {
         ESP_LOGE(TAG, "jpeg size too large: %ux%u", (unsigned)info.width, (unsigned)info.height);
         return ESP_ERR_INVALID_SIZE;
     }
 
-    uint32_t max_dim = info.width > info.height ? info.width : info.height;
-    esp_jpeg_image_scale_t scale = JPEG_IMAGE_SCALE_0;
+    uint32_t min_dim = info.width < info.height ? info.width : info.height;
     uint32_t div = 1;
-    if (max_dim > 2048) {
-        scale = JPEG_IMAGE_SCALE_1_4;
+    if (min_dim / 8 >= COVER_SW_TARGET_SIZE) {
+        cfg.out_scale = JPEG_IMAGE_SCALE_1_8;
+        div = 8;
+    } else if (min_dim / 4 >= COVER_SW_TARGET_SIZE) {
+        cfg.out_scale = JPEG_IMAGE_SCALE_1_4;
         div = 4;
-    } else if (max_dim > 1024) {
-        scale = JPEG_IMAGE_SCALE_1_2;
+    } else if (min_dim / 2 >= COVER_SW_TARGET_SIZE) {
+        cfg.out_scale = JPEG_IMAGE_SCALE_1_2;
         div = 2;
     }
-    cfg.out_scale = scale;
 
-    /* 缩放后尺寸按向上取整估算；额外留 16px 余量吸收 MCU 对齐差异 */
-    uint32_t out_w = (info.width + div - 1) / div;
-    uint32_t out_h = (info.height + div - 1) / div;
-    size_t pixel_bytes = (size_t)(out_w + 16) * (out_h + 16) * 2;
+    /* tjpgd 丢弃不足一个缩放像素的边界，输出紧凑且写满，无需 MCU 余量或清零。 */
+    uint32_t out_w = info.width / div;
+    uint32_t out_h = info.height / div;
+    size_t pixel_bytes = (size_t)out_w * out_h * 2;
     uint8_t *buf = cover_alloc(pixel_bytes);
     if (buf == NULL) {
         ESP_LOGE(TAG, "alloc %u B failed", (unsigned)pixel_bytes);
@@ -145,9 +183,11 @@ static esp_err_t cover_decode_sw(const uint8_t *jpeg, uint32_t len,
         free(buf);
         return r;
     }
-    if (outimg.output_len < pixel_bytes) {
-        /* 尺寸与解码不一致（理论上同 info）；置灰剩余区避免脏数据 */
-        memset(buf + outimg.output_len, 0, pixel_bytes - outimg.output_len);
+    if (outimg.width != out_w || outimg.height != out_h ||
+        outimg.output_len != pixel_bytes) {
+        ESP_LOGE(TAG, "jpeg output size mismatch");
+        free(buf);
+        return ESP_FAIL;
     }
 
     cover_fill_image(out, buf, outimg.width, outimg.height);

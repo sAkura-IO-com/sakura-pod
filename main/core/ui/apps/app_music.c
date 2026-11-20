@@ -32,10 +32,12 @@
 #include "core/ui/ui_vlist.h"
 #include "core/ui/ui_widget.h"
 #include "core/utils/task_psram.h"
+#include "src/misc/cache/instance/lv_image_cache.h"
 
 #include "esp_heap_caps.h"
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -44,6 +46,7 @@ static const char *TAG = "music";
 
 /* 临时运行时自测开关：验证索引/圆环/定位/对象属性；证据采集后置 0 */
 #define MUSIC_UI_SELFTEST 0
+#define MUSIC_COVER_SELFTEST 0
 
 #define ROW_H UI_LIST_PITCH
 
@@ -82,21 +85,50 @@ static struct {
     lv_timer_t *tick;
 } s_m;
 
+#define COVER_CACHE_SIZE 4
+#define COVER_SIZE 240
+
+/* 缓存、待显示和当前显示共享不可变像素；引用计数仅在 s_cover_lock 内修改。 */
+typedef struct {
+    lv_image_dsc_t image;
+    uint16_t *background;
+    unsigned refs;
+} cover_frame_t;
+
+typedef struct {
+    char path[512];
+    uint32_t epoch;
+    uint64_t used;
+    cover_frame_t *frame;
+} cover_cache_entry_t;
+
+typedef struct {
+    player_track_window_t window;
+    uint32_t revision;
+    uint32_t epoch;
+    int64_t requested_us;
+} cover_request_t;
+
 static SemaphoreHandle_t s_cover_sem;
 static SemaphoreHandle_t s_cover_lock;
-static char s_cover_req[512];
-static uint32_t s_cover_req_song;
+static cover_request_t s_cover_request;
+static cover_cache_entry_t s_cover_cache[COVER_CACHE_SIZE];
+static uint64_t s_cover_cache_clock;
+static cover_frame_t *s_cover_pending_frame;
+static cover_frame_t *s_cover_active;
 static bool s_cover_pending;
-static lv_image_dsc_t s_cover_pending_dsc;
-static uint32_t s_cover_pending_song;
+static bool s_cover_changed;
+static uint32_t s_cover_pending_revision;
+static uint32_t s_cover_published_revision;
 static bool s_cover_task_started;
+
+static void home_tick(void);
 
 static lv_obj_t *s_root;
 static lv_obj_t *s_page[4];
 static lv_obj_t *s_home_bg;
 static lv_image_dsc_t s_home_bg_dsc;
 static uint16_t *s_home_bg_px;
-static lv_obj_t *s_home_page;
 static uint32_t s_page_idx = MUSIC_PAGE_HOME;
 static uint32_t s_selected_dir = UINT32_MAX;
 
@@ -322,16 +354,15 @@ static void music_boot_start(void)
 /* 封面                                                                */
 /* ------------------------------------------------------------------ */
 
-static void cover_resize_square(lv_image_dsc_t *img, int target)
+static bool cover_resize_square(lv_image_dsc_t *img, int target)
 {
-    if (img == NULL || img->data == NULL || target <= 0) return;
     const int w = img->header.w;
     const int h = img->header.h;
-    if (w == target && h == target) return;
+    if (w == target && h == target) return true;
 
     uint16_t *dst = heap_caps_malloc((size_t)target * target * 2,
                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (dst == NULL) return;
+    if (dst == NULL) return false;
     const int crop = (w < h) ? w : h;
     const int ox = (w - crop) / 2;
     const int oy = (h - crop) / 2;
@@ -352,80 +383,72 @@ static void cover_resize_square(lv_image_dsc_t *img, int target)
     img->header.stride = target * 2;
     img->data_size = (uint32_t)target * target * 2;
     img->data = (const uint8_t *)dst;
+    return true;
 }
 
-static void cover_task(void *arg)
+static void cover_frame_release(cover_frame_t *frame)
 {
-    (void)arg;
-    for (;;) {
-        xSemaphoreTake(s_cover_sem, portMAX_DELAY);
-        char path[512];
-        uint32_t song = 0;
-        xSemaphoreTake(s_cover_lock, portMAX_DELAY);
-        snprintf(path, sizeof(path), "%s", s_cover_req);
-        song = s_cover_req_song;
-        xSemaphoreGive(s_cover_lock);
+    if (frame == NULL || --frame->refs != 0) return;
+    cover_jpeg_free(&frame->image);
+    free(frame->background);
+    free(frame);
+}
 
-        uint8_t *jpeg = NULL;
-        uint32_t len = 0;
-        lv_image_dsc_t img;
-        memset(&img, 0, sizeof(img));
-        if (cover_art_find(path, &jpeg, &len) == ESP_OK) {
-            if (cover_jpeg_decode(jpeg, len, &img) != ESP_OK) {
-                memset(&img, 0, sizeof(img));
-            } else {
-                cover_resize_square(&img, 240);
-            }
-            cover_art_free(jpeg);
+static cover_frame_t *cover_cache_find(const char *path, uint32_t epoch)
+{
+    for (unsigned i = 0; i < COVER_CACHE_SIZE; i++) {
+        cover_cache_entry_t *entry = &s_cover_cache[i];
+        if (entry->frame != NULL && entry->epoch == epoch && strcmp(entry->path, path) == 0) {
+            entry->used = ++s_cover_cache_clock;
+            return entry->frame;
         }
-
-        xSemaphoreTake(s_cover_lock, portMAX_DELAY);
-        if (s_cover_pending) {
-            cover_jpeg_free(&s_cover_pending_dsc);
-        }
-        s_cover_pending_dsc = img;
-        s_cover_pending_song = song;
-        s_cover_pending = true;
-        xSemaphoreGive(s_cover_lock);
     }
+    return NULL;
 }
 
-static void cover_task_ensure(void)
+static void cover_publish(cover_frame_t *frame)
 {
-    if (s_cover_task_started) return;
-    if (s_cover_sem == NULL) {
-        s_cover_sem = xSemaphoreCreateBinary();
-        s_cover_lock = xSemaphoreCreateMutex();
-    }
-    if (s_cover_sem == NULL || s_cover_lock == NULL) return;
-    if (task_create_psram_stack(cover_task, "cover_load", 12 * 1024, NULL, 1,
-                                NULL, 1) != pdPASS) {
-        ESP_LOGW(TAG, "cover task create failed");
-        return;
-    }
-    s_cover_task_started = true;
+    if (frame != NULL) frame->refs++;
+    cover_frame_release(s_cover_pending_frame);
+    s_cover_pending_frame = frame;
+    s_cover_pending_revision = s_cover_request.revision;
+    if (frame != NULL) s_cover_published_revision = s_cover_request.revision;
+    s_cover_pending = true;
 }
 
-static void cover_request(const char *path, uint32_t song)
+static void cover_tracks_changed(const player_track_window_t *window)
 {
-    if (!s_cover_task_started || path == NULL || path[0] == '\0') return;
     xSemaphoreTake(s_cover_lock, portMAX_DELAY);
-    snprintf(s_cover_req, sizeof(s_cover_req), "%s", path);
-    s_cover_req_song = song;
-    xSemaphoreGive(s_cover_lock);
+    s_cover_request.revision++;
+    s_cover_request.requested_us = esp_timer_get_time();
+    s_cover_changed = true;
+    cover_frame_release(s_cover_pending_frame);
+    s_cover_pending_frame = NULL;
+    s_cover_pending = false;
+    if (window == NULL) {
+        s_cover_request.epoch++;
+        memset(&s_cover_request.window, 0, sizeof(s_cover_request.window));
+        s_cover_request.window.tracks[0].global = UINT32_MAX;
+        cover_publish(NULL);
+    } else {
+        s_cover_request.window = *window;
+        cover_frame_t *frame = cover_cache_find(window->tracks[0].path, s_cover_request.epoch);
+        if (frame != NULL) cover_publish(frame);
+    }
     xSemaphoreGive(s_cover_sem);
+    xSemaphoreGive(s_cover_lock);
 }
 
-static void home_set_gradient(uint32_t top, uint32_t bottom)
+static bool cover_request_current(uint32_t revision)
 {
-    if (s_home_page == NULL) return;
-    if (s_home_bg_px == NULL) {
-        lv_obj_set_style_bg_color(s_home_page, lv_color_hex(top), 0);
-        lv_obj_set_style_bg_grad_color(s_home_page, lv_color_hex(bottom), 0);
-        lv_obj_set_style_bg_grad_dir(s_home_page, LV_GRAD_DIR_VER, 0);
-        lv_obj_set_style_bg_opa(s_home_page, LV_OPA_COVER, 0);
-        return;
-    }
+    xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+    bool current = s_cover_request.revision == revision;
+    xSemaphoreGive(s_cover_lock);
+    return current;
+}
+
+static void cover_render_gradient(uint16_t *pixels, uint32_t top, uint32_t bottom)
+{
     const int tr = (top >> 16) & 0xFF, tg = (top >> 8) & 0xFF, tb = top & 0xFF;
     const int br = (bottom >> 16) & 0xFF, bg = (bottom >> 8) & 0xFF, bb = bottom & 0xFF;
     static const int8_t bayer[4][4] = {
@@ -436,8 +459,9 @@ static void home_set_gradient(uint32_t top, uint32_t bottom)
         const int r = tr + (br - tr) * y / (UI_SCREEN_H - 1);
         const int g = tg + (bg - tg) * y / (UI_SCREEN_H - 1);
         const int b = tb + (bb - tb) * y / (UI_SCREEN_H - 1);
-        for (int x = 0; x < UI_SCREEN_W; x++) {
-            const int d = bayer[y & 3][x & 3] - 8;
+        uint16_t row[4];
+        for (int x = 0; x < 4; x++) {
+            const int d = bayer[y & 3][x] - 8;
             int rr = r + d, gg = g + d, bb2 = b + d;
             if (rr < 0) rr = 0;
             if (rr > 255) rr = 255;
@@ -445,32 +469,26 @@ static void home_set_gradient(uint32_t top, uint32_t bottom)
             if (gg > 255) gg = 255;
             if (bb2 < 0) bb2 = 0;
             if (bb2 > 255) bb2 = 255;
-            s_home_bg_px[y * UI_SCREEN_W + x] =
-                (uint16_t)(((rr >> 3) << 11) | ((gg >> 2) << 5) | (bb2 >> 3));
+            row[x] = (uint16_t)(((rr >> 3) << 11) | ((gg >> 2) << 5) | (bb2 >> 3));
         }
+        for (int x = 0; x < UI_SCREEN_W; x++) pixels[y * UI_SCREEN_W + x] = row[x & 3];
     }
-    if (s_home_bg != NULL) lv_obj_invalidate(s_home_bg);
 }
 
 static void home_default_gradient(void)
 {
-    home_set_gradient(0x1A1626, 0x030305);
+    if (s_home_bg != NULL) {
+        lv_image_cache_drop(&s_home_bg_dsc);
+        s_home_bg_dsc.data = (const uint8_t *)s_home_bg_px;
+        lv_image_set_src(s_home_bg, &s_home_bg_dsc);
+    }
 }
 
-static void home_apply_cover_gradient(const lv_image_dsc_t *img)
+static uint32_t cover_gradient_color(const lv_image_dsc_t *img)
 {
-    if (img == NULL || img->data == NULL ||
-        img->header.cf != LV_COLOR_FORMAT_RGB565) {
-        home_default_gradient();
-        return;
-    }
     const uint16_t *p = (const uint16_t *)img->data;
     const int w = img->header.w;
     const int h = img->header.h;
-    if (w <= 0 || h <= 0) {
-        home_default_gradient();
-        return;
-    }
     const int total = w * h;
     const int step = total / 1024 + 1;
     uint64_t r = 0, g = 0, b = 0;
@@ -482,17 +500,121 @@ static void home_apply_cover_gradient(const lv_image_dsc_t *img)
         b += v & 0x1F;
         n++;
     }
-    if (n == 0) {
-        home_default_gradient();
-        return;
-    }
     r = (r / n) * 255 / 31;
     g = (g / n) * 255 / 63;
     b = (b / n) * 255 / 31;
-    const uint32_t top = ((uint32_t)(r * 55 / 100 + 14) << 16) |
-                         ((uint32_t)(g * 55 / 100 + 14) << 8) |
-                         (uint32_t)(b * 55 / 100 + 22);
-    home_set_gradient(top, 0x05060A);
+    return ((uint32_t)(r * 55 / 100 + 14) << 16) |
+           ((uint32_t)(g * 55 / 100 + 14) << 8) |
+           (uint32_t)(b * 55 / 100 + 22);
+}
+
+static cover_frame_t *cover_load(const player_track_ref_t *track, uint32_t revision)
+{
+    cover_frame_t *frame = heap_caps_calloc(1, sizeof(*frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (frame == NULL) return NULL;
+    frame->refs = 1;
+    const int64_t start = esp_timer_get_time();
+    uint8_t *jpeg = NULL;
+    uint32_t len = 0;
+    esp_err_t found = cover_art_find(track->path, &jpeg, &len);
+    const int64_t extracted = esp_timer_get_time();
+    if (found == ESP_OK && cover_request_current(revision)) {
+        if (cover_jpeg_decode(jpeg, len, &frame->image) == ESP_OK &&
+            !cover_resize_square(&frame->image, COVER_SIZE)) {
+            cover_jpeg_free(&frame->image);
+        }
+    }
+    cover_art_free(jpeg);
+    if (frame->image.data != NULL && cover_request_current(revision)) {
+        frame->background = heap_caps_malloc((size_t)UI_SCREEN_W * UI_SCREEN_H * 2,
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (frame->background != NULL) {
+            cover_render_gradient(frame->background, cover_gradient_color(&frame->image), 0x05060A);
+        }
+    }
+    ESP_LOGI(TAG, "cover prepared #%u: extract=%ld ms total=%ld ms image=%d",
+             (unsigned)track->global, (long)((extracted - start) / 1000),
+             (long)((esp_timer_get_time() - start) / 1000), frame->image.data != NULL);
+    return frame;
+}
+
+static void cover_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        xSemaphoreTake(s_cover_sem, portMAX_DELAY);
+        for (;;) {
+            cover_request_t request;
+            xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+            request = s_cover_request;
+            xSemaphoreTake(s_cover_sem, 0);
+            for (unsigned i = 0; i < COVER_CACHE_SIZE; i++) {
+                if (s_cover_cache[i].epoch != request.epoch) {
+                    cover_frame_release(s_cover_cache[i].frame);
+                    memset(&s_cover_cache[i], 0, sizeof(s_cover_cache[i]));
+                }
+            }
+            xSemaphoreGive(s_cover_lock);
+
+            for (unsigned i = 0; i < PLAYER_TRACK_WINDOW_SIZE; i++) {
+                const player_track_ref_t *track = &request.window.tracks[i];
+                if (track->path[0] == '\0' || !cover_request_current(request.revision)) break;
+                xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+                cover_frame_t *frame = cover_cache_find(track->path, request.epoch);
+                xSemaphoreGive(s_cover_lock);
+                if (frame == NULL) {
+                    if (i != 0 && xSemaphoreTake(s_cover_sem, pdMS_TO_TICKS(120)) == pdTRUE) break;
+                    if (!cover_request_current(request.revision)) break;
+                    frame = cover_load(track, request.revision);
+                    xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+                    if (request.revision != s_cover_request.revision) {
+                        cover_frame_release(frame);
+                        xSemaphoreGive(s_cover_lock);
+                        break;
+                    }
+                    if (frame != NULL) {
+                        unsigned slot = 0;
+                        for (unsigned j = 0; j < COVER_CACHE_SIZE; j++) {
+                            if (s_cover_cache[j].frame == NULL) { slot = j; break; }
+                            if (s_cover_cache[j].used < s_cover_cache[slot].used) slot = j;
+                        }
+                        cover_cache_entry_t *entry = &s_cover_cache[slot];
+                        cover_frame_release(entry->frame);
+                        entry->frame = frame;
+                        entry->epoch = request.epoch;
+                        entry->used = ++s_cover_cache_clock;
+                        snprintf(entry->path, sizeof(entry->path), "%s", track->path);
+                    }
+                    xSemaphoreGive(s_cover_lock);
+                }
+                if (strcmp(track->path, request.window.tracks[0].path) == 0) {
+                    xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+                    if (request.revision == s_cover_request.revision &&
+                        s_cover_published_revision != request.revision) cover_publish(frame);
+                    xSemaphoreGive(s_cover_lock);
+                }
+            }
+            if (cover_request_current(request.revision)) break;
+        }
+    }
+}
+
+static void cover_ui_tick(lv_timer_t *timer);
+
+static void cover_task_ensure(void)
+{
+    if (s_cover_task_started) return;
+    if (s_cover_sem == NULL) s_cover_sem = xSemaphoreCreateBinary();
+    if (s_cover_lock == NULL) s_cover_lock = xSemaphoreCreateMutex();
+    if (s_cover_sem == NULL || s_cover_lock == NULL) return;
+    if (task_create_psram_stack(cover_task, "cover_load", 12 * 1024, NULL, 1,
+                                NULL, 1) != pdPASS) {
+        ESP_LOGW(TAG, "cover task create failed");
+        return;
+    }
+    s_cover_task_started = true;
+    lv_timer_create(cover_ui_tick, 20, NULL);
+    player_controller_set_track_callback(cover_tracks_changed);
 }
 
 static void home_clear_cover(void)
@@ -506,41 +628,66 @@ static void home_clear_cover(void)
     home_default_gradient();
 }
 
-static void cover_apply_pending(uint32_t song)
+static void cover_set_display(cover_frame_t *frame, uint32_t song)
 {
-    if (s_cover_lock == NULL) return;
-    lv_image_dsc_t img;
-    uint32_t psong = 0;
-    xSemaphoreTake(s_cover_lock, portMAX_DELAY);
-    if (!s_cover_pending) {
-        xSemaphoreGive(s_cover_lock);
-        return;
+    cover_frame_t *old = s_cover_active;
+    lv_image_cache_drop(&s_m.cover_dsc);
+    lv_image_cache_drop(&s_home_bg_dsc);
+    s_cover_active = frame;
+    s_m.cover_song = song;
+    s_m.cover_valid = frame != NULL && frame->image.data != NULL;
+    if (s_m.cover_valid) {
+        s_m.cover_dsc = frame->image;
+        if (s_home_bg != NULL) {
+            s_home_bg_dsc.data = (const uint8_t *)(frame->background != NULL
+                                                  ? frame->background : s_home_bg_px);
+            lv_image_set_src(s_home_bg, &s_home_bg_dsc);
+        }
+        lv_image_set_src(s_m.home_cover_img, &s_m.cover_dsc);
+        lv_obj_clear_flag(s_m.home_cover_img, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_m.home_cover_icon, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        memset(&s_m.cover_dsc, 0, sizeof(s_m.cover_dsc));
+        lv_image_set_src(s_m.home_cover_img, NULL);
+        home_clear_cover();
     }
-    img = s_cover_pending_dsc;
-    psong = s_cover_pending_song;
-    memset(&s_cover_pending_dsc, 0, sizeof(s_cover_pending_dsc));
+    if (old != NULL) {
+        xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+        cover_frame_release(old);
+        xSemaphoreGive(s_cover_lock);
+    }
+}
+
+static bool cover_apply_pending(void)
+{
+    if (s_cover_lock == NULL || xSemaphoreTake(s_cover_lock, 0) != pdTRUE) return false;
+    if (!s_cover_pending || s_cover_pending_revision != s_cover_request.revision) {
+        xSemaphoreGive(s_cover_lock);
+        return false;
+    }
+    cover_frame_t *frame = s_cover_pending_frame;
+    uint32_t song = s_cover_request.window.tracks[0].global;
+    int64_t requested_us = s_cover_request.requested_us;
+    s_cover_pending_frame = NULL;
     s_cover_pending = false;
     xSemaphoreGive(s_cover_lock);
 
-    if (psong != song || s_m.home_cover_img == NULL) {
-        cover_jpeg_free(&img);
-        return;
+    cover_set_display(frame, song);
+    ESP_LOGI(TAG, "cover applied #%u in %ld ms (page=%u)", (unsigned)song,
+             (long)((esp_timer_get_time() - requested_us) / 1000), (unsigned)s_page_idx);
+    return true;
+}
+
+static void cover_ui_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    bool changed = false;
+    if (xSemaphoreTake(s_cover_lock, 0) == pdTRUE) {
+        changed = s_cover_changed;
+        s_cover_changed = false;
+        xSemaphoreGive(s_cover_lock);
     }
-    if (s_m.cover_valid) {
-        cover_jpeg_free(&s_m.cover_dsc);
-    }
-    s_m.cover_dsc = img;
-    s_m.cover_valid = (img.data != NULL);
-    if (s_m.cover_valid) {
-        home_apply_cover_gradient(&s_m.cover_dsc);
-        lv_image_set_src(s_m.home_cover_img, &s_m.cover_dsc);
-        lv_obj_clear_flag(s_m.home_cover_img, LV_OBJ_FLAG_HIDDEN);
-        if (s_m.home_cover_icon != NULL) {
-            lv_obj_add_flag(s_m.home_cover_icon, LV_OBJ_FLAG_HIDDEN);
-        }
-    } else {
-        home_clear_cover();
-    }
+    if (cover_apply_pending() || changed) home_tick();
 }
 
 /* ------------------------------------------------------------------ */
@@ -589,13 +736,13 @@ static lv_obj_t *home_round_button(lv_obj_t *parent, const char *symbol,
 
 static void home_build(lv_obj_t *page)
 {
-    s_home_page = page;
     lv_obj_set_style_bg_color(page, lv_color_hex(UI_COLOR_BG), 0);
     lv_obj_set_style_bg_opa(page, LV_OPA_COVER, 0);
 
     s_home_bg_px = heap_caps_malloc((size_t)UI_SCREEN_W * UI_SCREEN_H * 2,
                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (s_home_bg_px != NULL) {
+        cover_render_gradient(s_home_bg_px, 0x1A1626, 0x030305);
         memset(&s_home_bg_dsc, 0, sizeof(s_home_bg_dsc));
         s_home_bg_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
         s_home_bg_dsc.header.w = UI_SCREEN_W;
@@ -726,18 +873,12 @@ static void home_show_idle(void)
         lv_obj_set_style_opa(s_m.home_play_btn, LV_OPA_40, 0);
         lv_obj_add_state(s_m.home_play_btn, LV_STATE_DISABLED);
     }
-    if (s_m.cover_song != UINT32_MAX) {
-        s_m.cover_song = UINT32_MAX;
-        if (s_m.cover_valid) {
-            cover_jpeg_free(&s_m.cover_dsc);
-            s_m.cover_valid = false;
-        }
-        home_clear_cover();
-    }
+    if (s_m.cover_song != UINT32_MAX) cover_set_display(NULL, UINT32_MAX);
 }
 
 static void home_tick(void)
 {
+    cover_apply_pending();
     if (!player_controller_is_ready()) {
         if (s_page_idx == MUSIC_PAGE_HOME) home_show_idle();
         return;
@@ -791,12 +932,6 @@ static void home_tick(void)
                           st.playing == MP3_STATE_PLAYING ? LV_SYMBOL_PAUSE
                                                           : LV_SYMBOL_PLAY);
     }
-    if (st.cur_global != s_m.cover_song) {
-        s_m.cover_song = st.cur_global;
-        cover_request(player_controller_get_current_path(), st.cur_global);
-    }
-    cover_apply_pending(st.cur_global);
-
 }
 
 /* ------------------------------------------------------------------ */
@@ -1547,6 +1682,157 @@ static void music_tick_cb(lv_timer_t *t)
     }
 }
 
+#if MUSIC_COVER_SELFTEST
+static bool cover_test_wait(uint32_t song, bool prefetch, const char *stage)
+{
+    for (unsigned n = 0; n < 1500; n++) {
+        bool ready = false;
+        bool image = false;
+        lvgl_port_lock(0);
+        xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+        const player_track_ref_t *track = &s_cover_request.window.tracks[0];
+        uint32_t expected = song == UINT32_MAX ? track->global : song;
+        cover_frame_t *frame = cover_cache_find(track->path, s_cover_request.epoch);
+        ready = frame != NULL && track->global == expected && s_m.cover_song == expected &&
+                s_cover_active == frame && !s_cover_pending;
+        if (ready) {
+            image = frame->image.data != NULL;
+            ready = s_m.cover_valid == image &&
+                    lv_obj_has_flag(s_m.home_cover_img, LV_OBJ_FLAG_HIDDEN) != image;
+            if (image) ready = ready && s_m.cover_dsc.data == frame->image.data;
+        }
+        if (ready && prefetch) {
+            for (unsigned i = 1; i < PLAYER_TRACK_WINDOW_SIZE; i++) {
+                if (cover_cache_find(s_cover_request.window.tracks[i].path,
+                                     s_cover_request.epoch) == NULL) ready = false;
+            }
+        }
+        xSemaphoreGive(s_cover_lock);
+        lvgl_port_unlock();
+        if (ready) {
+            ESP_LOGI("cover_test", "PASS %s song=%u image=%d internal=%u dma=%u psram=%u",
+                     stage, (unsigned)expected, image,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    ESP_LOGE("cover_test", "FAIL %s song=%u", stage, (unsigned)song);
+    return false;
+}
+
+static uint32_t cover_test_neighbor(unsigned index)
+{
+    xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+    uint32_t song = s_cover_request.window.tracks[index].global;
+    xSemaphoreGive(s_cover_lock);
+    return song;
+}
+
+static void cover_selftest_task(void *arg)
+{
+    (void)arg;
+    for (unsigned i = 0; i < 600 && s_m.state != M_READY; i++) vTaskDelay(pdMS_TO_TICKS(100));
+    if (s_m.state != M_READY) {
+        ESP_LOGE("cover_test", "library not ready");
+        vTaskDelete(NULL);
+        return;
+    }
+    bool ok = cover_test_wait(UINT32_MAX, true, "boot");
+    player_controller_status_t saved;
+    player_controller_get_status(&saved);
+    bool saved_shuffle = player_controller_get_shuffle();
+    uint32_t saved_auto_off = pod_power_get_auto_off_s();
+    pod_power_set_auto_off_s(0);
+    player_controller_set_loop_mode(PLAYER_LOOP_ALL);
+    player_controller_set_shuffle(false);
+    ok &= cover_test_wait(saved.cur_global, true, "initial");
+
+    const char *formats[] = { "mp3", "flac", "ogg" };
+    for (unsigned f = 0; f < 3; f++) {
+        uint32_t song = UINT32_MAX;
+        for (uint32_t i = 0; i < playlist_song_count(); i++) {
+            const char *name = playlist_get_string(playlist_song_at(i)->name_str);
+            const char *ext = strrchr(name, '.');
+            if (ext != NULL && strcasecmp(ext + 1, formats[f]) == 0) { song = i; break; }
+        }
+        if (song == UINT32_MAX) {
+            ESP_LOGW("cover_test", "no %s fixture on card", formats[f]);
+            continue;
+        }
+        cover_tracks_changed(NULL);
+        player_controller_play_song(song);
+        ok &= cover_test_wait(song, true, formats[f]);
+        uint32_t next = cover_test_neighbor(1);
+        player_controller_next();
+        ok &= cover_test_wait(next, true, "warm next");
+        uint32_t prev = cover_test_neighbor(2);
+        player_controller_prev();
+        ok &= cover_test_wait(prev, true, "warm previous");
+    }
+
+    lvgl_port_lock(0);
+    ui_gesture_pager_scroll_to(MUSIC_PAGE_SONGS, false);
+    lvgl_port_unlock();
+    uint32_t next = cover_test_neighbor(1);
+    player_controller_next();
+    ok &= cover_test_wait(next, true, "hidden home");
+    lvgl_port_lock(0);
+    const uint8_t *prepared = s_m.cover_dsc.data;
+    music_root_go_home();
+    lv_refr_now(NULL);
+    ok &= s_m.cover_dsc.data == prepared;
+    ESP_LOGI("cover_test", "%s return home reused prepared image", ok ? "PASS" : "FAIL");
+    next = cover_test_neighbor(1);
+    lv_obj_send_event(s_home_next_btn, LV_EVENT_CLICKED, NULL);
+    lvgl_port_unlock();
+    ok &= cover_test_wait(next, true, "home next button");
+
+    uint32_t last = 0;
+    for (uint32_t i = 0; i < 4; i++) {
+        last = (saved.cur_global + i) % playlist_song_count();
+        player_controller_play_song(last);
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+    ok &= cover_test_wait(last, true, "rapid changes");
+
+    player_track_window_t missing = {0};
+    for (unsigned i = 0; i < PLAYER_TRACK_WINDOW_SIZE; i++) {
+        missing.tracks[i].global = last;
+        snprintf(missing.tracks[i].path, sizeof(missing.tracks[i].path),
+                 "/sdcard/__cover_test_missing__/none.mp3");
+    }
+    cover_tracks_changed(&missing);
+    ok &= cover_test_wait(last, true, "missing cover");
+    lvgl_port_lock(0);
+    ok &= !s_m.cover_valid;
+    lvgl_port_unlock();
+    cover_tracks_changed(NULL);
+    player_controller_set_track_callback(cover_tracks_changed);
+    ok &= cover_test_wait(last, true, "cache invalidation");
+
+    player_controller_set_shuffle(true);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    ok &= cover_test_wait(last, true, "shuffle prefetch");
+    next = cover_test_neighbor(1);
+    player_controller_next();
+    ok &= cover_test_wait(next, true, "shuffle next");
+
+    player_controller_set_loop_mode(saved.loop_mode);
+    player_controller_set_shuffle(saved_shuffle);
+    player_controller_play_song(saved.cur_global);
+    ok &= cover_test_wait(saved.cur_global, true, "restore");
+    player_controller_seek(saved.position_s);
+    if (saved.playing != MP3_STATE_PLAYING) player_controller_pause();
+    pod_power_set_auto_off_s(saved_auto_off);
+    ok &= heap_caps_check_integrity_all(true);
+    ESP_LOGI("cover_test", "RESULT %s", ok ? "PASS" : "FAIL");
+    vTaskDelete(NULL);
+}
+#endif
+
 #if MUSIC_UI_SELFTEST
 static void music_selftest_task(void *arg)
 {
@@ -1793,8 +2079,9 @@ lv_obj_t *music_root_create(lv_obj_t *parent)
         }
     }
 
-    music_boot_start();
+    s_m.cover_song = UINT32_MAX;
     cover_task_ensure();
+    music_boot_start();
 
     ui_gesture_attach_pager(root, UI_SCREEN_W, 4);
     ui_gesture_pager_set_instant(true);
@@ -1813,6 +2100,9 @@ lv_obj_t *music_root_create(lv_obj_t *parent)
              (int)lv_obj_get_style_pad_column(root, 0));
 
     s_m.tick = lv_timer_create(music_tick_cb, 500, NULL);
+#if MUSIC_COVER_SELFTEST
+    xTaskCreatePinnedToCore(cover_selftest_task, "cover_test", 8192, NULL, 2, NULL, 1);
+#endif
 #if MUSIC_UI_SELFTEST
     xTaskCreatePinnedToCore(music_selftest_task, "music_test", 8192, NULL, 3,
                             NULL, 1);
