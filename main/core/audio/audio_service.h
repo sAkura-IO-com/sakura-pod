@@ -32,6 +32,7 @@ typedef struct {
     uint32_t (*flush)(void);
     void (*progress)(audio_bt_progress_t *snapshot);
     void (*set_volume)(uint8_t volume);
+    uint32_t (*buffered_frames)(void);
 } audio_bt_sink_t;
 
 esp_err_t audio_service_init(uint8_t volume, bool boot_pending);

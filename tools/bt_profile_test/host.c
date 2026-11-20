@@ -137,9 +137,11 @@ static audio_bt_status_t last_bt;
 static unsigned interrupts, remote_vol_calls, remote_vol_value, bt_updates;
 static audio_command_t commands[32];
 static unsigned command_calls;
+static uint8_t host_local_volume = 16;
 void audio_service_register_bt(const audio_bt_sink_t *s) { sink = s; }
 void audio_service_bt_update(const audio_bt_status_t *s) { last_bt = *s; bt_updates++; }
 void audio_service_interrupt(void) { interrupts++; }
+uint8_t audio_service_volume(void) { return host_local_volume; }
 void audio_service_remote_volume(uint8_t v) { remote_vol_calls++; remote_vol_value = v; }
 void audio_service_session_command(audio_command_t c) {
     CHECK(command_calls < 32); commands[command_calls++] = c;
@@ -212,6 +214,11 @@ static void ev_ct_caps_rsp(bool volume_cap) {
 }
 static void ev_ct_vol_rsp(void) {
     esp_avrc_ct_cb_param_t p = {0};
+    ct_cb(ESP_AVRC_CT_SET_ABSOLUTE_VOLUME_RSP_EVT, &p);
+}
+static void ev_ct_vol_rsp_applied(uint8_t vol127) {
+    esp_avrc_ct_cb_param_t p = {0};
+    p.set_volume_rsp.volume = vol127;
     ct_cb(ESP_AVRC_CT_SET_ABSOLUTE_VOLUME_RSP_EVT, &p);
 }
 static void ev_ct_notify(uint8_t vol127) {
@@ -409,15 +416,64 @@ static void test_volume_remote_no_echo(void) {
     CHECK(rn_caps_calls == 1);
     ev_ct_caps_rsp(true);
     bt_audio_profile_poll();
-    CHECK(notify_calls == 1 && setvol_calls == 1);
+    /* RN capability alone is not proof: notify registration is deferred until
+     * SetAbsoluteVolume is acknowledged, so no notification may arrive yet. */
+    CHECK(notify_calls == 0 && setvol_calls == 1);
     ev_ct_vol_rsp();
     bt_audio_profile_poll();
-    CHECK(status().absolute_volume);
+    CHECK(status().absolute_volume && notify_calls == 1);
     ev_ct_notify(64);
     bt_audio_profile_poll();
     CHECK(remote_vol_calls == 1 && remote_vol_value == 15);
     CHECK(setvol_calls == 1); /* remote intent must not echo back */
     CHECK(notify_calls == 2); /* re-registered */
+    close_ok();
+}
+
+/* 首次连接：连接时取控制面板音量；协商完成前不得推流；协商完成后按该值
+ * 下发；流真正启动后再确认一次，避免耳机在流启动前忽略绝对音量。 */
+static void test_volume_first_connect(void) {
+    host_local_volume = 9; /* panel level: 9/30 -> 38/127 */
+    open_ok(); connect_a();
+    configure(ESP_A2D_SBC_CIE_SF_48K, ESP_A2D_SBC_CIE_CH_MODE_JOINT_STEREO);
+    ev_ct_conn(PEER_A, true);
+    bt_audio_profile_poll();
+    CHECK(rn_caps_calls == 1);
+    ev_ct_caps_rsp(true);
+    bt_audio_profile_poll();
+    CHECK(setvol_calls == 1 && last_setvol == 38);
+    /* Absolute volume is not confirmed yet: the first stream must wait. */
+    sink->request_stream(true);
+    bt_audio_profile_poll();
+    CHECK(media_calls == 0);
+    ev_ct_vol_rsp();
+    bt_audio_profile_poll();
+    CHECK(status().absolute_volume);
+    unsigned before = setvol_calls;
+    start_stream();
+    CHECK(setvol_calls == before + 1 && last_setvol == 38);
+    /* A sink reporting its own maximum at stream start must not override us. */
+    ev_ct_notify(127);
+    bt_audio_profile_poll();
+    CHECK(remote_vol_calls == 0);
+    close_ok();
+}
+
+/* 耳机应答了 SetAbsoluteVolume，但实际仍保持自身满音量（返回 127）：不得
+ * 认为绝对音量生效，必须让 audio_service 的软件音量继续作为权威。 */
+static void test_volume_peer_ignores_absolute(void) {
+    host_local_volume = 9;
+    open_ok(); connect_a();
+    configure(ESP_A2D_SBC_CIE_SF_48K, ESP_A2D_SBC_CIE_CH_MODE_JOINT_STEREO);
+    ev_ct_conn(PEER_A, true);
+    bt_audio_profile_poll();
+    ev_ct_caps_rsp(true);
+    bt_audio_profile_poll();
+    CHECK(setvol_calls == 1 && last_setvol == 38);
+    ev_ct_vol_rsp_applied(127); /* acknowledged, but the panel level was ignored */
+    bt_audio_profile_poll();
+    CHECK(!status().absolute_volume);
+    CHECK(notify_calls == 0); /* no notification registration for a lying peer */
     close_ok();
 }
 
@@ -434,6 +490,8 @@ int main(int argc, char **argv) {
     DISPATCH(manual_disconnect_silence)
     DISPATCH(tg_key_dedup)
     DISPATCH(volume_remote_no_echo)
+    DISPATCH(volume_first_connect)
+    DISPATCH(volume_peer_ignores_absolute)
 #undef DISPATCH
     return 2;
 }

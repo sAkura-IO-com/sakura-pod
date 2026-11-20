@@ -15,6 +15,7 @@
 #define EVENT_COUNT 64
 #define ACK_MS 1500
 #define START_ATTEMPTS 3
+#define VOLUME_START_WAIT_MS 800
 
 /* The version-checked build-directory SBC capability patch adds 48kHz. */
 #define BT_AUDIO_LOCAL_SBC_RATES (ESP_A2D_SBC_CIE_SF_44K | ESP_A2D_SBC_CIE_SF_48K)
@@ -45,7 +46,10 @@ static uint64_t consumed;
 static uint32_t pcm_epoch = 1;
 static uint8_t pcm_channels = 2;
 static bool writable, readable, want_stream, volume_dirty;
-static uint8_t volume = 20;
+static uint8_t volume;
+static uint8_t sent_volume;
+static bool sent_volume_valid, volume_acked, stream_volume_refreshed;
+static int64_t volume_start_deadline;
 static uint32_t callback_generation;
 static uint8_t callback_peer[6];
 static uint16_t callback_hdl;
@@ -107,10 +111,23 @@ static void request_stream(bool active)
     portEXIT_CRITICAL(&mux);
 }
 
-static void set_volume(uint8_t v)
+static uint32_t bridge_buffered(void)
 {
     portENTER_CRITICAL(&mux);
-    volume = v > 30 ? 30 : v;
+    uint32_t frames = (uint32_t)used;
+    portEXIT_CRITICAL(&mux);
+    return frames;
+}
+
+static void set_volume(uint8_t v)
+{
+    v = v > 30 ? 30 : v;
+    portENTER_CRITICAL(&mux);
+    if (volume_acked && !volume_dirty && v == volume) {
+        portEXIT_CRITICAL(&mux);
+        return;
+    }
+    volume = v;
     volume_dirty = true;
     portEXIT_CRITICAL(&mux);
 }
@@ -185,7 +202,7 @@ void bt_audio_profile_register_sink(void)
     static const audio_bt_sink_t sink = {
         .request_stream = request_stream, .write = bridge_write,
         .flush = bridge_flush, .progress = bridge_progress,
-        .set_volume = set_volume,
+        .set_volume = set_volume, .buffered_frames = bridge_buffered,
     };
     audio_service_register_bt(&sink);
 }
@@ -449,6 +466,20 @@ static void send_media(esp_a2d_media_ctrl_t cmd)
     ack_deadline = now_ms() + ACK_MS;
 }
 
+/* Some sinks keep their own (often maximum) level until the audio path is
+ * actually running, so absolute volume sent during signalling never reaches
+ * their amplifier. Re-assert the user's level when streaming really starts;
+ * the dirty flag survives the pending/ack round and is then re-sent. */
+static void request_volume_refresh(void)
+{
+    if (stream_volume_refreshed) return;
+    stream_volume_refreshed = true;
+    portENTER_CRITICAL(&mux);
+    if (volume_cap && ct_link && !vol_blocked && s.absolute_volume)
+        volume_dirty = true;
+    portEXIT_CRITICAL(&mux);
+}
+
 static void handle_a2d(int id, esp_a2d_cb_param_t *p)
 {
     if (id == ESP_A2D_CONNECTION_STATE_EVT) {
@@ -530,7 +561,9 @@ static void handle_a2d(int id, esp_a2d_cb_param_t *p)
     case ESP_A2D_AUDIO_STATE_EVT:
         if (!s.connected || !identity(p->audio_stat.remote_bda, p->audio_stat.conn_hdl)) return;
         started = p->audio_stat.state == ESP_A2D_AUDIO_STATE_STARTED;
+        bool was_streaming = s.streaming;
         s.streaming = started && start_ack && s.configured;
+        if (s.streaming && !was_streaming) request_volume_refresh();
         if (s.streaming) attempts = 0;
         if (!started) start_ack = false;
         publish();
@@ -552,7 +585,9 @@ static void handle_a2d(int id, esp_a2d_cb_param_t *p)
             if (wanted) send_media(ESP_A2D_MEDIA_CTRL_START);
         } else if (cmd == ESP_A2D_MEDIA_CTRL_START) {
             start_ack = true;
+            bool was_streaming = s.streaming;
             s.streaming = started && s.configured;
+            if (s.streaming && !was_streaming) request_volume_refresh();
             if (s.streaming) attempts = 0;
             /* START ACK is not STARTED. Bound the second half as well. */
             retry_at = now_ms() + ACK_MS;
@@ -581,6 +616,7 @@ static void handle_ct(int id, esp_avrc_ct_cb_param_t *p)
         ct_link = p->conn_stat.connected;
         if (!ct_link) {
             caps_pending = vol_pending = notify_registered = false;
+            sent_volume_valid = volume_acked = false;
             s.absolute_volume = false;
             /* No-identity responses must not be reused on the same profile. */
             vol_blocked = true;
@@ -588,8 +624,13 @@ static void handle_ct(int id, esp_avrc_ct_cb_param_t *p)
         } else if (!shutting && !s.fault && !vol_blocked) {
             caps_pending = esp_avrc_ct_send_get_rn_capabilities_cmd(next_tl()) == ESP_OK;
             caps_deadline = now_ms() + ACK_MS;
+            uint8_t desired = audio_service_volume();
             portENTER_CRITICAL(&mux);
-            volume_dirty = true; /* probe even devices without RN capability */
+            volume = desired > 30 ? 30 : desired;
+            volume_dirty = true;
+            sent_volume_valid = false;
+            volume_acked = false;
+            stream_volume_refreshed = false;
             portEXIT_CRITICAL(&mux);
         }
         return;
@@ -599,22 +640,35 @@ static void handle_ct(int id, esp_avrc_ct_cb_param_t *p)
         caps_pending = false;
         volume_cap = esp_avrc_rn_evt_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_TEST,
             &p->get_rn_caps_rsp.evt_set, ESP_AVRC_RN_VOLUME_CHANGE);
-        /* RN capability alone is not proof that SetAbsoluteVolume succeeded. */
-        register_notify();
     } else if (id == ESP_AVRC_CT_SET_ABSOLUTE_VOLUME_RSP_EVT && vol_pending) {
         vol_pending = false;
-        /* SDK only raises this event after successful response parsing. */
-        s.absolute_volume = true;
+        uint8_t applied = p->set_volume_rsp.volume;
+        uint8_t expected = (uint8_t)((sent_volume * 127u + 15u) / 30u);
+        int8_t error = applied > expected ? (int8_t)(applied - expected) :
+                       (int8_t)(expected - applied);
+        /* Zero means this peer does not report the applied level; +/-2 covers
+         * rounding in the 0..127 scale. A larger mismatch means the target
+         * acknowledged but kept a different (usually its own, louder) level:
+         * the local software volume must stay in charge. */
+        bool applied_ok = applied == 0 || !sent_volume_valid || error <= 2;
+        volume_acked = applied_ok;
+        s.absolute_volume = applied_ok;
+        if (applied_ok) register_notify();
+        else notify_registered = false;
         publish();
     } else if (id == ESP_AVRC_CT_CHANGE_NOTIFY_EVT && notify_registered &&
                p->change_ntf.event_id == ESP_AVRC_RN_VOLUME_CHANGE) {
         uint8_t v = (p->change_ntf.event_parameter.volume * 30u + 63u) / 127u;
         portENTER_CRITICAL(&mux);
-        volume = v;
-        volume_dirty = false; /* remote intent supersedes any unsent local value */
-        /* Remote changes do not set volume_dirty: no echo feedback loop. */
-        portEXIT_CRITICAL(&mux);
-        audio_service_remote_volume(v);
+        bool local_pending = volume_dirty || vol_pending || !s.absolute_volume;
+        bool echo = volume_acked && sent_volume_valid && v == sent_volume;
+        if (!local_pending && !echo) {
+            volume = v;
+            portEXIT_CRITICAL(&mux);
+            audio_service_remote_volume(v);
+        } else {
+            portEXIT_CRITICAL(&mux);
+        }
         notify_registered = false;
         register_notify();
     }
@@ -740,10 +794,34 @@ void bt_audio_profile_poll(void)
             portEXIT_CRITICAL(&mux);
             vol_pending = esp_avrc_ct_send_set_absolute_volume_cmd(next_tl(), (v * 127u + 15u) / 30u) == ESP_OK;
             vol_deadline = now + ACK_MS;
-            if (!vol_pending) { vol_blocked = true; s.absolute_volume = false; publish(); }
+            if (vol_pending) {
+                portENTER_CRITICAL(&mux);
+                sent_volume = v;
+                sent_volume_valid = true;
+                volume_acked = false;
+                portEXIT_CRITICAL(&mux);
+            } else {
+                vol_blocked = true;
+                s.absolute_volume = false;
+                publish();
+            }
         }
     }
-    if (!s.connected || !s.configured || s.disconnecting || pending != ESP_A2D_MEDIA_CTRL_NONE) return;
+    if (!s.connected || !s.configured || s.disconnecting || pending != ESP_A2D_MEDIA_CTRL_NONE) {
+        if (!wanted) volume_start_deadline = 0;
+        return;
+    }
+    portENTER_CRITICAL(&mux);
+    bool local_volume_dirty = volume_dirty;
+    portEXIT_CRITICAL(&mux);
+    bool volume_wait = ct_link && !vol_blocked &&
+                       (caps_pending || local_volume_dirty || vol_pending ||
+                        (!stream_volume_refreshed && volume_cap && !s.absolute_volume));
+    if (!wanted || !volume_wait) volume_start_deadline = 0;
+    if (wanted && !s.streaming && volume_wait) {
+        if (!volume_start_deadline) volume_start_deadline = now + VOLUME_START_WAIT_MS;
+        if (now < volume_start_deadline) return;
+    }
     if (wanted && !s.streaming && !inquiry_busy) {
         if (start_ack) {
             if (now >= retry_at) fail(ESP_ERR_TIMEOUT);
@@ -853,6 +931,7 @@ esp_err_t bt_audio_profile_open(uint32_t timeout_ms)
     if (!events) return ESP_ERR_NO_MEM;
     xQueueReset(events); /* previous epoch completed all three deinitializations */
     uint32_t generation = s.generation + 1;
+    uint8_t initial_volume = audio_service_volume();
     memset(&s, 0, sizeof(s));
     s.generation = generation;
     hdl_valid = have_caps = have_cfg = pref_pending = pref_done = false;
@@ -868,6 +947,11 @@ esp_err_t bt_audio_profile_open(uint32_t timeout_ms)
     int16_t *buffer = heap_caps_malloc(PCM_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     portENTER_CRITICAL(&mux);
     pcm = buffer;
+    volume = initial_volume > 30 ? 30 : initial_volume;
+    volume_dirty = false;
+    sent_volume_valid = volume_acked = false;
+    stream_volume_refreshed = false;
+    volume_start_deadline = 0;
     callback_generation = generation;
     memset(callback_peer, 0, sizeof(callback_peer));
     callback_link = overflow = writable = readable = want_stream = false;

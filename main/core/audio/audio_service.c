@@ -19,6 +19,8 @@
 #define SESSION_COUNT AUDIO_STREAM_LIMIT
 #define COMMAND_COUNT 16
 #define IDLE_STOP_MS 3000
+#define BT_IDLE_STOP_MS 300
+#define BT_PREBUFFER_FRAMES 4096u
 #define PROGRESS_TIMEOUT_US 1000000LL
 #define CONTROL_TIMEOUT_MS 1200
 #define RENDER_LOCK_MS 10
@@ -404,20 +406,28 @@ static void renderer_task(void *arg)
         int64_t now = esp_timer_get_time();
         bool bt_ready = bt.connected && bt.configured && bt_sink.write &&
                         bt_sink.progress && bt_sink.flush;
+        bool waiting_bt_stream = route == AUDIO_ROUTE_BLUETOOTH && bt_ready && !bt.streaming;
         bool send_stalled = stalled(&send_wait, work || gate_held, false, now);
-        bool receipt_stalled = stalled(&receipt_wait, queued,
+        bool receipt_stalled = stalled(&receipt_wait, queued && !waiting_bt_stream,
                                         progress.consumed_frames > last_completed, now);
-        bool stream_stalled = stalled(&stream_wait,
-            bt_ready && !bt.streaming && (work || gate_held || queued), false, now);
+        bool stream_stalled = stalled(&stream_wait, waiting_bt_stream &&
+            (work || gate_held || queued), false, now);
         last_completed = progress.consumed_frames;
         if (send_stalled || receipt_stalled || stream_stalled) {
             ESP_LOGW(TAG, "output made no progress; pausing media");
             interrupt_output();
             continue;
         }
-        bool warm = now - last_work < IDLE_STOP_MS * 1000LL;
+        const int64_t idle_ms = route == AUDIO_ROUTE_BLUETOOTH ? BT_IDLE_STOP_MS : IDLE_STOP_MS;
+        bool warm = now - last_work < idle_ms * 1000LL;
+        bool request_stream = bt_ready && (work || gate_held || queued || warm);
+        if (route == AUDIO_ROUTE_BLUETOOTH && !bt.streaming && has_live_media &&
+            request_stream && bt_sink.buffered_frames &&
+            bt_sink.buffered_frames() < BT_PREBUFFER_FRAMES) {
+            request_stream = false;
+        }
         if (bt_sink.request_stream) {
-            bt_sink.request_stream(bt_ready && (work || gate_held || queued || warm));
+            bt_sink.request_stream(request_stream);
         }
         set_performance(work || gate_held || queued || (bt.streaming && warm));
         if (!has_live_media && !gate_held && !queued) clock_locked = false;
@@ -487,8 +497,12 @@ static void renderer_task(void *arg)
             continue;
         }
         if (route == AUDIO_ROUTE_BLUETOOTH && !bt.streaming) {
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
-            continue;
+            uint32_t buffered = bt_sink.buffered_frames ? bt_sink.buffered_frames() : 0;
+            if (!has_live_media || !bt_sink.buffered_frames ||
+                buffered >= BT_PREBUFFER_FRAMES) {
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+                continue;
+            }
         }
         /* EOF drains in the sink; synthetic silence must not keep BT awake. */
         if (!work && !gate_held) {

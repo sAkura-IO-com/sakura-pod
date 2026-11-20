@@ -28,6 +28,7 @@ typedef struct {
     uint32_t (*flush)(void);
     void (*progress)(audio_bt_progress_t *snapshot);
     void (*set_volume)(uint8_t volume);
+    uint32_t (*buffered_frames)(void);
 } audio_bt_sink_t;
 
 typedef enum {
@@ -41,5 +42,6 @@ typedef enum {
 void audio_service_register_bt(const audio_bt_sink_t *sink);
 void audio_service_bt_update(const audio_bt_status_t *status);
 void audio_service_interrupt(void);
+uint8_t audio_service_volume(void);
 void audio_service_remote_volume(uint8_t volume);
 void audio_service_session_command(audio_command_t command);

@@ -70,6 +70,9 @@ typedef union {
         esp_avrc_rn_evt_cap_mask_t evt_set;
     } get_rn_caps_rsp;
     struct {
+        uint8_t volume; /* level actually applied by the target, 0..0x7f */
+    } set_volume_rsp;
+    struct {
         uint8_t event_id;
         union { uint8_t volume; } event_parameter;
     } change_ntf;
