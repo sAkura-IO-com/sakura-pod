@@ -768,7 +768,7 @@ static lv_obj_t *home_round_button(lv_obj_t *parent, const char *symbol,
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_set_style_pad_all(btn, 0, 0);
-    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+    ui_clickable_bind(btn, cb);
 
     lv_obj_t *lbl = lv_label_create(btn);
     lv_label_set_text(lbl, symbol);
@@ -1495,7 +1495,7 @@ static void build_song_overlays(lv_obj_t *page)
     lv_obj_set_style_bg_color(s_locate_btn, lv_color_hex(UI_COLOR_SURFACE_2), 0);
     lv_obj_set_style_bg_opa(s_locate_btn, LV_OPA_COVER, 0);
     lv_obj_set_style_shadow_width(s_locate_btn, 0, 0);
-    lv_obj_add_event_cb(s_locate_btn, locate_cb, LV_EVENT_CLICKED, NULL);
+    ui_clickable_bind(s_locate_btn, locate_cb);
     lv_obj_t *lt = lv_label_create(s_locate_btn);
     lv_label_set_text(lt, "当前播放");
     lv_obj_set_style_text_font(lt, ui_font_caption(), 0);

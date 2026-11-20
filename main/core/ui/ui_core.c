@@ -109,6 +109,7 @@ void ui_init(void)
     ui_gesture_init(screen);
     ui_page_init(screen);
     ui_shell_create(screen);
+    ui_gesture_attach_click_guard(screen);
     /* 音乐首页全屏显示，不再叠加全局状态栏；时间在控制中心/页面 header */
 
 #if CONFIG_UI_AUTO_DEMO

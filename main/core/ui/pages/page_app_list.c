@@ -36,9 +36,6 @@ static ui_app_layout_t s_layout = UI_APP_LAYOUT_GRID;
 
 static void app_cell_cb(lv_event_t *e)
 {
-    if (ui_gesture_did_drag()) {
-        return;   /* 抽屉拖拽/边缘手势期间不触发点击 */
-    }
     const ui_app_entry_t *app =
         (const ui_app_entry_t *)lv_obj_get_user_data(lv_event_get_target(e));
     if (app != NULL) {
@@ -90,7 +87,7 @@ static lv_obj_t *cell_create(lv_obj_t *parent, const ui_app_entry_t *app,
     if (app->page != NULL) {
         lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_user_data(cell, (void *)app);
-        lv_obj_add_event_cb(cell, app_cell_cb, LV_EVENT_CLICKED, NULL);
+        ui_clickable_bind(cell, app_cell_cb);
     } else {
         lv_obj_set_style_opa(cell, LV_OPA_40, 0);
     }

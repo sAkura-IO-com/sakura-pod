@@ -33,11 +33,11 @@ struct ui_vlist {
 static void row_click_cb(lv_event_t *e)
 {
     ui_vlist_t *v = lv_event_get_user_data(e);
-    if (v == NULL || v->click == NULL) {
+    if (v == NULL || v->click == NULL ||
+        lv_event_get_target(e) != lv_event_get_current_target(e)) {
         return;
     }
-    /* 横向翻页/边缘手势期间不触发列表点击 */
-    if (ui_gesture_did_drag()) {
+    if (!ui_gesture_click_allowed(e)) {
         return;
     }
     /* 滚动防误触：最近 300ms 内发生过滚动就不命中。

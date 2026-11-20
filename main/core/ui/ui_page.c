@@ -84,6 +84,7 @@ ui_page_t *ui_page_open(const ui_page_desc_t *desc, void *arg)
     page->content = content;
 
     desc->build(page, arg);
+    ui_gesture_attach_click_guard(scr);
 
     /* 左边缘 32px 透明触摸条：专门捕获返回手势，避免被页面里的列表/按钮抢走。
        必须最后创建并置顶，PRESS_LOCK 保证手指滑到右侧也不会丢事件。 */

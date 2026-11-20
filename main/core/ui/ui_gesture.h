@@ -87,6 +87,12 @@ void ui_gesture_detach_edge_back(lv_obj_t *screen);
 /** 是否有手势正在进行（拖拽或吸附动画） */
 bool ui_gesture_is_active(void);
 
+/** 当前手势是否已确立为纵向抽屉拖动。 */
+bool ui_gesture_is_vertical_drag(void);
+
+/** 本次按压是否以纵向位移为主；供滑块等连续控件判断回滚。 */
+bool ui_gesture_is_vertical_motion(void);
+
 /** 本次按压是否已确立为拖拽（供 CLICKED 抑制误触；下一次 PRESSED 清零） */
 bool ui_gesture_did_drag(void);
 
@@ -95,6 +101,15 @@ void ui_gesture_force_finish(void);
 
 /** 递归给 obj 及其后代加 EVENT_BUBBLE，让页面内的按压冒泡到 screen。 */
 void ui_gesture_bubble_events(lv_obj_t *obj);
+
+/** 给页面/容器挂点击位移探针，必须在其内容构建完成后调用。 */
+void ui_gesture_attach_click_guard(lv_obj_t *obj);
+
+/** 当前 CLICKED 是否允许执行；非指针输入与正常点击均放行。 */
+bool ui_gesture_click_allowed(lv_event_t *e);
+
+/** 不依赖事件对象的手势判定，供 VALUE_CHANGED 等无 indev 的事件使用。 */
+bool ui_gesture_click_allowed_now(void);
 
 #ifdef __cplusplus
 }

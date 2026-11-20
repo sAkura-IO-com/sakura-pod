@@ -40,19 +40,24 @@ main/core/api/          统一业务接口（pod.h）
 - **左右滑**：只翻相邻一页。跟手位置夹在 ±1 页内，松手目标固定
   `start_page ± 1`，绝不按当前滚动位置反算页号。
 - **上下滑**：打开/关闭抽屉；抽屉内的竖向列表滚到边界后才由抽屉接管。
-- **返回**：屏幕左边缘（x ≤ 24px）向右滑。**没有左上角返回按钮。**
+- **返回**：屏幕左边缘（x ≤ 32px）向右滑。**没有左上角返回按钮。**
   抽屉也支持左边缘右滑关闭。
-- **误触抑制**：任何 >10px 的位移都会置 `ui_gesture_did_drag()`；
-  所有可点击回调先判断它，拖动抽屉/列表后不会误开 App。
+- **误触抑制**：页面探针记录 >10px 位移，抽屉/翻页由手势路由置
+  `ui_gesture_did_drag()`；所有可点击项必须通过 `ui_clickable_bind()` 注册，
+  禁止直接挂 `LV_EVENT_CLICKED`。`ui_init()` 给主屏挂探针，`ui_page_open()`
+  给每个页面挂探针；长按、索引栏、画圈按钮和输入键盘保留各自的连续手势逻辑。
 
 ## 手势不变量（改 UI 前必读）
 
 1. 不要在新对象上另挂 `PRESSED/PRESSING/RELEASED` 处理滑动；扩展 `ui_gesture`。
-2. 挂载对象由 `ui_gesture` 自动加 `LV_OBJ_FLAG_PRESS_LOCK`。
+2. `ui_gesture` 的挂载对象由内部自动加 `LV_OBJ_FLAG_PRESS_LOCK`；普通点击项
+   使用 `ui_clickable_bind()`，不需要自行改手势标志。
 3. `.gesture` 采用 `PRESSED → PENDING → H/V/EDGE → 动画` 状态机；
    PENDING 阶段不占用任何全局模式，所以不会互相堵死。
 4. 抽屉关闭时，列表优先：`lv_obj_get_scroll_top/bottom()` 还有余量就让列表滚。
 5. 手势期间 `s_did_drag=true`，直到下一次 PRESSED 才清零。
+6. 普通页面由页面探针记录 10px 位移并抑制 `CLICKED`；滑块和开关由工厂内部
+   在纵向手势中回滚原值，索引栏、画圈按钮和输入键盘是连续手势白名单。
 
 ## API 速查
 
@@ -138,8 +143,8 @@ ui_font_caption();  // 20px
   20px 数值）。圆角 24，左右边距 16，行间距 12。
 - 进入/返回页面无平移动画；只有首页 pager 和上/下抽屉有动画。
 - 页面关闭用 `lv_obj_delete_async`（边缘返回回调里同步删 screen 会闪退）。
-- 动态重建的格子/行要重新 `ui_gesture_bubble_events()`，否则点击会被
-  `ui_gesture_did_drag()` 的残留状态抑制。
+- 动态重建的格子/行必须用 `ui_clickable_bind()` 创建；若新建了容器层级，
+  还要对容器调用 `ui_gesture_bubble_events()`，确保按压能冒泡到页面探针。
 
 ## 输入键盘
 

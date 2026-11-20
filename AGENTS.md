@@ -41,7 +41,7 @@ main/main.cpp         唯一装配入口
 | `ui_shell` | 主屏壳：音乐首页（系统唯一首页）+ 控制中心/应用列表抽屉 |
 | `ui_status_bar` | 旧全局状态栏（已不再创建；音量改用 toast） |
 | `ui_app` | 应用入口注册表（id/名称/图标/渐变色/页面） |
-| `ui_widget` | card/tile/row/button/slider/switch/label/dots/渐变圆图标 |
+| `ui_widget` | card/tile/row/button/slider/switch/label/dots/渐变圆图标；`ui_clickable_bind` 统一点击入口 |
 | `ui_vlist` | 窗口化滚动列表（几千条也只用 ~10 个行对象） |
 | `ui_toast` | 轻提示 |
 | `ui_theme` | 颜色/圆角/间距 token 与共享样式 |
@@ -50,12 +50,21 @@ main/main.cpp         唯一装配入口
 
 1. **同一时刻只能有一个手势仲裁者**。不要在新对象上另挂
    `PRESSED/PRESSING/RELEASED` 处理滑动；需要新手势能力时扩展 `ui_gesture`。
-2. 挂载对象必须加 `LV_OBJ_FLAG_PRESS_LOCK`（`ui_gesture` 内部已做）。
+2. `ui_gesture` 的挂载对象必须加 `LV_OBJ_FLAG_PRESS_LOCK`（内部已做）；
+   页面内的普通行/按钮由 `ui_clickable_bind()` 负责点击，不需要自行改手势标志。
 3. 横向翻页跟手位置必须夹在 `[(page-1)*w, (page+1)*w]`；松手目标只能是
    `start_page ± 1`，**不允许用当前位置反算页号**（会跳页）。
-4. 任何位移 > 10px 都置 `ui_gesture_did_drag()`；抽屉/分页里的可点击回调必须
-   先判 `if (ui_gesture_did_drag()) return;`，否则拖动会误触。普通页面行/按钮
-   不要用它，避免中止的边缘滑动永久抑制点击。
+4. **所有可点击项统一走 `ui_clickable_bind(obj, cb)`**，禁止直接
+   `lv_obj_add_event_cb(..., LV_EVENT_CLICKED, ...)`。包装器调用统一手势判定；
+   页面探针/抽屉路由负责记录 `10px` 位移。`ui_page_open()` 自动给页面挂探针，
+   新增独立 screen 时必须调用 `ui_gesture_attach_click_guard()`；主屏/抽屉可由
+   主屏探针与事件冒泡覆盖。
+   `ui_clickable_bind` 的事件 user_data 已用于保存回调，回调内不要调用
+   `lv_event_get_user_data()`，页面数据继续用 `lv_obj_get_user_data()`。
+   `ui_init()` 会给主屏挂页面探针，`ui_page_open()` 给每个页面挂探针。
+   滑块和开关由 `ui_widget` 内部做纵向拖动回滚，不要套点击包装；索引栏、
+   画圈按钮、输入键盘属于连续手势白名单。`ui_vlist` 内部已调用
+   `ui_gesture_click_allowed()`。
 5. 返回统一为**屏幕左边缘（x ≤ 32px）向右滑**；**不要添加左上角返回按钮**。
    抽屉同样支持左边缘右滑关闭。
 6. 竖向抽屉只在列表已经滚到边界时才接管拖动（列表优先）。

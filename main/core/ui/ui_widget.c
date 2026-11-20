@@ -8,6 +8,7 @@
 #include "core/ui/ui_widget.h"
 
 #include "core/ui/ui_font.h"
+#include "core/ui/ui_gesture.h"
 #include "core/ui/ui_theme.h"
 
 #include <stdbool.h>
@@ -18,6 +19,117 @@ static void widget_obj_flat(lv_obj_t *obj)
     lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_shadow_width(obj, 0, 0);
     lv_obj_set_style_outline_width(obj, 0, 0);
+}
+
+typedef union {
+    lv_event_cb_t cb;
+    void *ptr;
+} click_cb_box_t;
+
+static lv_event_cb_t event_user_cb(lv_event_t *e)
+{
+    click_cb_box_t box;
+    box.ptr = lv_event_get_user_data(e);
+    return box.cb;
+}
+
+static void clickable_dispatch(lv_event_t *e)
+{
+    if (lv_event_get_target(e) != lv_event_get_current_target(e)) return;
+    if (!ui_gesture_click_allowed(e)) return;
+    lv_event_cb_t cb = event_user_cb(e);
+    if (cb != NULL) cb(e);
+}
+
+static struct {
+    lv_obj_t *obj;
+    int32_t origin;
+    bool pressed;
+    bool blocked;
+    bool restoring;
+} s_value_guard;
+
+static void slider_guard_pressed(lv_event_t *e)
+{
+    lv_obj_t *slider = lv_event_get_target(e);
+    s_value_guard.obj = slider;
+    s_value_guard.origin = lv_slider_get_value(slider);
+    s_value_guard.pressed = true;
+    s_value_guard.blocked = false;
+    s_value_guard.restoring = false;
+}
+
+static void slider_guard_changed(lv_event_t *e)
+{
+    lv_obj_t *slider = lv_event_get_target(e);
+    if (s_value_guard.obj != slider || s_value_guard.restoring) return;
+
+    if (ui_gesture_is_vertical_motion()) {
+        const bool first = !s_value_guard.blocked;
+        s_value_guard.blocked = true;
+        if (lv_slider_get_value(slider) != s_value_guard.origin) {
+            s_value_guard.restoring = true;
+            lv_slider_set_value(slider, s_value_guard.origin, LV_ANIM_OFF);
+            s_value_guard.restoring = false;
+        }
+        if (first) {
+            lv_event_cb_t cb = event_user_cb(e);
+            if (cb != NULL) cb(e);
+        }
+        return;
+    }
+    lv_event_cb_t cb = event_user_cb(e);
+    if (cb != NULL) cb(e);
+}
+
+static void switch_guard_pressed(lv_event_t *e)
+{
+    lv_obj_t *sw = lv_event_get_target(e);
+    s_value_guard.obj = sw;
+    s_value_guard.origin = lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1 : 0;
+    s_value_guard.pressed = true;
+    s_value_guard.blocked = false;
+    s_value_guard.restoring = false;
+}
+
+static void value_guard_deleted(lv_event_t *e)
+{
+    if (s_value_guard.obj == lv_event_get_target(e)) {
+        s_value_guard.obj = NULL;
+        s_value_guard.origin = 0;
+        s_value_guard.pressed = false;
+        s_value_guard.blocked = false;
+        s_value_guard.restoring = false;
+    }
+}
+
+static void switch_guard_changed(lv_event_t *e)
+{
+    lv_obj_t *sw = lv_event_get_target(e);
+    if (s_value_guard.obj != sw || s_value_guard.restoring) return;
+
+    if (s_value_guard.pressed && !ui_gesture_click_allowed_now()) {
+        s_value_guard.restoring = true;
+        if (s_value_guard.origin) {
+            lv_obj_add_state(sw, LV_STATE_CHECKED);
+        } else {
+            lv_obj_remove_state(sw, LV_STATE_CHECKED);
+        }
+        s_value_guard.restoring = false;
+        s_value_guard.pressed = false;
+        return;
+    }
+    lv_event_cb_t cb = event_user_cb(e);
+    s_value_guard.pressed = false;
+    if (cb != NULL) cb(e);
+}
+
+void ui_clickable_bind(lv_obj_t *obj, lv_event_cb_t cb)
+{
+    if (obj == NULL || cb == NULL) return;
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_EVENT_BUBBLE);
+    click_cb_box_t box = { .cb = cb };
+    lv_obj_add_event_cb(obj, clickable_dispatch, LV_EVENT_CLICKED, box.ptr);
 }
 
 static lv_obj_t *label_create(lv_obj_t *parent, const char *text,
@@ -98,7 +210,7 @@ lv_obj_t *ui_tile(lv_obj_t *parent, int32_t w, int32_t h, lv_event_cb_t cb)
     lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(obj, w, h);
     if (cb != NULL) {
-        lv_obj_add_event_cb(obj, cb, LV_EVENT_CLICKED, NULL);
+        ui_clickable_bind(obj, cb);
     }
     return obj;
 }
@@ -114,7 +226,7 @@ lv_obj_t *ui_row(lv_obj_t *parent, lv_event_cb_t cb)
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     if (cb != NULL) {
         lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(obj, cb, LV_EVENT_CLICKED, NULL);
+        ui_clickable_bind(obj, cb);
     } else {
         /* 非交互行不要抢按压，否则首页/覆盖页的拖拽收不到事件 */
         lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
@@ -132,7 +244,7 @@ lv_obj_t *ui_button(lv_obj_t *parent, const char *text, int32_t w, int32_t h,
     lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COLOR_ACCENT), 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
     if (cb != NULL) {
-        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+        ui_clickable_bind(btn, cb);
     }
 
     lv_obj_t *label = label_create(btn, text, ui_font_body(), UI_COLOR_TEXT);
@@ -153,7 +265,11 @@ lv_obj_t *ui_slider(lv_obj_t *parent, int32_t w, int32_t min, int32_t max,
     lv_slider_set_range(slider, min, max);
     lv_slider_set_value(slider, value, LV_ANIM_OFF);
     if (cb != NULL) {
-        lv_obj_add_event_cb(slider, cb, LV_EVENT_VALUE_CHANGED, NULL);
+        click_cb_box_t box = { .cb = cb };
+        lv_obj_add_event_cb(slider, slider_guard_pressed, LV_EVENT_PRESSED, NULL);
+        lv_obj_add_event_cb(slider, slider_guard_changed, LV_EVENT_VALUE_CHANGED,
+                            box.ptr);
+        lv_obj_add_event_cb(slider, value_guard_deleted, LV_EVENT_DELETE, NULL);
     }
     return slider;
 }
@@ -166,7 +282,11 @@ lv_obj_t *ui_switch(lv_obj_t *parent, bool checked, lv_event_cb_t cb)
         lv_obj_add_state(sw, LV_STATE_CHECKED);
     }
     if (cb != NULL) {
-        lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, NULL);
+        click_cb_box_t box = { .cb = cb };
+        lv_obj_add_event_cb(sw, switch_guard_pressed, LV_EVENT_PRESSED, NULL);
+        lv_obj_add_event_cb(sw, switch_guard_changed, LV_EVENT_VALUE_CHANGED,
+                            box.ptr);
+        lv_obj_add_event_cb(sw, value_guard_deleted, LV_EVENT_DELETE, NULL);
     }
     return sw;
 }
@@ -255,7 +375,7 @@ lv_obj_t *ui_menu_row(lv_obj_t *parent, const char *icon,
 
     if (on_click != NULL) {
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(row, on_click, LV_EVENT_CLICKED, NULL);
+        ui_clickable_bind(row, on_click);
     }
     return row;
 }
@@ -284,7 +404,7 @@ lv_obj_t *ui_config_row(lv_obj_t *parent, const char *title,
 
     if (on_click != NULL) {
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(row, on_click, LV_EVENT_CLICKED, NULL);
+        ui_clickable_bind(row, on_click);
     }
     return row;
 }
@@ -333,7 +453,7 @@ lv_obj_t *ui_toggle_row(lv_obj_t *parent, const char *title,
 
     if (on_click != NULL) {
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(row, on_click, LV_EVENT_CLICKED, NULL);
+        ui_clickable_bind(row, on_click);
     }
     return row;
 }
@@ -408,7 +528,7 @@ lv_obj_t *ui_list_row(lv_obj_t *parent, const char *left, const char *right,
 
     if (on_click != NULL) {
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(row, on_click, LV_EVENT_CLICKED, NULL);
+        ui_clickable_bind(row, on_click);
     }
     return row;
 }

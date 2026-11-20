@@ -10,6 +10,9 @@
 extern "C" {
 #endif
 
+/* 所有可点击对象的统一入口：内置拖动/滑动防误触。 */
+void ui_clickable_bind(lv_obj_t *obj, lv_event_cb_t cb);
+
 /* 单行文本：不换行，超宽由调用方选 marquee */
 lv_obj_t *ui_label(lv_obj_t *parent, const char *text, const lv_font_t *font,
                    uint32_t color);

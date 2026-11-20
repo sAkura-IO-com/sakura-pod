@@ -26,6 +26,8 @@ static const char *TAG = "ui_gesture";
 #define G_NAV_ANIM_MS    120
 #define G_VEL_SAMPLES    6
 #define G_WATCHDOG_MS    100
+#define G_CLICK_DEAD_ZONE_PX 10
+#define G_CLICK_SUPPRESS_MS  400
 #define G_DRAWER_MAX     2
 #define G_EDGE_MAX       6
 #define G_OPEN_TRIGGERS  3
@@ -76,6 +78,14 @@ static ui_drawer_t *s_drawer;
 static bool s_drawer_opening;
 static bool s_did_drag;
 static uint32_t s_drag_end_tick;
+static struct {
+    int32_t x0;
+    int32_t y0;
+    bool pressed;
+    bool moved;
+    bool vertical;
+    uint32_t end_tick;
+} s_click_guard;
 static bool s_anim_is_pager;
 static ui_drawer_t *s_anim_drawer;
 static bool s_anim_drawer_open;
@@ -754,6 +764,12 @@ void ui_gesture_force_finish(void)
         break;
     }
     s_drawer = NULL;
+    s_click_guard.pressed = false;
+    s_click_guard.moved = false;
+    s_click_guard.vertical = false;
+    s_click_guard.end_tick = 0;
+    s_did_drag = false;
+    s_drag_end_tick = 0;
 }
 
 static void watchdog_cb(lv_timer_t *t)
@@ -806,6 +822,8 @@ void ui_gesture_init(lv_obj_t *root)
     s_pager = NULL;
     s_drawer_opening = false;
     s_did_drag = false;
+    s_drag_end_tick = 0;
+    memset(&s_click_guard, 0, sizeof(s_click_guard));
     memset(s_drawers, 0, sizeof(s_drawers));
     memset(s_edges, 0, sizeof(s_edges));
     if (s_watchdog == NULL) {
@@ -989,9 +1007,88 @@ void ui_gesture_detach_edge_back(lv_obj_t *screen)
     }
 }
 
+static void click_guard_cb(lv_event_t *e)
+{
+    lv_indev_t *indev = lv_event_get_indev(e);
+    if (indev == NULL || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER) return;
+
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+    switch (lv_event_get_code(e)) {
+    case LV_EVENT_PRESSED:
+        s_click_guard.x0 = p.x;
+        s_click_guard.y0 = p.y;
+        s_click_guard.pressed = true;
+        s_click_guard.moved = false;
+        s_click_guard.vertical = false;
+        s_click_guard.end_tick = 0;
+        break;
+    case LV_EVENT_PRESSING: {
+        const int32_t dx = abs(p.x - s_click_guard.x0);
+        const int32_t dy = abs(p.y - s_click_guard.y0);
+        if (dx > G_CLICK_DEAD_ZONE_PX || dy > G_CLICK_DEAD_ZONE_PX) {
+            s_click_guard.moved = true;
+            s_click_guard.vertical = dy > dx;
+        }
+        break;
+    }
+    case LV_EVENT_RELEASED:
+    case LV_EVENT_PRESS_LOST:
+        s_click_guard.pressed = false;
+        s_click_guard.end_tick = lv_tick_get();
+        break;
+    default:
+        break;
+    }
+}
+
+void ui_gesture_attach_click_guard(lv_obj_t *obj)
+{
+    if (obj == NULL) return;
+    ui_gesture_bubble_events(obj);
+    lv_obj_add_event_cb(obj, click_guard_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(obj, click_guard_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(obj, click_guard_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(obj, click_guard_cb, LV_EVENT_PRESS_LOST, NULL);
+}
+
+bool ui_gesture_click_allowed_now(void)
+{
+    if (ui_gesture_did_drag()) return false;
+    if (!s_click_guard.moved) return true;
+    if (s_click_guard.pressed) return false;
+    if (s_click_guard.end_tick != 0 &&
+        lv_tick_elaps(s_click_guard.end_tick) < G_CLICK_SUPPRESS_MS) {
+        return false;
+    }
+    s_click_guard.moved = false;
+    s_click_guard.end_tick = 0;
+    return true;
+}
+
+bool ui_gesture_click_allowed(lv_event_t *e)
+{
+    lv_indev_t *indev = lv_event_get_indev(e);
+    if (indev == NULL || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER) {
+        return true;
+    }
+    return ui_gesture_click_allowed_now();
+}
+
 bool ui_gesture_is_active(void)
 {
     return s_phase != PH_IDLE;
+}
+
+bool ui_gesture_is_vertical_drag(void)
+{
+    return s_phase == PH_V;
+}
+
+bool ui_gesture_is_vertical_motion(void)
+{
+    return s_phase == PH_V ||
+           (s_click_guard.pressed && s_click_guard.moved && s_click_guard.vertical);
 }
 
 bool ui_gesture_did_drag(void)
