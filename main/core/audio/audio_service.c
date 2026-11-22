@@ -748,8 +748,8 @@ esp_err_t audio_service_init(uint8_t volume, bool boot_pending)
     portEXIT_CRITICAL(&s_guard);
     atomic_store(&s_boot_pending, boot_pending);
     s_status.sample_rate = 48000;
-    if (xTaskCreatePinnedToCore(control_task, "audio_ctrl", 6144, NULL, 5, &s_control, 0) != pdPASS) goto fail;
-    if (xTaskCreatePinnedToCore(renderer_task, "audio_out", 6144, NULL, 10, &s_renderer, 1) != pdPASS) goto fail;
+    if (xTaskCreatePinnedToCore(control_task, "audio_ctrl", 7168, NULL, 5, &s_control, 0) != pdPASS) goto fail;
+    if (xTaskCreatePinnedToCore(renderer_task, "audio_out", 7168, NULL, 10, &s_renderer, 0) != pdPASS) goto fail;
     atomic_store(&s_inited, true);
     xSemaphoreGive(s_init_lock);
     wake_renderer();

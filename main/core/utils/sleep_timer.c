@@ -13,7 +13,7 @@ static const char *TAG = "sleep_timer";
 
 /* 任务参数：Core1 低优先级后台任务。到点触发伪关机（内部会等待播放停止并关外设），放独立任务里不影响 LVGL/UI 线程… */
 #define SLEEP_CHECK_MS   500
-#define SLEEP_TASK_STACK 4096
+#define SLEEP_TASK_STACK 4608
 #define SLEEP_TASK_PRIO  4
 #define SLEEP_TASK_CORE  1
 

@@ -234,8 +234,11 @@ const ui_page_desc_t foo_page_desc = {
 - 蓝牙音频：A2DP Source + AVRCP 已实现（`core/net/bt_audio_profile.c`），
   系统音频经 `audio_service` 路由到有线 I2S/DAC 或蓝牙 PCM 桥接；
   媒体异步命令与蓝牙 PCM 写入/进度/清空都携带 `epoch`，不要退回旧接口。
-- 无线开启时内存策略：LVGL 对象全放 PSRAM、绘制缓冲固定 /16，保证内部 RAM
-  留下 ≥64KB 连续块给 WiFi/BT；代价是 UI 帧率低于纯本地场景（约 23fps vs 30fps）。
+- 无线开启时内存策略：LVGL 对象全放 PSRAM、绘制缓冲固定 /12，并为 WiFi/BT
+  和 I2S 保留足够内部连续 DMA；不要再上探 /10。
+- LVGL 任务固定 Core1；WiFi、BT 控制器/HOST、音频解码与渲染统一 Core0
+  （WiFi/BT 硬件互斥）。不要把 BT、`mp3_play` 或 `audio_out` 放回 Core1：
+  音频播放时解码/混音会持续抢占 LVGL，蓝牙滚动帧率从40+跌到20级。
 - 上电恢复无线开关在 `net_infra_restore_saved()`，必须发生在 UI 首帧之后。
 
 ## 定制输入键盘
@@ -272,6 +275,15 @@ const ui_page_desc_t foo_page_desc = {
 
 - PSRAM：LVGL 对象溢出、音频 PCM 环形、解码任务栈（64KB）、扫描缓冲、封面。
 - 内部 RAM：DMA 缓冲、I2S DMA、LVGL 绘制缓冲、实时任务栈。
+- **不要开启 `CONFIG_LV_ATTRIBUTE_FAST_MEM_USE_IRAM`**（全量约 38 KiB IRAM）。
+  若后续滚动明显退化，只对 1~2 个最热 blend 函数单独加 `IRAM_ATTR`，不要全局回退。
+- 大型非 DMA/非 ISR 应用缓存（封面缓存、播放窗口、扫描结果）优先用
+  `heap_caps_calloc(..., MALLOC_CAP_SPIRAM)`；静态名可用指针别名保持调用点不变。
+  **不要用 `EXT_RAM_BSS_ATTR`**：与当前 PSRAM XIP 链接布局冲突。
+- 以下必须留内部 RAM：`net_ctrl` 栈/命令与事件队列、BT profile 事件队列、
+  休眠 retention 表、音频 `s_pcm` 与 `s_receipts`、DMA 直读缓冲。
+- LVGL 绘制缓冲固定 `V_RES/12` 双缓冲（约 70 KiB），回退顺序 `/16 → /20`；
+  不要上探 `/10`：蓝牙开启时 DMA 连续块会不足，I2S 无法分配。
 - 大列表必须用 `ui_vlist`，不要为每条数据创建一个 `lv_obj`。
 - 扫描期标签缓冲/目录指针/文件名放 PSRAM，避免挤占 SDMMC DMA 所需的内部大块；
   发现 `allocate_dma_buf: not enough mem` 优先查这里。

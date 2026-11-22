@@ -83,3 +83,5 @@ logs/
 # Font master files (generate assets/fonts/ui-cjk.otf with
 # tools/make_font_subset.py); only the subset is committed.
 assets/fonts/src/
+.codeartsdoer/
+.resultverify/

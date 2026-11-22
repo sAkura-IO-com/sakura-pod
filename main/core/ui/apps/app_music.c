@@ -117,8 +117,10 @@ typedef struct {
 
 static SemaphoreHandle_t s_cover_sem;
 static SemaphoreHandle_t s_cover_lock;
-static cover_request_t s_cover_request;
-static cover_cache_entry_t s_cover_cache[COVER_CACHE_SIZE];
+static cover_request_t *s_cover_request_storage;
+static cover_cache_entry_t (*s_cover_cache_storage)[COVER_CACHE_SIZE];
+#define s_cover_request (*s_cover_request_storage)
+#define s_cover_cache (*s_cover_cache_storage)
 static uint64_t s_cover_cache_clock;
 static cover_frame_t *s_cover_pending_frame;
 static cover_frame_t *s_cover_active;
@@ -2106,6 +2108,13 @@ static void music_selftest_task(void *arg)
 
 lv_obj_t *music_root_create(lv_obj_t *parent)
 {
+    if (s_cover_request_storage == NULL) {
+        s_cover_request_storage = heap_caps_calloc(1, sizeof(*s_cover_request_storage),
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_cover_cache_storage = heap_caps_calloc(1, sizeof(*s_cover_cache_storage),
+                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        assert(s_cover_request_storage != NULL && s_cover_cache_storage != NULL);
+    }
     lv_obj_t *root = lv_obj_create(parent);
     s_root = root;
     lv_obj_set_size(root, UI_SCREEN_W, UI_SCREEN_H);

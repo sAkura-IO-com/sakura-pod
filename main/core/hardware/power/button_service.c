@@ -25,7 +25,7 @@ static const char *TAG = "button";
 #define BUTTON_DEBOUNCE_SAMPLES 3
 
 /* 轮询任务参数：栈 4KB（执行按键分发回调；深链已委托 deep_worker），Core0、优先级 4，不影响 Core1 音频 */
-#define BUTTON_TASK_STACK   (4 * 1024)
+#define BUTTON_TASK_STACK   (4 * 1024 + 512)
 #define BUTTON_TASK_PRIO    4
 #define BUTTON_TASK_CORE    0
 

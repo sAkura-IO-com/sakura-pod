@@ -71,9 +71,18 @@ static SemaphoreHandle_t shutdown_lock;
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 /* Only ctrl writes state; cached is the coherent cross-task copy. */
 static net_status_t state, cached;
-static net_wifi_ap_t wifi_aps[NET_SCAN_MAX];
+typedef struct {
+    net_bt_device_t scan[NET_SCAN_MAX];
+    net_bt_device_t working[NET_SCAN_MAX];
+    net_bt_device_t bonds[NET_SCAN_MAX];
+} net_bt_scan_store_t;
+static net_wifi_ap_t (*wifi_aps_storage)[NET_SCAN_MAX];
+static net_bt_scan_store_t *s_bt_scan_store;
+#define wifi_aps (*wifi_aps_storage)
+#define scan (s_bt_scan_store->scan)
+#define working (s_bt_scan_store->working)
+#define bonds (s_bt_scan_store->bonds)
 static int wifi_count;
-static net_bt_device_t scan[NET_SCAN_MAX], working[NET_SCAN_MAX], bonds[NET_SCAN_MAX];
 static int scan_count, work_count, bond_count;
 static bool inquiry, inquiry_done, inquiry_accept, event_overflow;
 static bool shutdown_requested, shutdown_attempted;
@@ -973,6 +982,16 @@ static void net_ctrl_task(void *arg)
 void net_infra_init(void)
 {
     if (initialized) return;
+    if (wifi_aps_storage == NULL) {
+        wifi_aps_storage = heap_caps_calloc(1, sizeof(*wifi_aps_storage),
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_bt_scan_store = heap_caps_calloc(1, sizeof(*s_bt_scan_store),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (wifi_aps_storage == NULL || s_bt_scan_store == NULL) {
+            ESP_LOGE(TAG, "scan cache allocation failed");
+            return;
+        }
+    }
     bt_audio_profile_register_sink();
     commands = xQueueCreateStatic(24, sizeof(command_msg_t), commands_storage, &commands_tcb);
     events = xQueueCreateStatic(32, sizeof(net_event_t), events_storage, &events_tcb);

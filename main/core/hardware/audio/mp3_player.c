@@ -17,7 +17,7 @@
 #define PLAYER_PCM_FRAMES 512
 #define PLAYER_TASK_STACK (64 * 1024)
 #define PLAYER_TASK_PRIO 9
-#define PLAYER_TASK_CORE 1
+#define PLAYER_TASK_CORE 0
 #define PLAYER_IO_MS 30
 
 static const char *TAG = "mp3_player";

@@ -8,6 +8,7 @@
 #include "core/player/shuffle_player.h"
 #include "core/storage/config_store.h"
 #include "core/storage/playlist.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -126,7 +127,8 @@ static bool              s_shuffle_inited = false; /* shuffle_player 缓存已�
 static QueueHandle_t s_queue = NULL;
 static TaskHandle_t s_task = NULL;
 static player_track_callback_t s_track_callback;
-static player_track_window_t s_track_window;
+static player_track_window_t *s_track_window_storage;
+#define s_track_window (*s_track_window_storage)
 static bool s_track_publishing;
 static bool s_track_stopping;
 static pod_audio_session_t s_session;
@@ -747,6 +749,11 @@ esp_err_t player_controller_init(void)
 {
     if (s_ready) {
         return ESP_OK;
+    }
+    if (s_track_window_storage == NULL) {
+        s_track_window_storage = heap_caps_calloc(1, sizeof(*s_track_window_storage),
+                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_track_window_storage == NULL) return ESP_ERR_NO_MEM;
     }
 
     /* 初始化播放列表读取（内存映射 pldata 分区） */

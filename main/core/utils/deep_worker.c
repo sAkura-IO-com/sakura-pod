@@ -11,8 +11,8 @@
 
 static const char *TAG = "deep_worker";
 
-/* ⚠ 栈 8KB（不能再加大） */
-#define DEEP_WORKER_TASK_STACK  (12 * 1024)
+/* ⚠ 栈 14KB（为深调用留足余量） */
+#define DEEP_WORKER_TASK_STACK  (14 * 1024)
 #define DEEP_WORKER_TASK_PRIO   6
 #define DEEP_WORKER_TASK_CORE   0
 
