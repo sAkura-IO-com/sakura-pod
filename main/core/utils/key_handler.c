@@ -23,10 +23,9 @@ static const char *TAG = "key_handler";
 #define VOL_STEP_SHORT      1
 #define VOL_STEP_LONG_DOWN  10
 
-/* 上键（电源键）长按阈值（ms）：与 S3 一致，息屏 900 / 亮屏 1200 否则可能来不及保存就被硬件断电
-   否则可能来不及保存就被硬件断电 */
-#define KEY_UP_LONG_PRESS_ON_MS   1200
-#define KEY_UP_LONG_PRESS_OFF_MS  900
+/* 上键（电源键）长按阈值（ms）：关机判定时间减半，仍保留去抖与开机保护。 */
+#define KEY_UP_LONG_PRESS_ON_MS   600
+#define KEY_UP_LONG_PRESS_OFF_MS  450
 
 /* 上键长按阈值随屏幕状态变化：由 button_service 在按下沿调用一次取定 */
 static uint32_t up_long_press_ms_provider(void)
@@ -119,7 +118,7 @@ static void on_button_event(button_event_t event, void *ctx)
 void key_handler_init(void)
 {
     button_service_register_cb(on_button_event, NULL);
-    /* 上键长按阈值随屏幕状态变化：息屏 900ms / 亮屏 1200ms */
+    /* 上键长按阈值随屏幕状态变化：息屏 450ms / 亮屏 600ms。 */
     button_service_set_up_long_press_provider(up_long_press_ms_provider);
     ESP_LOGI(TAG, "key handler ready: "
                   "screen on [UP=vol+1, DOWN=vol-1, DOWN long=vol-10, "

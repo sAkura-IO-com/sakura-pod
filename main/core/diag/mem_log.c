@@ -100,6 +100,7 @@ void mem_log_init(void)
         return;
     }
 
+    esp_log_level_set(TAG, ESP_LOG_INFO);
     s_t0_us = esp_timer_get_time();
     s_have_prev = false;
     mem_log_print("boot");

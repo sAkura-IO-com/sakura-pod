@@ -134,6 +134,7 @@ static void home_tick(void);
 
 static lv_obj_t *s_root;
 static lv_obj_t *s_page[4];
+static bool s_page_built[4];
 static lv_obj_t *s_home_bg;
 static lv_image_dsc_t s_home_bg_dsc;
 static uint16_t *s_home_bg_px;
@@ -1235,12 +1236,9 @@ static void music_refresh_songs(void)
     }
 }
 
-static lv_obj_t *list_page_create(lv_obj_t *parent, const char *title,
-                                  lv_obj_t **out_status, ui_vlist_t **out_v,
-                                  ui_vlist_bind_cb_t bind,
-                                  ui_vlist_click_cb_t click, bool compact)
+static lv_obj_t *music_page_create(void)
 {
-    lv_obj_t *page = lv_obj_create(parent);
+    lv_obj_t *page = lv_obj_create(s_root);
     lv_obj_set_size(page, UI_SCREEN_W, UI_SCREEN_H);
     lv_obj_set_style_bg_color(page, lv_color_hex(UI_COLOR_BG), 0);
     lv_obj_set_style_bg_opa(page, LV_OPA_COVER, 0);
@@ -1248,7 +1246,14 @@ static lv_obj_t *list_page_create(lv_obj_t *parent, const char *title,
     lv_obj_set_style_radius(page, 0, 0);
     lv_obj_set_style_pad_all(page, 0, 0);
     lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
+    return page;
+}
 
+static lv_obj_t *list_page_create(lv_obj_t *page, const char *title,
+                                  lv_obj_t **out_status, ui_vlist_t **out_v,
+                                  ui_vlist_bind_cb_t bind,
+                                  ui_vlist_click_cb_t click, bool compact)
+{
     ui_header_create(page, title);
 
     lv_obj_t *host = lv_obj_create(page);
@@ -1523,16 +1528,14 @@ static void build_song_overlays(lv_obj_t *page)
 
 static void build_folder_page(void)
 {
-    s_page[MUSIC_PAGE_FOLDERS] =
-        list_page_create(s_root, "文件夹", &s_dir_status, &s_dir_v,
-                         dir_bind, dir_click, false);
+    list_page_create(s_page[MUSIC_PAGE_FOLDERS], "文件夹", &s_dir_status,
+                     &s_dir_v, dir_bind, dir_click, false);
 }
 
 static void build_song_page(void)
 {
-    s_page[MUSIC_PAGE_SONGS] =
-        list_page_create(s_root, "音乐", &s_song_status, &s_song_v,
-                         song_bind, song_click, true);
+    list_page_create(s_page[MUSIC_PAGE_SONGS], "音乐", &s_song_status,
+                     &s_song_v, song_bind, song_click, true);
     s_song_header = lv_obj_get_child(s_page[MUSIC_PAGE_SONGS], 0);
     ui_header_set_title_font(s_song_header, ui_font_content_title());
     index_build(s_page[MUSIC_PAGE_SONGS]);
@@ -1592,16 +1595,7 @@ static void set_tick_cb(lv_timer_t *t)
 
 static void build_settings_page(void)
 {
-    lv_obj_t *page = lv_obj_create(s_root);
-    s_page[MUSIC_PAGE_SETTINGS] = page;
-    lv_obj_set_size(page, UI_SCREEN_W, UI_SCREEN_H);
-    lv_obj_set_style_bg_color(page, lv_color_hex(UI_COLOR_BG), 0);
-    lv_obj_set_style_bg_opa(page, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(page, 0, 0);
-    lv_obj_set_style_radius(page, 0, 0);
-    lv_obj_set_style_pad_all(page, 0, 0);
-    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
-
+    lv_obj_t *page = s_page[MUSIC_PAGE_SETTINGS];
     ui_header_create(page, "播放设置");
 
     lv_obj_t *list = lv_obj_create(page);
@@ -1674,9 +1668,31 @@ static void music_rescan(void)
 /* 页面切换 / 根容器                                                   */
 /* ------------------------------------------------------------------ */
 
+static void music_page_ensure(uint32_t page)
+{
+    if (page >= 4 || s_page_built[page]) return;
+    switch (page) {
+    case MUSIC_PAGE_FOLDERS:
+        build_folder_page();
+        break;
+    case MUSIC_PAGE_SONGS:
+        build_song_page();
+        break;
+    case MUSIC_PAGE_SETTINGS:
+        build_settings_page();
+        break;
+    default:
+        return;
+    }
+    s_page_built[page] = true;
+    /* 页面是懒加载的，创建时 pager 的递归冒泡绑定已经完成，必须给新子树补绑。 */
+    ui_gesture_bubble_events(s_page[page]);
+}
+
 static void page_changed(uint32_t page, void *ctx)
 {
     (void)ctx;
+    music_page_ensure(page);
     const uint32_t prev = s_page_idx;
     if (prev == MUSIC_PAGE_HOME && page != MUSIC_PAGE_HOME) {
         home_set_marquee(false);
@@ -2131,19 +2147,17 @@ lv_obj_t *music_root_create(lv_obj_t *parent)
     lv_obj_set_flex_align(root, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_START);
 
-    build_folder_page();
-    build_song_page();
+    for (int i = 0; i < 4; i++) {
+        s_page[i] = music_page_create();
+    }
+    home_build(s_page[MUSIC_PAGE_HOME]);
+    s_page_built[MUSIC_PAGE_HOME] = true;
 
-    lv_obj_t *home = lv_obj_create(root);
-    s_page[MUSIC_PAGE_HOME] = home;
-    lv_obj_set_size(home, UI_SCREEN_W, UI_SCREEN_H);
-    lv_obj_set_style_border_width(home, 0, 0);
-    lv_obj_set_style_radius(home, 0, 0);
-    lv_obj_set_style_pad_all(home, 0, 0);
-    lv_obj_remove_flag(home, LV_OBJ_FLAG_SCROLLABLE);
-    home_build(home);
-
-    build_settings_page();
+#if MUSIC_UI_SELFTEST
+    music_page_ensure(MUSIC_PAGE_FOLDERS);
+    music_page_ensure(MUSIC_PAGE_SONGS);
+    music_page_ensure(MUSIC_PAGE_SETTINGS);
+#endif
 
     for (int i = 0; i < 4; i++) {
         if (s_page[i] != NULL) {
@@ -2153,7 +2167,6 @@ lv_obj_t *music_root_create(lv_obj_t *parent)
 
     s_m.cover_song = UINT32_MAX;
     cover_task_ensure();
-    music_boot_start();
 
     ui_gesture_attach_pager(root, UI_SCREEN_W, 4);
     ui_gesture_pager_set_instant(true);
@@ -2191,4 +2204,9 @@ void music_root_go_home(void)
 {
     if (s_root == NULL) return;
     ui_gesture_pager_scroll_to(MUSIC_PAGE_HOME, false);
+}
+
+void music_library_start(void)
+{
+    music_boot_start();
 }

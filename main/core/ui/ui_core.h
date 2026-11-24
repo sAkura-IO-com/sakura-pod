@@ -8,8 +8,7 @@
 extern "C" {
 #endif
 
-/* 在 LVGL 锁内调用：装配根屏、导航、三页壳与首页。
- * 前置：ui_font_init() 与 ui_theme_init(disp) 已完成。 */
+/* 在 LVGL 锁内调用：装配根屏、导航、音乐首页与懒加载子页。 */
 void ui_init(void);
 
 #ifdef __cplusplus

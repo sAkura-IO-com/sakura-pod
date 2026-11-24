@@ -13,10 +13,12 @@
 #include "core/hardware/rtc.h"
 #include "core/hardware/touch.h"
 #include "core/net/net_infra.h"
+#include "core/storage/assets.h"
 #include "core/storage/config_store.h"
 #include "core/ui/lvgl_mem.h"
 #include "core/ui/lvgl_port.h"
 #include "core/ui/ui.h"
+#include "core/ui/apps/app_music.h"
 #include "core/utils/deep_worker.h"
 #include "core/utils/key_handler.h"
 #include "core/utils/power_service.h"
@@ -26,6 +28,15 @@
 #endif
 
 static const char *TAG = "main";
+static esp_lcd_panel_handle_t s_boot_panel;
+
+static void display_boot_task(void *arg)
+{
+    TaskHandle_t caller = (TaskHandle_t)arg;
+    s_boot_panel = display_init();
+    xTaskNotifyGive(caller);
+    vTaskDelete(NULL);
+}
 
 #if CONFIG_POD_POWER_SELFTEST
 static void power_selftest_task(void *arg)
@@ -66,38 +77,54 @@ extern "C" void app_main(void)
 {
     mem_log_init();
 
-    /* 0. 无线基础设施先于 LVGL 建好（NVS/netif/控制任务）；WiFi/BT 默认
-          关闭，控制中心开关按需初始化，关闭时回收内部 RAM（见 net_infra.c） */
-    net_infra_init();
-    mem_log_mark("net_infra");
+    /* AMOLED 的上电/复位等待与配置、deep worker、LVGL 初始化重叠。 */
+    const TaskHandle_t caller = xTaskGetCurrentTaskHandle();
+    const BaseType_t display_async =
+        xTaskCreatePinnedToCore(display_boot_task, "display_boot", 8192,
+                                (void *)caller, 5, NULL, 0) == pdPASS;
+    if (!display_async) {
+        s_boot_panel = display_init();
+    }
+    /* 分区 mmap 与屏幕上电等待重叠，后续字体回退直接复用结果。 */
+    assets_init();
 
-    /* 0.1 配置存储：音量/亮度/布局等；音频与 UI 都依赖它 */
     config_store_init();
     mem_log_mark("config_store");
-
-    /* 0.2 深路径执行器：息屏/亮屏/关机等深调用链必须在内部大栈任务里跑。
-           必须在内部 RAM 碎片化前创建。 */
     deep_worker_init();
     mem_log_mark("deep_worker");
 
-    /* 1. 先初始化 LVGL 端口（创建 s_disp 实例，供 display_init 注册 DMA 回调上下文） */
     lvgl_port_init();
-
-    /* 2. 初始化 QSPI AMOLED 面板（此时亮度为 0，全黑防闪屏） */
-    esp_lcd_panel_handle_t panel = display_init();
+    if (display_async) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    }
     mem_log_mark("display");
-
-    /* 3. 绑定面板句柄并启动 LVGL 守护任务 */
-    lvgl_port_start(panel);
+    lvgl_port_start(s_boot_panel);
     mem_log_mark("lvgl_task");
 
-    /* 3.1 电源服务：CPU 调频 + 自动息屏 + 触摸活动统计 */
+    /* 早期首屏直接使用真实音乐首页；曲库、SD 和无线在画面点亮后继续初始化。 */
+    if (lvgl_port_lock(0)) {
+        lvgl_mem_set_internal_prefer(false);
+        ui_font_init();
+        ui_font_init_fallback();
+        mem_log_mark("ui_font_fallback");
+        ui_theme_init(lv_display_get_default());
+        ui_init();
+        lv_refr_now(NULL);
+        ESP_ERROR_CHECK(display_set_brightness(config_store_get_brightness()));
+        lvgl_port_unlock();
+    }
+    mem_log_mark("first_frame");
+    esp_log_level_set("*", ESP_LOG_INFO);
+
+    /* 先建无线基础设施（不启射频），确保随后启用的按键关机不会漏掉无线电拆除。 */
+    net_infra_init();
+    mem_log_mark("net_infra");
+
     power_service_init();
     mem_log_mark("power_service");
     pod_audio_init();
     mem_log_mark("pod_audio");
 
-    /* 3.2 睡眠定时器（默认关闭，按 config_store 的 sleep_auto 决定是否开机自启） */
     sleep_timer_init();
     const uint32_t boot_sleep_min = sleep_timer_boot_autostart_min();
     if (boot_sleep_min > 0) {
@@ -111,12 +138,11 @@ extern "C" void app_main(void)
                             NULL, 0);
 #endif
 
-    /* 4. 触摸：异步初始化（含 400ms 复位），就绪后由回调接入 LVGL */
     touch_init();
     touch_register_ready_cb(on_touch_ready, NULL);
     mem_log_mark("touch_task");
 
-    /* 4.1 TF 卡：4-bit SDMMC 挂载（无卡只打日志，不阻断开机） */
+    /* 首屏已点亮，但无线尚未启动：此时挂载 SD，避免与协议栈争抢 DMA 连续块。 */
     pod_fs_init();
     mem_log_mark("pod_fs");
 
@@ -124,33 +150,10 @@ extern "C" void app_main(void)
     font_charset_dump();
 #endif
 
-    /* 5. 在持有 LVGL 锁的情况下装配 UI、立即刷新并点亮屏幕 */
-    if (lvgl_port_lock(0)) {
-        /* 上次无线为开：LVGL 对象全放 PSRAM，给 WiFi/BT 留内部连续块 */
-        /* WiFi/BT 需要内部 RAM 的 64KB 连续块：LVGL 对象统一放 PSRAM，
-           保留内部堆给协议栈；绘制缓冲 /16 进一步留出连续空间。 */
-        lvgl_mem_set_internal_prefer(false);
+    music_library_start();
+    mem_log_mark("music_boot");
 
-        /* TinyTTF 字体对象在 LVGL 锁内创建（内部走 lv_malloc） */
-        ui_font_init();
-        mem_log_mark("ui_font");
-
-        ui_theme_init(lv_display_get_default());
-        ui_init();
-        mem_log_mark("ui_init");
-
-        /* 强制同步刷出首帧，确保面板 GRAM 已有画面数据 */
-        lv_refr_now(NULL);
-
-        /* 恢复用户亮度（0~255），防止白屏闪烁且保证 SPI 总线互斥 */
-        ESP_ERROR_CHECK(display_set_brightness(config_store_get_brightness()));
-
-        lvgl_port_unlock();
-    }
-
-    mem_log_mark("first_frame");
-
-    /* 5.0 恢复上次的 WiFi/BT 开关状态（异步；UI 首帧之后才启动协议栈） */
+    /* 射频在首屏和 SD 挂载之后恢复，避免与 UI 构建及 DMA 初始化争抢内存。 */
     net_infra_restore_saved();
 #if CONFIG_POD_AUDIO_SELFTEST
     audio_selftest_start();

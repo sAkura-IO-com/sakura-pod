@@ -56,6 +56,8 @@ struct ui_drawer {
     lv_obj_t *open_obj[G_OPEN_TRIGGERS];
     uint8_t open_obj_count;
     int32_t closed_y;
+    void (*ensure)(void *ctx);
+    void *ensure_ctx;
 };
 
 typedef struct {
@@ -370,6 +372,10 @@ static bool establish_v(ui_drawer_t *d, bool opening, const lv_point_t *p)
 {
     if (d == NULL) {
         return false;
+    }
+    if (d->ensure != NULL) {
+        d->ensure(d->ensure_ctx);
+        d->ensure = NULL;
     }
     s_phase = PH_V;
     s_did_drag = true;
@@ -901,6 +907,14 @@ ui_drawer_t *ui_gesture_drawer_create(lv_obj_t *screen, lv_obj_t *panel,
     return NULL;
 }
 
+void ui_gesture_drawer_set_ensure(ui_drawer_t *d, void (*ensure)(void *ctx),
+                                  void *ctx)
+{
+    if (d == NULL || !d->valid || ensure == NULL) return;
+    d->ensure = ensure;
+    d->ensure_ctx = ctx;
+}
+
 void ui_gesture_drawer_bind_open(ui_drawer_t *d, lv_obj_t *obj)
 {
     if (d == NULL || obj == NULL || !d->valid) return;
@@ -926,6 +940,10 @@ void ui_gesture_drawer_show(ui_drawer_t *d)
 {
     if (d == NULL || !d->valid || s_phase != PH_IDLE) return;
     if (lv_screen_active() != s_main_screen) return;
+    if (d->ensure != NULL) {
+        d->ensure(d->ensure_ctx);
+        d->ensure = NULL;
+    }
 
     lv_anim_del(d->panel, drawer_anim_exec);
     lv_obj_set_parent(d->panel, s_main_screen);

@@ -35,7 +35,19 @@ static lv_obj_t *home_pager_create(lv_obj_t *screen)
     return music_root_create(screen);
 }
 
-/* 创建一个覆盖页：独立 screen + 全屏黑面板 + 内容 + 抽屉注册 */
+static void ensure_control_center(void *ctx)
+{
+    page_control_center_ensure((lv_obj_t *)ctx);
+    ui_gesture_bubble_events((lv_obj_t *)ctx);
+}
+
+static void ensure_app_list(void *ctx)
+{
+    page_app_list_ensure((lv_obj_t *)ctx);
+    ui_gesture_bubble_events((lv_obj_t *)ctx);
+}
+
+/* 创建一个覆盖页：独立 screen + 全屏黑面板；内容首次展开时构建。 */
 static ui_drawer_t *overlay_create(int32_t closed_y, bool is_control_center)
 {
     lv_obj_t *scr = lv_obj_create(NULL);
@@ -54,14 +66,12 @@ static ui_drawer_t *overlay_create(int32_t closed_y, bool is_control_center)
     lv_obj_set_style_pad_all(panel, 0, 0);
     lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    if (is_control_center) {
-        page_control_center_ensure(panel);
-    } else {
-        page_app_list_ensure(panel);
-    }
-
     ui_drawer_t *d = ui_gesture_drawer_create(scr, panel, closed_y);
     if (d != NULL) {
+        ui_gesture_drawer_set_ensure(d,
+                                     is_control_center ? ensure_control_center
+                                                       : ensure_app_list,
+                                     panel);
         /* 面板内所有子控件的按压冒泡到 panel，反向拖动即可关闭 */
         ui_gesture_bubble_events(panel);
         ui_gesture_drawer_bind_open(d, s_pager);

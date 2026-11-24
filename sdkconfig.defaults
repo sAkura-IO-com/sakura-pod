@@ -4,9 +4,18 @@
 # default:
 CONFIG_IDF_TARGET="esp32s31"
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+# 首帧前默认只输出 WARN/ERROR，mem_log 仍单独保留 INFO；首帧后恢复 INFO。
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
+# 与上游启动档对齐：bootloader 不输出日志，仅冷上电跳过镜像校验；
+# 软复位仍校验镜像，本项目未启用 Secure Boot。
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
+CONFIG_BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON=y
 # flash 实际 16MB（启动日志实测），默认 2MB 配置会限制映射窗口；
 # 自定义分区表 factory 4MB（WiFi+BT+LVGL 固件 ~1.5MB，留足 app 空间）
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 # ==================== PSRAM + XIP（搬自上游 d7d6fb0，帧率核心优化） ====================
 # 模组为 16MB Octal PSRAM（S31 FakePodNano Pro V1，与上游同硬件）。

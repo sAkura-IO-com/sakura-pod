@@ -132,17 +132,14 @@ bool lvgl_port_notify_flush_ready(esp_lcd_panel_io_handle_t panel_io,
                                   esp_lcd_panel_io_event_data_t *edata,
                                   void *user_ctx)
 {
-    lv_display_t *disp = (lv_display_t *)user_ctx;
+    (void)panel_io;
+    (void)edata;
+    (void)user_ctx;
+    lv_display_t *disp = lv_display_get_default();
     if (disp != NULL) {
         lv_display_flush_ready(disp);
     }
     return false;
-}
-
-/* 2. 供 display_init() 获取上下文指针 */
-void *lvgl_port_get_flush_ctx(void)
-{
-    return (void *)s_disp;
 }
 
 /* 3. CO5300 QSPI 硬件窗口偶数对齐回调（防止局部刷新坐标奇数导致偏移/花屏） */

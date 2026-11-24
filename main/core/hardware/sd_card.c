@@ -1,7 +1,6 @@
 #include "core/hardware/sd_card.h"
 #include "core/hardware/board_pins.h"
 
-#include <dirent.h>
 #include <stdio.h>
 
 #include "driver/gpio.h"
@@ -28,23 +27,6 @@ static bool s_mounted = false;
 /* 挂载得到的卡句柄（卸载时传给 esp_vfs_fat_sdcard_unmount） */
 static sdmmc_card_t *s_card = NULL;
 static void *s_dma_bounce = NULL;
-
-/* 列出目录内容（最多 20 项），用于验证挂载后可读 */
-static void sd_card_list_dir(const char *path)
-{
-    DIR *dir = opendir(path);
-    if (dir == NULL) {
-        ESP_LOGW(TAG, "opendir %s failed", path);
-        return;
-    }
-    struct dirent *entry;
-    int count = 0;
-    while ((entry = readdir(dir)) != NULL && count < 20) {
-        ESP_LOGI(TAG, "  %s", entry->d_name);
-        count++;
-    }
-    closedir(dir);
-}
 
 esp_err_t sd_card_init(void)
 {
@@ -93,13 +75,8 @@ esp_err_t sd_card_init(void)
     s_card = card;
     s_dma_bounce = bounce;
 
-    sdmmc_card_print_info(stdout, card);
-
-    /* 列出根目录，验证可读 */
-    ESP_LOGI(TAG, "SD card mounted at %s, listing root:", SD_MOUNT_POINT);
-    sd_card_list_dir(SD_MOUNT_POINT);
-
     s_mounted = true;
+    ESP_LOGI(TAG, "SD card mounted at %s", SD_MOUNT_POINT);
     return ESP_OK;
 }
 

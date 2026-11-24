@@ -32,12 +32,27 @@ static lv_font_t *s_content_ttf_20;
 static lv_font_t s_content_baked;
 static lv_font_t s_content_baked_20;
 static bool s_has_baked;
+static bool s_fallback_inited;
 
 void ui_font_init(void)
 {
-    if (s_content_ttf != NULL || s_has_baked) {
+    if (s_has_baked) {
         return;
     }
+    memcpy(&s_content_baked, &font_ui_content_24, sizeof(lv_font_t));
+    s_content_baked.fallback = (lv_font_t *)&lv_font_montserrat_24;
+    memcpy(&s_content_baked_20, &font_ui_content_20, sizeof(lv_font_t));
+    s_content_baked_20.fallback = (lv_font_t *)&lv_font_montserrat_20;
+    s_has_baked = true;
+    ESP_LOGI(TAG, "bitmap fonts ready: 160/32/24/20px + content 24/20px");
+}
+
+void ui_font_init_fallback(void)
+{
+    if (s_fallback_inited) {
+        return;
+    }
+    s_fallback_inited = true;
     if (assets_init() != ESP_OK) {
         ESP_LOGW(TAG, "assets partition unavailable, rare-glyph fallback off");
     } else {
@@ -71,21 +86,13 @@ void ui_font_init(void)
         }
     }
 
-    /* 曲库常用字符集（tools/gen_content_font.sh 生成）：2160 字，24px/2bpp。
-       拷到 RAM 后挂 fallback（const 字体数据不能原地改）。 */
-    memcpy(&s_content_baked, &font_ui_content_24, sizeof(lv_font_t));
     s_content_baked.fallback = (s_content_ttf != NULL)
                                    ? s_content_ttf
                                    : (lv_font_t *)&lv_font_montserrat_24;
-
-    memcpy(&s_content_baked_20, &font_ui_content_20, sizeof(lv_font_t));
     s_content_baked_20.fallback = (s_content_ttf_20 != NULL)
                                       ? s_content_ttf_20
                                       : (lv_font_t *)&lv_font_montserrat_20;
-    s_has_baked = true;
-
-    ESP_LOGI(TAG, "bitmap fonts ready: 160/32/24/20px + content 24/20px "
-                  "(baked playlist charset, ttf fallback=%s)",
+    ESP_LOGI(TAG, "rare-glyph fallback ready=%s",
              s_content_ttf != NULL ? "yes" : "no");
 }
 

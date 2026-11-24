@@ -14,8 +14,8 @@ static const char *TAG = "button";
 /* ESP32-S31 / FakePodNano Pro V1：下方独立按键（下键） */
 #define BUTTON_DOWN_PIN       BOARD_BUTTON_DOWN
 
-/* 上键长按默认阈值（ms）：实际由 key_handler 注册的 provider 按屏幕状态给亮屏 1200 / 息屏 900… */
-#define BUTTON_UP_LONG_PRESS_MS    1200
+/* 上键长按默认阈值（ms）：实际由 key_handler 注册的 provider 按屏幕状态给亮屏 600 / 息屏 450。 */
+#define BUTTON_UP_LONG_PRESS_MS    600
 /* 下键长按阈值（ms）：亮屏=音量-10、息屏=上一曲，600ms 响应较快 */
 #define BUTTON_DOWN_LONG_PRESS_MS  600
 

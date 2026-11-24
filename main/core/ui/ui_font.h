@@ -15,6 +15,7 @@ extern "C" {
 #endif
 
 void ui_font_init(void);
+void ui_font_init_fallback(void);
 
 lv_font_t *ui_font_display(void);   /* 112px：表盘时间 */
 lv_font_t *ui_font_title(void);     /* 32px：页面标题/瓷砖主文字 */

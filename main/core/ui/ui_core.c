@@ -101,6 +101,7 @@ static void bench_start_cb(lv_timer_t *timer)
 void ui_init(void)
 {
     lv_obj_t *screen = lv_screen_active();
+    lv_obj_clean(screen);
     lv_obj_remove_style_all(screen);
     lv_obj_add_style(screen, ui_style_screen(), 0);
     lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);

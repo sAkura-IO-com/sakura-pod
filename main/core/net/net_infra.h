@@ -84,6 +84,9 @@ esp_err_t net_infra_bt_forget(const uint8_t bda[6]);
  * callback resources; caller must not power down/unmount as if successful.
  * A timeout does not cancel teardown; call again to obtain/retry completion. */
 esp_err_t net_infra_shutdown(uint32_t timeout_ms);
+/* 非阻塞发起拆除，随后可与其他停机步骤并行，最后调用 wait。 */
+esp_err_t net_infra_shutdown_begin(void);
+esp_err_t net_infra_shutdown_wait(uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

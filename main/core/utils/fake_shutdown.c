@@ -26,8 +26,9 @@ static const char *TAG = "fake_shutdown";
 /* S31 关机流程（AXP2101 软关机，替代 S3 的 deepsleep 伪关机）
    ⚠ 顺序不能反 */
 
-/* 写 0x10 后等断电的时间（ms）：PMU 正常会在几十 ms 内掉电… */
+#define FS_UI_MIN_MS           250
 #define FS_POWER_OFF_WAIT_MS  2500
+#define FS_NET_WAIT_MS        5000
 
 /* 关机流程互斥标志：长按电源键 / 睡眠定时器 / 低电策略可能同时触发，只允许一条流程执行（重复卸载 SD、重复写 NVS 都会出问题） */
 static volatile bool s_shutting_down = false;
@@ -107,7 +108,17 @@ static void fake_shutdown_run(void *arg)
         return;
     }
 
-    /* 4. Gate every stream, notify all sessions, and wait for their producers.
+    /* 4. 无线电拆除与音频停止并行，避免蓝牙断开等待叠加到关机末尾。 */
+    const int64_t net_started_us = esp_timer_get_time();
+    esp_err_t net_err = net_infra_shutdown_begin();
+    if (net_err != ESP_OK) {
+        ESP_LOGE(TAG, "shutdown radio start failed: %s", esp_err_to_name(net_err));
+        fake_shutdown_ui_show("关机失败\n请长按电源键重试");
+        s_shutting_down = false;
+        return;
+    }
+
+    /* Gate every stream, notify all sessions, and wait for their producers.
      * Callbacks must not synchronously wait on this deep_worker to save config. */
     esp_err_t audio_err = pod_audio_shutdown(5000);
     /* Also join a music decoder that was opening/reading before it owned a stream. */
@@ -120,7 +131,11 @@ static void fake_shutdown_run(void *arg)
         s_shutting_down = false;
         return;
     }
-    esp_err_t net_err = net_infra_shutdown(5000);
+    const int64_t net_elapsed_ms = (esp_timer_get_time() - net_started_us) / 1000;
+    const uint32_t net_wait_ms = net_elapsed_ms >= FS_NET_WAIT_MS
+                                     ? 1
+                                     : (uint32_t)(FS_NET_WAIT_MS - net_elapsed_ms);
+    net_err = net_infra_shutdown_wait(net_wait_ms);
     if (net_err != ESP_OK) {
         ESP_LOGE(TAG, "shutdown radio failed (%s); audio remains closed, SD kept mounted",
                  esp_err_to_name(net_err));
@@ -143,15 +158,16 @@ static void fake_shutdown_run(void *arg)
     }
     s_sd_unmounted = true;
 
-    /* 7. 补足提示最少可见时长（旧版行为）：保存快时也让用户看清；
-       同时给 PMU IRQ/电池任务留出完成 I²C 事务的时间，降低关机写竞争。 */
+    /* 7. 提示至少可见 250ms；前面的保存/停止/卸载通常已覆盖大部分时间。 */
     int64_t shown_ms = (esp_timer_get_time() - t_shown_us) / 1000;
-    if (shown_ms < 500) {
-        vTaskDelay(pdMS_TO_TICKS(500 - shown_ms));
+    if (shown_ms < FS_UI_MIN_MS) {
+        vTaskDelay(pdMS_TO_TICKS(FS_UI_MIN_MS - shown_ms));
     }
 
     /* 8. 发送 PMU 软关机命令：0x10[0]=1，PMU 关掉除 RTCLDO 外所有电源
        ⚠ 此时不能再调用 touch_power_off/删 I2C 总线——PMU 还在 I²C0 上 */
+    ESP_LOGI(TAG, "shutdown: quiesced in %ld ms; sending PMU power-off",
+             (long)((esp_timer_get_time() - t_shown_us) / 1000));
     ESP_LOGW(TAG, "shutdown: sending PMU power-off (0x10[0]=1)");
     esp_err_t err = axp2101_power_off();
     if (err != ESP_OK) {
@@ -164,7 +180,7 @@ static void fake_shutdown_run(void *arg)
              esp_err_to_name(err));
 
     lvgl_port_resume();
-    fake_shutdown_ui_show("关机失败，音频已关闭\n请长按电源键 4 秒");
+    fake_shutdown_ui_show("关机失败，音频已关闭\n请重按电源键");
 
     /* 允许用户再次长按重试（例如拔掉 USB 后再试一次） */
     s_shutting_down = false;

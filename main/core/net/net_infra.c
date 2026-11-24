@@ -1137,7 +1137,7 @@ bool net_infra_bt_bond_get(int idx, net_bt_device_t *out)
     return ok;
 }
 
-esp_err_t net_infra_shutdown(uint32_t timeout_ms)
+esp_err_t net_infra_shutdown_begin(void)
 {
     if (!initialized) return ESP_OK;
     if (xTaskGetCurrentTaskHandle() == ctrl_task) return ESP_ERR_INVALID_STATE;
@@ -1147,20 +1147,40 @@ esp_err_t net_infra_shutdown(uint32_t timeout_ms)
     bool first = !shutdown_requested;
     esp_err_t result = shutdown_result;
     portEXIT_CRITICAL(&mux);
-    if (done && result == ESP_OK) { xSemaphoreGive(shutdown_lock); return ESP_OK; }
+    if (done && result == ESP_OK) {
+        xSemaphoreGive(shutdown_lock);
+        return ESP_OK;
+    }
     if (first || done) {
         xEventGroupClearBits(shutdown_event, SHUTDOWN_DONE);
         portENTER_CRITICAL(&mux);
         shutdown_requested = true;
         shutdown_attempted = false;
         portEXIT_CRITICAL(&mux);
-        net_status_t st; net_infra_get_status(&st);
+        net_status_t st;
+        net_infra_get_status(&st);
         if (st.bt_connected) audio_service_interrupt();
     }
-    EventBits_t bits = xEventGroupWaitBits(shutdown_event, SHUTDOWN_DONE, pdFALSE, pdTRUE, pdMS_TO_TICKS(timeout_ms));
+    xSemaphoreGive(shutdown_lock);
+    return ESP_OK;
+}
+
+esp_err_t net_infra_shutdown_wait(uint32_t timeout_ms)
+{
+    if (!initialized) return ESP_OK;
+    if (xTaskGetCurrentTaskHandle() == ctrl_task) return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(shutdown_lock, 0) != pdTRUE) return ESP_ERR_INVALID_STATE;
+    EventBits_t bits = xEventGroupWaitBits(shutdown_event, SHUTDOWN_DONE, pdFALSE,
+                                           pdTRUE, pdMS_TO_TICKS(timeout_ms));
     portENTER_CRITICAL(&mux);
-    result = shutdown_result;
+    esp_err_t result = shutdown_result;
     portEXIT_CRITICAL(&mux);
     xSemaphoreGive(shutdown_lock);
     return (bits & SHUTDOWN_DONE) ? result : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t net_infra_shutdown(uint32_t timeout_ms)
+{
+    esp_err_t err = net_infra_shutdown_begin();
+    return err == ESP_OK ? net_infra_shutdown_wait(timeout_ms) : err;
 }

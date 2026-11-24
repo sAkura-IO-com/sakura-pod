@@ -54,6 +54,10 @@ void ui_gesture_pager_set_page_cb(void (*cb)(uint32_t page, void *ctx),
 ui_drawer_t *ui_gesture_drawer_create(lv_obj_t *screen, lv_obj_t *panel,
                                       int32_t closed_y);
 
+/** 首次展开前构建抽屉内容（LVGL 锁内）。 */
+void ui_gesture_drawer_set_ensure(ui_drawer_t *d, void (*ensure)(void *ctx),
+                                  void *ctx);
+
 /** 绑定“打开”触发区（主屏上的对象，例如首页 pager / 状态栏） */
 void ui_gesture_drawer_bind_open(ui_drawer_t *d, lv_obj_t *obj);
 
