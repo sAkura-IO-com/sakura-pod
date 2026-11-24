@@ -44,6 +44,7 @@ static atomic_bool s_screen_off;
 static atomic_bool s_audio_active;
 static SemaphoreHandle_t s_mux = NULL;
 static SemaphoreHandle_t s_pm_mux;
+static int s_configured_mhz;
 
 /* 最近一次用户活动时刻（esp_timer，us）：按键/触摸时刷新；守护任务读取… */
 static volatile int64_t s_last_activity_us = 0;
@@ -60,12 +61,17 @@ static esp_err_t power_service_set_cpu_freq(int mhz)
 {
     xSemaphoreTake(s_pm_mux, portMAX_DELAY);
     if (mhz == PM_CPU_FREQ_OFF_MHZ) mhz = screen_off_frequency();
+    if (s_configured_mhz == mhz) {
+        xSemaphoreGive(s_pm_mux);
+        return ESP_OK;
+    }
     const esp_pm_config_t pm_cfg = {
         .max_freq_mhz = mhz,
         .min_freq_mhz = mhz,
         .light_sleep_enable = false,
     };
     esp_err_t result = esp_pm_configure(&pm_cfg);
+    if (result == ESP_OK) s_configured_mhz = mhz;
     xSemaphoreGive(s_pm_mux);
     return result;
 }

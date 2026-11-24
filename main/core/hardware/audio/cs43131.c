@@ -377,6 +377,7 @@ esp_err_t cs43131_set_sample_rate(uint32_t sample_rate)
         s_cur_rate = sample_rate;
         return ESP_ERR_NOT_FOUND;
     }
+    if (s_cur_rate == sample_rate) return ESP_OK;
 
     /* 只改 ASP 采样率，不切换 MCLK（始终 24.576MHz 直通），避免切换失响应 */
     if (s_reg_lock) xSemaphoreTake(s_reg_lock, portMAX_DELAY);

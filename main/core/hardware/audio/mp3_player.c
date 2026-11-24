@@ -8,6 +8,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "core/api/pod_audio.h"
 #include "core/audio_decoders/audio_decoder.h"
@@ -30,6 +31,8 @@ static char s_path[PLAYER_PATH_MAX];
 static pod_audio_session_t s_session;
 static uint32_t s_generation, s_start_position, s_start_epoch;
 static TaskHandle_t s_task;
+static StaticSemaphore_t s_task_lock_storage;
+static SemaphoreHandle_t s_task_lock;
 static mp3_player_stopped_cb_t s_stopped_cb;
 
 static bool supported_rate(uint32_t rate)
@@ -150,7 +153,7 @@ static void player_task(void *arg)
          * retain both its FIFO and the producer's not-yet-accepted PCM suffix. */
         if (atomic_load(&s_paused) || status.interrupted ||
             (status.paused && !system.boot_pending)) {
-            vTaskDelay(pdMS_TO_TICKS(PLAYER_IO_MS));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(PLAYER_IO_MS));
             continue;
         }
         if (eof) {
@@ -214,8 +217,10 @@ cleanup:
     mp3_player_stopped_cb_t cb = s_stopped_cb;
     if (cb) cb(reason, generation);
     ESP_LOGI(TAG, "player task exit (reason=%d, generation=%u)", reason, (unsigned)generation);
+    if (s_task_lock != NULL) xSemaphoreTake(s_task_lock, portMAX_DELAY);
     s_task = NULL;
     atomic_store(&s_running, false); /* final shared access before deleting this task */
+    if (s_task_lock != NULL) xSemaphoreGive(s_task_lock);
     vTaskDelete(NULL);
 }
 
@@ -243,13 +248,19 @@ esp_err_t mp3_player_start(const char *path, audio_session_t session, bool pause
     atomic_store(&s_duration_s, 0);
     atomic_store(&s_state, paused ? MP3_STATE_PAUSED : MP3_STATE_PLAYING);
     atomic_store(&s_running, true);
+    if (s_task_lock == NULL) {
+        s_task_lock = xSemaphoreCreateMutexStatic(&s_task_lock_storage);
+    }
+    TaskHandle_t task = NULL;
     if (task_create_psram_stack(player_task, "mp3_play", PLAYER_TASK_STACK, NULL,
-                                PLAYER_TASK_PRIO, &s_task, PLAYER_TASK_CORE) != pdPASS) {
-        s_task = NULL;
+                                PLAYER_TASK_PRIO, &task, PLAYER_TASK_CORE) != pdPASS) {
         atomic_store(&s_running, false);
         atomic_store(&s_state, MP3_STATE_IDLE);
         return ESP_ERR_NO_MEM;
     }
+    xSemaphoreTake(s_task_lock, portMAX_DELAY);
+    if (atomic_load(&s_running)) s_task = task;
+    xSemaphoreGive(s_task_lock);
     return ESP_OK;
 }
 
@@ -282,6 +293,10 @@ esp_err_t mp3_player_resume_at(uint32_t intent_epoch)
      * under the service lock. No delayed resume can clear a newer interruption. */
     atomic_store(&s_resume_epoch, intent_epoch);
     atomic_store(&s_resume_requested, true);
+    if (s_task_lock != NULL && xSemaphoreTake(s_task_lock, 0) == pdTRUE) {
+        if (atomic_load(&s_running) && s_task != NULL) xTaskNotifyGive(s_task);
+        xSemaphoreGive(s_task_lock);
+    }
     return ESP_OK;
 }
 

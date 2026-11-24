@@ -192,6 +192,9 @@ static uint8_t s_last_scan_phase = UINT8_MAX;
 static uint32_t s_last_cur_global = UINT32_MAX;
 static char s_last_home_title[256];
 static char s_last_home_artist[256];
+static bool s_play_feedback_pending;
+static bool s_play_feedback_playing;
+static int64_t s_play_feedback_us;
 static bool s_dir_click_pending;
 static bool s_user_selected_dir;
 
@@ -734,7 +737,7 @@ static void cover_ui_tick(lv_timer_t *timer)
         s_cover_changed = false;
         xSemaphoreGive(s_cover_lock);
     }
-    if (cover_apply_pending() || changed) home_tick();
+    if (cover_apply_pending() || changed || s_play_feedback_pending) home_tick();
 }
 
 /* ------------------------------------------------------------------ */
@@ -744,18 +747,29 @@ static void cover_ui_tick(lv_timer_t *timer)
 static void home_prev_cb(lv_event_t *e)
 {
     (void)e;
+    s_play_feedback_pending = false;
     player_controller_prev();
 }
 
 static void home_play_cb(lv_event_t *e)
 {
     (void)e;
+    if (s_m.home_play_icon != NULL) {
+        s_play_feedback_playing =
+            strcmp(lv_label_get_text(s_m.home_play_icon), LV_SYMBOL_PLAY) == 0;
+        s_play_feedback_us = esp_timer_get_time();
+        s_play_feedback_pending = true;
+        lv_label_set_text(s_m.home_play_icon,
+                          s_play_feedback_playing ? LV_SYMBOL_PAUSE
+                                                  : LV_SYMBOL_PLAY);
+    }
     player_controller_toggle();
 }
 
 static void home_next_cb(lv_event_t *e)
 {
     (void)e;
+    s_play_feedback_pending = false;
     player_controller_next();
 }
 
@@ -901,6 +915,7 @@ static void home_set_marquee(bool on)
 
 static void home_show_idle(void)
 {
+    s_play_feedback_pending = false;
     if (s_m.home_title) {
         label_set_if_changed(s_m.home_title, "未在播放",
                              s_last_home_title, sizeof(s_last_home_title));
@@ -974,7 +989,17 @@ static void home_tick(void)
                          st.duration_s > 0 ? (int32_t)st.duration_s : 1);
         lv_bar_set_value(s_m.home_bar, (int32_t)st.position_s, LV_ANIM_OFF);
     }
-    if (s_m.home_play_icon) {
+    bool update_play_icon = true;
+    if (s_play_feedback_pending) {
+        const bool playing = st.playing == MP3_STATE_PLAYING;
+        if (playing == s_play_feedback_playing ||
+            esp_timer_get_time() - s_play_feedback_us >= 1500000) {
+            s_play_feedback_pending = false;
+        } else {
+            update_play_icon = false;
+        }
+    }
+    if (s_m.home_play_icon && update_play_icon) {
         lv_label_set_text(s_m.home_play_icon,
                           st.playing == MP3_STATE_PLAYING ? LV_SYMBOL_PAUSE
                                                           : LV_SYMBOL_PLAY);

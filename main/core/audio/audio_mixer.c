@@ -220,7 +220,7 @@ uint32_t audio_mixer_preferred_rate(const audio_mixer_t *m)
     if (m) {
         for (unsigned i = 0; i < AUDIO_STREAM_LIMIT; ++i) {
             const mixer_stream_t *s = &m->streams[i];
-            if (!stream_has_work(s)) continue;
+            if (!s->active) continue;
             uint32_t rate = s->resampler.input_rate;
             return rate == 32000 || rate == 44100 || rate == 48000 ? rate : 48000;
         }
