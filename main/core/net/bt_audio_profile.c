@@ -5,6 +5,7 @@
 #include "esp_avrc_api.h"
 #include "esp_bt_main.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -19,6 +20,8 @@
 
 /* The version-checked build-directory SBC capability patch adds 48kHz. */
 #define BT_AUDIO_LOCAL_SBC_RATES (ESP_A2D_SBC_CIE_SF_44K | ESP_A2D_SBC_CIE_SF_48K)
+
+static const char *TAG = "bt_audio";
 
 typedef enum { EV_A2D, EV_CT, EV_TG } event_kind_t;
 typedef struct {
@@ -75,6 +78,10 @@ static bool volume_cap;
 static int64_t vol_deadline, caps_deadline;
 static uint8_t keys[16];
 static uint8_t tl;
+static int64_t pcm_started_at, pcm_first_at, pcm_last_callback_at;
+static uint32_t pcm_callbacks, pcm_short_reads, pcm_missing_frames, pcm_peak_frames;
+static uint32_t pcm_gap_max_ms;
+static bool pcm_start_reported;
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 static bool same(const uint8_t *a, const uint8_t *b) { return memcmp(a, b, 6) == 0; }
@@ -85,6 +92,14 @@ static void reset_pcm_locked(void)
     rd = wr = used = 0;
     consumed = 0;
     if (++pcm_epoch == 0) ++pcm_epoch;
+}
+
+static void reset_pcm_stats_locked(void)
+{
+    pcm_started_at = pcm_first_at = pcm_last_callback_at = 0;
+    pcm_callbacks = pcm_short_reads = pcm_missing_frames = pcm_peak_frames = 0;
+    pcm_gap_max_ms = 0;
+    pcm_start_reported = false;
 }
 
 static uint32_t bridge_flush(void)
@@ -163,11 +178,25 @@ static esp_err_t bridge_write(const int16_t *src, size_t frames, uint32_t expect
 
 static int32_t pcm_callback(uint8_t *dst, int32_t len)
 {
-    if (len == -1) { bridge_flush(); return 0; }
+    if (len == -1) {
+        portENTER_CRITICAL(&mux);
+        /* START flushes the SDK's encoded queue after the app has primed PCM. */
+        if (readable || !want_stream || !used) reset_pcm_locked();
+        portEXIT_CRITICAL(&mux);
+        return 0;
+    }
     if (!dst || len <= 0) return 0;
+    int64_t callback_at = esp_timer_get_time();
     memset(dst, 0, (size_t)len);
     portENTER_CRITICAL(&mux);
     uint32_t epoch = pcm_epoch;
+    uint8_t width = pcm_channels * sizeof(int16_t);
+    ++pcm_callbacks;
+    if (pcm_last_callback_at) {
+        uint32_t gap = (uint32_t)((callback_at - pcm_last_callback_at) / 1000);
+        if (gap > pcm_gap_max_ms) pcm_gap_max_ms = gap;
+    }
+    pcm_last_callback_at = callback_at;
     portEXIT_CRITICAL(&mux);
     size_t offset = 0;
     while (offset < (size_t)len) {
@@ -177,7 +206,7 @@ static int32_t pcm_callback(uint8_t *dst, int32_t len)
             memset(dst, 0, (size_t)len);
             return len;
         }
-        size_t width = pcm_channels * sizeof(int16_t);
+        width = pcm_channels * sizeof(int16_t);
         size_t n = ((size_t)len - offset) / width;
         size_t capacity = PCM_BYTES / width;
         if (!pcm || !readable || !used || !n) {
@@ -191,10 +220,21 @@ static int32_t pcm_callback(uint8_t *dst, int32_t len)
         rd = (rd + n) % capacity;
         used -= n;
         consumed += n; /* silence is deliberately NOT counted */
-        portEXIT_CRITICAL(&mux);
         offset += n * width;
+        portEXIT_CRITICAL(&mux);
     }
-    return len;
+    portENTER_CRITICAL(&mux);
+    size_t copied_frames = offset / width;
+    size_t requested_frames = ((size_t)len + width - 1) / width;
+    if (copied_frames < requested_frames) {
+        ++pcm_short_reads;
+        pcm_missing_frames += (uint32_t)(requested_frames - copied_frames);
+    }
+    if (copied_frames && !pcm_first_at) pcm_first_at = callback_at / 1000;
+    if (used > pcm_peak_frames) pcm_peak_frames = (uint32_t)used;
+    portEXIT_CRITICAL(&mux);
+    /* Bluedroid retains aa_feed_residue and retries only the missing bytes. */
+    return (int32_t)offset;
 }
 
 void bt_audio_profile_register_sink(void)
@@ -563,7 +603,13 @@ static void handle_a2d(int id, esp_a2d_cb_param_t *p)
         started = p->audio_stat.state == ESP_A2D_AUDIO_STATE_STARTED;
         bool was_streaming = s.streaming;
         s.streaming = started && start_ack && s.configured;
-        if (s.streaming && !was_streaming) request_volume_refresh();
+        if (s.streaming && !was_streaming) {
+            portENTER_CRITICAL(&mux);
+            reset_pcm_stats_locked();
+            pcm_started_at = now_ms();
+            portEXIT_CRITICAL(&mux);
+            request_volume_refresh();
+        }
         if (s.streaming) attempts = 0;
         if (!started) start_ack = false;
         publish();
@@ -587,7 +633,13 @@ static void handle_a2d(int id, esp_a2d_cb_param_t *p)
             start_ack = true;
             bool was_streaming = s.streaming;
             s.streaming = started && s.configured;
-            if (s.streaming && !was_streaming) request_volume_refresh();
+            if (s.streaming && !was_streaming) {
+                portENTER_CRITICAL(&mux);
+                reset_pcm_stats_locked();
+                pcm_started_at = now_ms();
+                portEXIT_CRITICAL(&mux);
+                request_volume_refresh();
+            }
             if (s.streaming) attempts = 0;
             /* START ACK is not STARTED. Bound the second half as well. */
             retry_at = now_ms() + ACK_MS;
@@ -761,6 +813,23 @@ static void process(profile_event_t *e)
     else handle_tg(e->id, &e->p.tg);
 }
 
+static void report_pcm_start(int64_t now)
+{
+    portENTER_CRITICAL(&mux);
+    int64_t started = pcm_started_at, first = pcm_first_at;
+    uint32_t callbacks = pcm_callbacks, short_reads = pcm_short_reads;
+    uint32_t missing = pcm_missing_frames, peak = pcm_peak_frames, gap = pcm_gap_max_ms;
+    uint32_t queued = (uint32_t)used;
+    bool report = started && !pcm_start_reported && now - started >= 500;
+    if (report) pcm_start_reported = true;
+    portEXIT_CRITICAL(&mux);
+    if (report) {
+        ESP_LOGI(TAG, "PCM start: first=%lldms callbacks=%u short=%u missing=%u frames peak=%u queued=%u gap_max=%ums rate=%u ch=%u",
+                 first ? (long long)(first - started) : -1LL, callbacks, short_reads,
+                 missing, peak, queued, gap, s.sample_rate, s.channels);
+    }
+}
+
 void bt_audio_profile_poll(void)
 {
     converge_links();
@@ -774,6 +843,7 @@ void bt_audio_profile_poll(void)
     if (lost && !s.fault) fail(ESP_ERR_NO_MEM);
     if (shutting || !s.ready || s.fault) return;
     int64_t now = now_ms();
+    report_pcm_start(now);
     if ((link_deadline && now >= link_deadline) ||
         (pref_pending && now >= pref_deadline) ||
         (pending != ESP_A2D_MEDIA_CTRL_NONE && now >= ack_deadline)) {
@@ -960,6 +1030,7 @@ esp_err_t bt_audio_profile_open(uint32_t timeout_ms)
     memset(links, 0, sizeof(links));
     pcm_channels = 2;
     reset_pcm_locked();
+    reset_pcm_stats_locked();
     portEXIT_CRITICAL(&mux);
     if (!buffer) { fail(ESP_ERR_NO_MEM); return ESP_ERR_NO_MEM; }
     int64_t deadline = now_ms() + timeout_ms;

@@ -386,7 +386,8 @@ static esp_err_t sink_write(int which, const int16_t *pcm, size_t frames, uint32
     memcpy(sinks[which].pcm + sinks[which].view.captured * 2, pcm, n * 2 * sizeof(*pcm));
     sinks[which].view.captured += n; sinks[which].credits -= n;
     sinks[which].view.submitted += n;
-    if (sinks[which].auto_complete) sinks[which].view.completed = sinks[which].view.submitted;
+    if (sinks[which].auto_complete && (which == WIRED || bt_status.streaming))
+        sinks[which].view.completed = sinks[which].view.submitted;
     *written = n;
     pthread_mutex_unlock(&sink_lock); host_signal();
     return n == frames ? ESP_OK : ESP_ERR_TIMEOUT;
@@ -422,7 +423,10 @@ uint64_t audio_wired_submitted_frames(void) { CHECK(host_is_renderer()); return 
 bool audio_wired_ready(void) { CHECK(host_is_renderer()); return host_sink(WIRED).ready; }
 static void bt_request(bool active)
 {
-    pthread_mutex_lock(&sink_lock); owner(); sinks[BT].view.requested = active;
+    pthread_mutex_lock(&sink_lock); owner();
+    if (active && !sinks[BT].view.requested) ++sinks[BT].view.requests;
+    if (!active && sinks[BT].view.requested) ++sinks[BT].view.releases;
+    sinks[BT].view.requested = active;
     pthread_mutex_unlock(&sink_lock); host_signal();
 }
 static esp_err_t bt_write(const int16_t *pcm, size_t frames, uint32_t epoch, size_t *written)
@@ -434,6 +438,13 @@ static uint32_t bt_flush(void)
     uint32_t epoch = ++sinks[BT].view.epoch;
     pthread_mutex_unlock(&sink_lock); host_signal();
     return epoch;
+}
+static uint32_t bt_buffered(void)
+{
+    pthread_mutex_lock(&sink_lock);
+    uint32_t frames = (uint32_t)(sinks[BT].view.submitted - sinks[BT].view.completed);
+    pthread_mutex_unlock(&sink_lock);
+    return frames;
 }
 static void bt_progress(audio_bt_progress_t *progress)
 {
@@ -452,7 +463,8 @@ static void bt_volume(uint8_t volume)
 void host_bt_register(void)
 {
     const audio_bt_sink_t ops = {.request_stream = bt_request, .write = bt_write,
-        .flush = bt_flush, .progress = bt_progress, .set_volume = bt_volume};
+        .flush = bt_flush, .progress = bt_progress, .set_volume = bt_volume,
+        .buffered_frames = bt_buffered};
     audio_service_register_bt(&ops);
 }
 void host_bt_status(bool connected, bool configured, bool streaming, uint32_t generation)
@@ -463,6 +475,8 @@ void host_bt_status(bool connected, bool configured, bool streaming, uint32_t ge
     pthread_mutex_lock(&sink_lock);
     /* The real bridge accepts PCM while configured, but only consumes after START. */
     sinks[BT].view.ready = connected && configured;
+    if (sinks[BT].auto_complete && streaming)
+        sinks[BT].view.completed = sinks[BT].view.submitted;
     pthread_mutex_unlock(&sink_lock);
     audio_service_bt_update(&bt_status);
 }

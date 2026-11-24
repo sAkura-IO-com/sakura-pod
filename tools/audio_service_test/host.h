@@ -38,7 +38,7 @@ enum { WIRED, BT, SINK_COUNT };
 typedef struct {
     uint64_t submitted, completed, captured;
     uint32_t epoch;
-    unsigned stops, flushes, starts, blocked, writes, volume_calls;
+    unsigned stops, flushes, starts, blocked, writes, volume_calls, requests, releases;
     uint8_t volume;
     bool ready, requested;
 } sink_view_t;

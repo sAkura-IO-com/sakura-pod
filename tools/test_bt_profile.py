@@ -23,7 +23,7 @@ PROFILE = ROOT / "main/core/net/bt_audio_profile.c"
 CASES = [
     "open_close_reopen", "queue_full_disconnect", "late_disconnect_after_timeout",
     "init_oom_host_reset", "incoming_claim_rejects_other", "pcm_epoch_mono",
-    "start_ack_timeout", "manual_disconnect_silence", "tg_key_dedup",
+    "pcm_start_flush_preserves_prebuffer", "pcm_short_read", "start_ack_timeout", "manual_disconnect_silence", "tg_key_dedup",
     "volume_remote_no_echo", "volume_first_connect",
     "volume_peer_ignores_absolute",
 ]

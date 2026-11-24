@@ -123,7 +123,7 @@ CASES = [
     "cancel_pause", "cancel_flush", "cancel_close_reuse",
     "live_flush_receipt", "live_close_reuse_receipt",
     "drain_partial_native", "drain_partial_fir_tail",
-    "route_handoff_no_duplicate", "interrupt_gate", "disconnect_gate",
+    "route_handoff_no_duplicate", "bt_buffer_watermarks", "bt_idle_silence", "bt_live_starvation_keeps_stream", "bt_track_gap_keeps_stream", "interrupt_gate", "disconnect_gate",
     "resume_only_target", "command_epoch", "delayed_intent_epoch", "boot_success", "boot_failure",
     "bt_suspend_start", "bt_suspend_flush_start", "bt_automatic_flush",
     "local_volume_persistence", "remote_volume_no_echo",

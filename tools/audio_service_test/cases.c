@@ -398,9 +398,6 @@ static void test_route_handoff_no_duplicate(void)
     WAIT(host_sink(WIRED).captured == 1024 && host_sink(WIRED).blocked > 0);
     host_bt_status(true, false, false, 1); /* connection alone is not audio ready */
     REMAINS(host_sink(BT).captured == 0, 20);
-    host_bt_status(true, true, false, 1); /* CONFIG without START */
-    WAIT(host_sink(BT).requested);
-    REMAINS(host_sink(BT).captured == 0 && status().route == AUDIO_ROUTE_WIRED, 20);
     host_bt_status(true, true, true, 1);
     host_sink_grant(WIRED, 512); host_sink_grant(BT, 512);
     WAIT(host_sink(BT).captured == 512);
@@ -542,14 +539,138 @@ static void test_delayed_intent_epoch(void)
     host_release_renderer();
 }
 
+static void test_bt_buffer_watermarks(void)
+{
+    init(false); host_bt_register(); host_bt_status(true, true, false, 1);
+    audio_stream_t media = open_stream(48000, 2, AUDIO_USAGE_MEDIA, 0);
+    forever_t producer = {.id = media};
+    CHECK(!pthread_create(&producer.thread, NULL, forever_entry, &producer));
+    CHECK(audio_service_resume(media) == ESP_OK);
+    host_sink_grant(BT, 12288); host_release_renderer();
+    WAIT(host_sink(BT).requested && host_sink(BT).captured >= 2560);
+    size_t primed = host_sink(BT).captured;
+    CHECK(primed >= 2560 && primed <= 3072);
+    REMAINS(host_sink(BT).captured == primed, 25);
+
+    host_bt_status(true, true, true, 1);
+    host_sink_complete(BT, primed - 2048);
+    WAIT(host_sink(BT).captured == primed + 2048);
+    size_t high = host_sink(BT).captured;
+    CHECK(host_sink(BT).submitted - host_sink(BT).completed == 4096);
+    REMAINS(host_sink(BT).captured == high, 25);
+
+    host_sink_complete(BT, primed - 512); /* 2560 queued: inside the hysteresis band */
+    REMAINS(host_sink(BT).captured == high, 25);
+    host_sink_complete(BT, primed); /* 2048 queued: resume refill */
+    WAIT(host_sink(BT).captured == high + 2048);
+    CHECK(host_sink(BT).submitted - host_sink(BT).completed == 4096);
+    int16_t pcm[1024]; fill(pcm, 512, 2, 0, 111);
+    for (size_t offset = 0; offset < host_sink(BT).captured; offset += 512)
+        exact(BT, offset, pcm, 512);
+    host_sink_complete(BT, host_sink(BT).submitted);
+    atomic_store(&producer.stop, true);
+    CHECK(audio_service_pause(media) == ESP_OK);
+    WAIT(atomic_load(&producer.done)); CHECK(!pthread_join(producer.thread, NULL));
+    CHECK(atomic_load(&producer.writes) > 0);
+    CHECK(audio_service_close(media) == ESP_OK);
+}
+typedef struct {
+    pthread_t thread;
+    atomic_bool stop;
+} bt_feeder_t;
+static void *bt_feeder_entry(void *ptr)
+{
+    bt_feeder_t *feed = ptr;
+    while (!atomic_load(&feed->stop)) {
+        host_wait_event(10);
+        sink_view_t s = host_sink(BT);
+        if (s.submitted > s.completed) host_sink_complete(BT, s.submitted);
+        host_sink_grant(BT, 512);
+    }
+    return NULL;
+}
+static void test_bt_idle_silence(void)
+{
+    init(false); host_bt_register(); host_bt_status(true, true, true, 1);
+    audio_stream_t media = open_stream(48000, 2, AUDIO_USAGE_MEDIA, 0);
+    int16_t pcm[2048]; fill(pcm, 1024, 2, 2000, -1000);
+    write_all(media, pcm, 1024);
+    CHECK(audio_service_resume(media) == ESP_OK);
+    bt_feeder_t feed = {0}; atomic_init(&feed.stop, false);
+    host_sink_grant(BT, 2048);
+    CHECK(!pthread_create(&feed.thread, NULL, bt_feeder_entry, &feed));
+    host_release_renderer();
+    WAIT(host_sink(BT).requested && host_sink(BT).captured >= 1024);
+    exact(BT, 0, pcm, 1024);
+    CHECK(audio_service_pause(media) == ESP_OK);
+    WAIT(host_sink(BT).captured >= 1536);
+    host_assert_quiet(BT, 1024);
+    unsigned flushes = host_sink(BT).flushes;
+    CHECK(audio_service_resume(media) == ESP_OK);
+    WAIT(host_sink(BT).flushes > flushes);
+    CHECK(audio_service_close(media) == ESP_OK);
+    WAIT(!host_sink(BT).requested);
+    host_sink_grant(BT, 4096);
+    atomic_store(&feed.stop, true);
+    CHECK(!pthread_join(feed.thread, NULL));
+    size_t idle = host_sink(BT).captured;
+    REMAINS(host_sink(BT).captured == idle, 40);
+    CHECK(host_sink(WIRED).captured == 0);
+}
+
+static void test_bt_live_starvation_keeps_stream(void)
+{
+    init(false); host_bt_register(); host_bt_status(true, true, true, 1);
+    audio_stream_t media = open_stream(48000, 2, AUDIO_USAGE_MEDIA, 0);
+    int16_t pcm[1024]; fill(pcm, 512, 2, 1500, -1500);
+    write_all(media, pcm, 512);
+    CHECK(audio_service_resume(media) == ESP_OK);
+    host_sink_grant(BT, 1024); host_release_renderer();
+    WAIT(host_sink(BT).requested && host_sink(BT).captured == 512);
+    exact(BT, 0, pcm, 512);
+    host_sink_complete(BT, 512);
+    unsigned flushes = host_sink(BT).flushes;
+    REMAINS(host_sink(BT).requested && host_sink(BT).flushes == flushes, 400);
+    CHECK(audio_service_close(media) == ESP_OK);
+    WAIT(!host_sink(BT).requested);
+}
+
+static void test_bt_track_gap_keeps_stream(void)
+{
+    init(false); host_bt_register(); host_bt_status(true, true, true, 1);
+    host_sink_autocomplete(BT, true); host_sink_grant(BT, 8192);
+    audio_stream_t first = open_stream(48000, 2, AUDIO_USAGE_MEDIA, 0);
+    int16_t pcm[1024]; fill(pcm, 512, 2, 1200, -1200);
+    write_all(first, pcm, 512);
+    CHECK(audio_service_resume(first) == ESP_OK);
+    host_release_renderer();
+    WAIT(host_sink(BT).requested && state(first).submitted_frames == 512);
+    exact(BT, 0, pcm, 512);
+    unsigned releases = host_sink(BT).releases;
+
+    CHECK(audio_service_close(first) == ESP_OK);
+    REMAINS(host_sink(BT).requested && host_sink(BT).releases == releases, 50);
+
+    audio_stream_t second = open_stream(48000, 2, AUDIO_USAGE_MEDIA, 0);
+    fill(pcm, 512, 2, 2300, -2300);
+    write_all(second, pcm, 512);
+    CHECK(audio_service_resume(second) == ESP_OK);
+    WAIT(state(second).submitted_frames == 512);
+    REMAINS(host_sink(BT).requested && host_sink(BT).releases == releases, 50);
+    CHECK(!audio_service_media_blocked());
+
+    CHECK(audio_service_close(second) == ESP_OK);
+    WAIT(host_sink(BT).releases > releases);
+}
+
 static void boot(bool success)
 {
     init(true); host_bt_register();
     audio_stream_t media = open_stream(48000, 2, AUDIO_USAGE_MEDIA, 0);
-    int16_t pcm[2048]; fill(pcm, 1024, 2, 2000, -1000);
-    write_all(media, pcm, 1024);
-    CHECK(state(media).paused && state(media).accepted_frames == 1024 && state(media).rendered_frames == 0);
-    host_sink_grant(WIRED, 1536); host_sink_grant(BT, 1536);
+    int16_t pcm[8192]; fill(pcm, 4096, 2, 2000, -1000);
+    write_all(media, pcm, 4096);
+    CHECK(state(media).paused && state(media).accepted_frames == 4096 && state(media).rendered_frames == 0);
+    host_sink_grant(WIRED, 1536); host_sink_grant(BT, 4096);
     host_sink_autocomplete(WIRED, true); host_sink_autocomplete(BT, true);
     host_release_renderer();
     REMAINS(state(media).rendered_frames == 0 && host_sink(WIRED).captured == 0 && host_sink(BT).captured == 0, 35);
@@ -558,10 +679,14 @@ static void boot(bool success)
         WAIT(status().route == AUDIO_ROUTE_BLUETOOTH);
         audio_service_boot_resolved(true);
         WAIT(!state(media).paused && !audio_service_media_blocked());
-        REMAINS(host_sink(BT).captured == 0 && host_sink(WIRED).captured == 0, 35);
+        WAIT(host_sink(BT).captured >= 2560);
+        size_t primed = host_sink(BT).captured;
+        CHECK(primed >= 2560 && primed <= 3072);
+        exact(BT, 0, pcm, primed);
+        REMAINS(host_sink(BT).captured == primed, 35);
         host_bt_status(true, true, true, 1);
-        WAIT(host_sink(BT).captured >= 1024);
-        exact(BT, 0, pcm, 1024);
+        WAIT(host_sink(BT).captured == 4096);
+        exact(BT, 0, pcm, 4096);
         CHECK(host_sink(WIRED).captured == 0);
     } else {
         audio_service_boot_resolved(false);
@@ -712,7 +837,7 @@ int main(int argc, char **argv)
         CASE(cancel_pause), CASE(cancel_flush), CASE(cancel_close_reuse),
         CASE(live_flush_receipt), CASE(live_close_reuse_receipt),
         CASE(drain_partial_native), CASE(drain_partial_fir_tail),
-        CASE(route_handoff_no_duplicate), CASE(interrupt_gate), CASE(disconnect_gate),
+        CASE(route_handoff_no_duplicate), CASE(bt_buffer_watermarks), CASE(bt_idle_silence), CASE(bt_live_starvation_keeps_stream), CASE(bt_track_gap_keeps_stream), CASE(interrupt_gate), CASE(disconnect_gate),
         CASE(resume_only_target), CASE(command_epoch), CASE(delayed_intent_epoch), CASE(boot_success), CASE(boot_failure),
         CASE(bt_suspend_start), CASE(bt_suspend_flush_start), CASE(bt_automatic_flush),
         CASE(local_volume_persistence), CASE(remote_volume_no_echo),

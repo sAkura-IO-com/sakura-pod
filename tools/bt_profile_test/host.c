@@ -365,6 +365,54 @@ static void test_pcm_epoch_mono(void) {
     CHECK(after.epoch != flushed && after.consumed_frames == 0);
     close_ok();
 }
+static void test_pcm_start_flush_preserves_prebuffer(void) {
+    open_ok(); connect_a();
+    configure(ESP_A2D_SBC_CIE_SF_48K, ESP_A2D_SBC_CIE_CH_MODE_JOINT_STEREO);
+    int16_t pcm[256 * 2];
+    for (unsigned i = 0; i < 256 * 2; ++i) pcm[i] = (int16_t)(500 + i);
+    audio_bt_progress_t before; sink->progress(&before);
+    size_t written = 0;
+    CHECK(sink->write(pcm, 128, before.epoch, &written) == ESP_OK && written == 128);
+    CHECK(sink->write(pcm + 256, 128, before.epoch, &written) == ESP_OK && written == 128);
+    CHECK(sink->buffered_frames() == 256);
+    sink->request_stream(true);
+    CHECK(data_cb(NULL, -1) == 0); /* IDF START flush */
+    audio_bt_progress_t after; sink->progress(&after);
+    CHECK(after.epoch == before.epoch && after.consumed_frames == 0);
+    CHECK(sink->buffered_frames() == 256);
+    start_stream();
+    uint8_t dst[512];
+    CHECK(data_cb(dst, sizeof(dst)) == (int32_t)sizeof(dst));
+    CHECK(!memcmp(dst, pcm, sizeof(dst)));
+    sink->progress(&after);
+    CHECK(after.consumed_frames == 128 && sink->buffered_frames() == 128);
+    close_ok();
+}
+static void test_pcm_short_read(void) {
+    open_ok(); connect_a();
+    configure(ESP_A2D_SBC_CIE_SF_48K, ESP_A2D_SBC_CIE_CH_MODE_JOINT_STEREO);
+    start_stream();
+    int16_t pcm[192 * 2];
+    for (unsigned i = 0; i < 192 * 2; ++i) pcm[i] = (int16_t)(100 + i);
+    audio_bt_progress_t prog; sink->progress(&prog);
+    size_t written = 0;
+    CHECK(sink->write(pcm, 128, prog.epoch, &written) == ESP_OK && written == 128);
+    uint8_t dst[512];
+    CHECK(data_cb(dst, sizeof(dst)) == (int32_t)sizeof(dst));
+    CHECK(!memcmp(dst, pcm, sizeof(dst)));
+    sink->progress(&prog);
+    CHECK(prog.consumed_frames == 128);
+    memset(dst, 0xa5, sizeof(dst));
+    CHECK(data_cb(dst, sizeof(dst)) == 0);
+    sink->progress(&prog);
+    CHECK(prog.consumed_frames == 128);
+    CHECK(sink->write(pcm + 256, 64, prog.epoch, &written) == ESP_OK && written == 64);
+    CHECK(data_cb(dst, sizeof(dst)) == 256);
+    CHECK(!memcmp(dst, pcm + 256, 256));
+    sink->progress(&prog);
+    CHECK(prog.consumed_frames == 192);
+    close_ok();
+}
 static void test_start_ack_timeout(void) {
     open_ok(); connect_a();
     configure(ESP_A2D_SBC_CIE_SF_48K, ESP_A2D_SBC_CIE_CH_MODE_JOINT_STEREO);
@@ -486,6 +534,8 @@ int main(int argc, char **argv) {
     DISPATCH(init_oom_host_reset)
     DISPATCH(incoming_claim_rejects_other)
     DISPATCH(pcm_epoch_mono)
+    DISPATCH(pcm_start_flush_preserves_prebuffer)
+    DISPATCH(pcm_short_read)
     DISPATCH(start_ack_timeout)
     DISPATCH(manual_disconnect_silence)
     DISPATCH(tg_key_dedup)
