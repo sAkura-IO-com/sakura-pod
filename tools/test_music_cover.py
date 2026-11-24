@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MUSIC = ROOT / "main/core/ui/apps/app_music.c"
 PLAYER = ROOT / "main/core/player/player_controller.c"
 SHUFFLE = ROOT / "main/core/player/shuffle_player.c"
+NOISE = ROOT / "main/core/ui/gradient_noise.c"
 
 
 def between(source, start, end, filename):
@@ -74,6 +75,7 @@ typedef enum { MP3_STATE_IDLE, MP3_STATE_PLAYING, MP3_STATE_PAUSED } mp3_player_
 PREFIX = r'''
 #include <assert.h>
 #include <inttypes.h>
+#include <math.h>
 #include <setjmp.h>
 #include <stdatomic.h>
 #include "core/audio/audio_types.h"
@@ -87,6 +89,7 @@ typedef audio_session_t pod_audio_session_t;
 #include "core/player/player_controller.h"
 #include "core/player/shuffle_player.h"
 #include "core/storage/playlist.h"
+#include "core/ui/gradient_noise.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
 #define UI_SCREEN_W 460
@@ -135,6 +138,7 @@ static struct {
     bool cover_valid;
     uint32_t cover_song;
 } s_m;
+static bool s_play_feedback_pending;
 static void music_boot_task(void *arg);
 static unsigned boot_creates;
 static int xTaskCreatePinnedToCore(void (*fn)(void *), const char *name, unsigned stack,
@@ -337,6 +341,15 @@ void playlist_deinit(void);
 SUPPORT = r'''
 #undef free
 #line 1 "host_support.c"
+static cover_request_t host_cover_request;
+typedef cover_cache_entry_t host_cover_cache_t[COVER_CACHE_SIZE];
+static host_cover_cache_t host_cover_cache;
+static player_track_window_t host_track_window;
+static void host_cover_storage_init(void) {
+    s_track_window_storage = &host_track_window;
+    s_cover_request_storage = &host_cover_request;
+    s_cover_cache_storage = &host_cover_cache;
+}
 static player_cmd_msg_t last_message;
 static int xQueueSend(void *q, const void *msg, unsigned ticks) {
     CHECK(q && ticks == 0); memcpy(&last_message, msg, sizeof(last_message)); queue_calls++; return pdTRUE;
@@ -674,27 +687,429 @@ static void test_resize_failure_preserves_input(void) {
     CHECK(!cover_resize_square(&img, 240) && !memcmp(&old, &img, sizeof(img)));
     cover_jpeg_free(&img);
 }
-static void test_gradient_matches_original_pixels(void) {
-    uint16_t *pixels = host_alloc(sizeof(default_bg)); uint32_t rng = 17;
-    uint32_t edges[][2] = {{0, 0}, {0xFFFFFF, 0xFFFFFF}, {0, 0xFFFFFF}, {0xFFFFFF, 0},
-        {0x1A1626, 0x030305}, {0xFF0000, 0x00FFFF}, {0x000008, 0xFFFFF8}};
-    for (unsigned i = 0; i < 39; i++) {
-        rng = rng * 1664525u + 1013904223u; uint32_t top = rng & 0xFFFFFF;
-        rng = rng * 1664525u + 1013904223u; uint32_t bottom = rng & 0xFFFFFF;
-        if (i < sizeof(edges) / sizeof(edges[0])) { top = edges[i][0]; bottom = edges[i][1]; }
-        baseline_home_set_gradient(top, bottom); cover_render_gradient(pixels, top, bottom);
-        CHECK(!memcmp(default_bg, pixels, sizeof(default_bg)));
+typedef struct {
+    double mean_error[3];
+    double max_block_error[3];
+    int levels[3];
+    int block_levels[3];
+    int max_vertical_band;
+    double lag4_equal;
+} gradient_quality_t;
+
+static int gradient_raw(const uint16_t *pixels, int x, int y, int channel)
+{
+    const uint16_t value = pixels[y * UI_SCREEN_W + x];
+    if (channel == 0) return (value >> 11) & 31;
+    if (channel == 1) return (value >> 5) & 63;
+    return value & 31;
+}
+
+static int64_t gradient_abs(int64_t value) { return value < 0 ? -value : value; }
+
+static uint32_t gradient_reference_position(double y)
+{
+    return (uint32_t)lround(sqrt(y / (UI_SCREEN_H - 1)) * 65535.0);
+}
+
+static int gradient_reference_raw(int top, int bottom, int y, bool sqrt_curve)
+{
+    const uint32_t position = sqrt_curve
+        ? gradient_reference_position(y)
+        : (uint32_t)lround((double)y * 65535.0 / (UI_SCREEN_H - 1));
+    return (int)(((int64_t)top * (65535 - position) + (int64_t)bottom * position) * 16 / 65535);
+}
+
+static gradient_quality_t gradient_measure(const uint16_t *pixels, uint32_t top, uint32_t bottom,
+                                           bool sqrt_curve)
+{
+    gradient_quality_t quality = {0};
+    const int shifts[3] = {16, 8, 0}, maxima[3] = {31, 63, 31};
+    const int blocks_x = (UI_SCREEN_W + 7) / 8, blocks_y = (UI_SCREEN_H + 7) / 8;
+    bool levels[3][64] = {0}, block_levels[3][65] = {0};
+    int64_t error[3] = {0};
+    double block_error[3] = {0};
+    int previous[3][58], runs[3][58] = {{0}};
+    unsigned lag4_equal = 0, lag4_count = 0;
+    for (int c = 0; c < 3; c++) {
+        const int t = ((top >> shifts[c]) & 255) >> (c == 1 ? 2 : 3);
+        const int b = ((bottom >> shifts[c]) & 255) >> (c == 1 ? 2 : 3);
+        for (int y = 0; y < UI_SCREEN_H; y++) {
+            for (int x = 0; x < UI_SCREEN_W; x++) {
+                const int actual = gradient_raw(pixels, x, y, c);
+                const int reference = gradient_reference_raw(t, b, y, sqrt_curve);
+                error[c] += actual * 16 - reference;
+                levels[c][actual] = true;
+                if (x + 4 < UI_SCREEN_W) {
+                    lag4_equal += actual == gradient_raw(pixels, x + 4, y, c);
+                    lag4_count++;
+                }
+            }
+        }
+        quality.mean_error[c] = (double)gradient_abs(error[c]) /
+                                (UI_SCREEN_W * UI_SCREEN_H * 16.0);
+    }
+    for (int by = 0; by < blocks_y; by++) {
+        for (int c = 0; c < 3; c++) {
+            const int t = ((top >> shifts[c]) & 255) >> (c == 1 ? 2 : 3);
+            const int b = ((bottom >> shifts[c]) & 255) >> (c == 1 ? 2 : 3);
+            for (int bx = 0; bx < blocks_x; bx++) {
+                const int x0 = bx * 8, y0 = by * 8;
+                const int x1 = x0 + 8 < UI_SCREEN_W ? x0 + 8 : UI_SCREEN_W;
+                const int y1 = y0 + 8 < UI_SCREEN_H ? y0 + 8 : UI_SCREEN_H;
+                int64_t actual = 0, reference = 0;
+                for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
+                    actual += gradient_raw(pixels, x, y, c);
+                    reference += gradient_reference_raw(t, b, y, sqrt_curve);
+                }
+                const int count = (x1 - x0) * (y1 - y0);
+                const double deviation = (double)gradient_abs(actual * 16 - reference) /
+                                         (count * 16.0);
+                if (deviation > block_error[c]) block_error[c] = deviation;
+                const int mean = actual / count;
+                block_levels[c][mean] = true;
+                if (by == 0) {
+                    previous[c][bx] = mean;
+                    runs[c][bx] = 1;
+                } else if (mean == previous[c][bx]) {
+                    runs[c][bx]++;
+                } else {
+                    runs[c][bx] = 1;
+                    previous[c][bx] = mean;
+                }
+                CHECK(runs[c][bx] <= blocks_y);
+                if (runs[c][bx] > quality.max_vertical_band) quality.max_vertical_band = runs[c][bx];
+            }
+        }
+    }
+    for (int c = 0; c < 3; c++) {
+        quality.max_block_error[c] = block_error[c];
+        for (int i = 0; i < 64; i++) quality.levels[c] += levels[c][i];
+        for (int i = 0; i < 65; i++) quality.block_levels[c] += block_levels[c][i];
+    }
+    quality.lag4_equal = (double)lag4_equal / lag4_count;
+    return quality;
+}
+
+typedef struct {
+    double luma_mae;
+    double rgb_mae;
+} gradient_perception_t;
+
+static int gradient_expand_code(int code, int shift)
+{
+    return (code << shift) | (code >> (8 - 2 * shift));
+}
+
+static int gradient_expand(int value, int shift)
+{
+    return gradient_expand_code(value >> shift, shift);
+}
+
+static double gradient_luma(double r, double g, double b)
+{
+    return (54 * r + 183 * g + 19 * b) / 256.0;
+}
+
+static gradient_perception_t gradient_perception_measure(const uint16_t *pixels,
+                                                         uint32_t top, uint32_t bottom,
+                                                         bool sqrt_curve)
+{
+    const int shifts[3] = {3, 2, 3};
+    const int tops[3] = {gradient_expand((top >> 16) & 255, shifts[0]),
+                         gradient_expand((top >> 8) & 255, shifts[1]),
+                         gradient_expand(top & 255, shifts[2])};
+    const int bottoms[3] = {gradient_expand((bottom >> 16) & 255, shifts[0]),
+                            gradient_expand((bottom >> 8) & 255, shifts[1]),
+                            gradient_expand(bottom & 255, shifts[2])};
+    double luma_error = 0, rgb_error = 0;
+    unsigned blocks = 0;
+    for (int y0 = 0; y0 < UI_SCREEN_H; y0 += 6) {
+        const int y1 = y0 + 6 < UI_SCREEN_H ? y0 + 6 : UI_SCREEN_H;
+        for (int x0 = 0; x0 < UI_SCREEN_W; x0 += 6) {
+            const int x1 = x0 + 6 < UI_SCREEN_W ? x0 + 6 : UI_SCREEN_W;
+            const int count = (x1 - x0) * (y1 - y0);
+            double actual[3] = {0}, reference[3] = {0};
+            const double center = (y0 + y1 - 1) / 2.0;
+            const uint32_t position = sqrt_curve
+                ? gradient_reference_position(center)
+                : (uint32_t)lround(center * 65535.0 / (UI_SCREEN_H - 1));
+            for (int c = 0; c < 3; c++) {
+                reference[c] = tops[c] + (double)(bottoms[c] - tops[c]) * position / 65535.0;
+                for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
+                    actual[c] += gradient_expand_code(gradient_raw(pixels, x, y, c), shifts[c]);
+                }
+                actual[c] /= count;
+            }
+            luma_error += fabs(gradient_luma(actual[0], actual[1], actual[2]) -
+                               gradient_luma(reference[0], reference[1], reference[2]));
+            rgb_error += fmax(fabs(actual[0] - reference[0]),
+                              fmax(fabs(actual[1] - reference[1]),
+                                   fabs(actual[2] - reference[2])));
+            blocks++;
+        }
+    }
+    return (gradient_perception_t){luma_error / blocks, rgb_error / blocks};
+}
+
+static void test_gradient_perceptual_smoothness(void) {
+    uint16_t *pixels = host_alloc(sizeof(default_bg));
+    const uint32_t edges[][2] = {{0xE8D8C8, 0x05060A}, {0, 0xFFFFFF},
+                                 {0xB8A0C8, 0x030305}};
+    for (unsigned i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        baseline_home_set_gradient(edges[i][0], edges[i][1]);
+        const gradient_perception_t old = gradient_perception_measure(default_bg, edges[i][0], edges[i][1], false);
+        cover_render_gradient(pixels, edges[i][0], edges[i][1]);
+        const gradient_perception_t quality = gradient_perception_measure(pixels, edges[i][0], edges[i][1], true);
+        printf("perception %06x->%06x: L* %.4f (old %.4f), RGB %.4f (old %.4f)\n",
+               edges[i][0], edges[i][1], quality.luma_mae, old.luma_mae,
+               quality.rgb_mae, old.rgb_mae);
+        CHECK(quality.luma_mae < old.luma_mae * 0.75);
+        CHECK(quality.rgb_mae < old.rgb_mae * 0.75);
     }
     host_free(pixels);
 }
-static void test_gradient_color_matches_original(void) {
+
+static double noise_correlation(unsigned channel, unsigned other, int dx, int dy)
+{
+    double covariance = 0, variance_a = 0, variance_b = 0;
+    for (unsigned y = 0; y < GRADIENT_NOISE_SIZE; y++) {
+        for (unsigned x = 0; x < GRADIENT_NOISE_SIZE; x++) {
+            const double a = gradient_noise_sample(channel, x, y) - 127.5;
+            const double b = gradient_noise_sample(other, (x + dx) & 255, (y + dy) & 255) - 127.5;
+            covariance += a * b;
+            variance_a += a * a;
+            variance_b += b * b;
+        }
+    }
+    return covariance / sqrt(variance_a * variance_b);
+}
+
+static void test_gradient_noise_quality(void) {
+    unsigned counts[256] = {0};
+    for (unsigned i = 0; i < GRADIENT_NOISE_SIZE * GRADIENT_NOISE_SIZE; i++) counts[gradient_noise[i]]++;
+    for (unsigned i = 0; i < 256; i++) CHECK(counts[i] == GRADIENT_NOISE_SIZE);
+    CHECK(noise_correlation(0, 0, 1, 0) < -0.2);
+    CHECK(noise_correlation(0, 0, 0, 1) < -0.2);
+    CHECK(fabs(noise_correlation(0, 1, 0, 0)) < 0.05);
+    CHECK(fabs(noise_correlation(0, 2, 0, 0)) < 0.05);
+    CHECK(fabs(noise_correlation(1, 2, 0, 0)) < 0.05);
+    for (unsigned c = 0; c < 3; c++) {
+        CHECK(gradient_noise_sample(c, 0, 0) == gradient_noise_sample(c, 256, 256));
+    }
+}
+
+static void test_gradient_constant_and_endpoints(void) {
+    uint16_t *pixels = host_alloc(sizeof(default_bg));
+    const uint32_t colors[] = {0, 0xFFFFFF, 0x181420, 0x804020, 0xFF0000, 0x00FF00, 0x0000FF};
+    for (unsigned i = 0; i < sizeof(colors) / sizeof(colors[0]); i++) {
+        cover_render_gradient(pixels, colors[i], colors[i]);
+        const uint16_t expected = (uint16_t)(((colors[i] >> 19) << 11) |
+                                             (((colors[i] >> 10) & 63) << 5) |
+                                             ((colors[i] >> 3) & 31));
+        for (unsigned j = 0; j < UI_SCREEN_W * UI_SCREEN_H; j++) CHECK(pixels[j] == expected);
+    }
+    const uint32_t edges[][2] = {{0, 0xFFFFFF}, {0xFFFFFF, 0}, {0xFF0000, 0x00FFFF},
+                                 {0x804020, 0x101820}};
+    for (unsigned i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        cover_render_gradient(pixels, edges[i][0], edges[i][1]);
+        const uint32_t first = edges[i][0], last = edges[i][1];
+        const int first_code[3] = {(first >> 19) & 31, (first >> 10) & 63, (first >> 3) & 31};
+        const int last_code[3] = {(last >> 19) & 31, (last >> 10) & 63, (last >> 3) & 31};
+        for (int c = 0; c < 3; c++) {
+            int64_t first_sum = 0, last_sum = 0;
+            for (int x = 0; x < UI_SCREEN_W; x++) {
+                const int a = gradient_raw(pixels, x, 0, c);
+                const int b = gradient_raw(pixels, x, UI_SCREEN_H - 1, c);
+                CHECK(abs(a - first_code[c]) <= 1);
+                CHECK(abs(b - last_code[c]) <= 1);
+                first_sum += a;
+                last_sum += b;
+            }
+            CHECK(gradient_abs(first_sum - (int64_t)first_code[c] * UI_SCREEN_W) < UI_SCREEN_W * 0.05);
+            CHECK(gradient_abs(last_sum - (int64_t)last_code[c] * UI_SCREEN_W) < UI_SCREEN_W * 0.05);
+        }
+    }
+    host_free(pixels);
+}
+
+static void test_gradient_preserves_color_accuracy(void) {
+    uint16_t *pixels = host_alloc(sizeof(default_bg));
+    const uint32_t edges[][2] = {{0, 0xFFFFFF}, {0xFFFFFF, 0}, {0x1A1626, 0x030305},
+                                 {0x243448, 0x080C10}, {0xFF0000, 0x00FFFF},
+                                 {0x804020, 0x101820}, {0x000008, 0xFFFFF8},
+                                 {0xE8D8C8, 0x05060A}, {0xB8A0C8, 0x030305}};
+    for (unsigned i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        baseline_home_set_gradient(edges[i][0], edges[i][1]);
+        const gradient_quality_t old = gradient_measure(default_bg, edges[i][0], edges[i][1], false);
+        cover_render_gradient(pixels, edges[i][0], edges[i][1]);
+        const gradient_quality_t quality = gradient_measure(pixels, edges[i][0], edges[i][1], true);
+        printf("gradient %06x->%06x: mean %.4f/%.4f/%.4f, block max %.4f/%.4f/%.4f, "
+               "block levels %d/%d/%d (old %d/%d/%d), old block max %.4f/%.4f/%.4f, "
+               "band %d (old %d), lag4 %.4f (old %.4f)\n",
+               edges[i][0], edges[i][1], quality.mean_error[0], quality.mean_error[1],
+               quality.mean_error[2], quality.max_block_error[0], quality.max_block_error[1],
+               quality.max_block_error[2], quality.block_levels[0], quality.block_levels[1],
+               quality.block_levels[2], old.block_levels[0], old.block_levels[1], old.block_levels[2],
+               old.max_block_error[0], old.max_block_error[1], old.max_block_error[2],
+               quality.max_vertical_band, old.max_vertical_band, quality.lag4_equal, old.lag4_equal);
+        for (int c = 0; c < 3; c++) {
+            CHECK(quality.mean_error[c] < 0.05);
+            CHECK(quality.max_block_error[c] < 0.25);
+            CHECK(quality.max_block_error[c] <= old.max_block_error[c] + 0.05);
+        }
+        CHECK(quality.lag4_equal + 0.2 < old.lag4_equal);
+    }
+    host_free(pixels);
+}
+static void test_gradient_block_balance(void) {
+    uint16_t *pixels = host_alloc(sizeof(default_bg));
+    const uint32_t edges[][2] = {{0, 0xFFFFFF}, {0xE8D8C8, 0x05060A},
+                                 {0x1A1626, 0x030305}, {0xFFFFFF, 0}};
+    const int shifts[3] = {16, 8, 0};
+    for (unsigned i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        cover_render_gradient(pixels, edges[i][0], edges[i][1]);
+        for (int c = 0; c < 3; c++) {
+            const int t = ((edges[i][0] >> shifts[c]) & 255) >> (c == 1 ? 2 : 3);
+            const int b = ((edges[i][1] >> shifts[c]) & 255) >> (c == 1 ? 2 : 3);
+            for (int y0 = 0; y0 < UI_SCREEN_H; y0 += 6) {
+                const int y1 = y0 + 6 < UI_SCREEN_H ? y0 + 6 : UI_SCREEN_H;
+                for (int x0 = 0; x0 < UI_SCREEN_W; x0 += 6) {
+                    const int x1 = x0 + 6 < UI_SCREEN_W ? x0 + 6 : UI_SCREEN_W;
+                    int64_t actual = 0, reference = 0;
+                    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
+                        actual += gradient_raw(pixels, x, y, c);
+                        reference += gradient_reference_raw(t, b, y, true);
+                    }
+                    const int count = (x1 - x0) * (y1 - y0);
+                    const double error = (double)gradient_abs(actual * 16 - reference) /
+                                         (count * 16.0);
+                    CHECK(error < 0.2);
+                }
+            }
+        }
+    }
+    host_free(pixels);
+}
+
+static double gradient_block_mean(const uint16_t *pixels, int channel, int shift,
+                                  int x0, int y0, int x1, int y1)
+{
+    int64_t sum = 0;
+    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
+        sum += gradient_expand_code(gradient_raw(pixels, x, y, channel), shift);
+    }
+    return (double)sum / ((x1 - x0) * (y1 - y0));
+}
+
+static void test_gradient_no_block_grid(void) {
+    uint16_t *pixels = host_alloc(sizeof(default_bg));
+    const uint32_t top = 0xE8D8C8, bottom = 0x05060A;
+    const int shifts[3] = {3, 2, 3};
+    const int tops[3] = {gradient_expand((top >> 16) & 255, shifts[0]),
+                         gradient_expand((top >> 8) & 255, shifts[1]),
+                         gradient_expand(top & 255, shifts[2])};
+    const int bottoms[3] = {gradient_expand((bottom >> 16) & 255, shifts[0]),
+                            gradient_expand((bottom >> 8) & 255, shifts[1]),
+                            gradient_expand(bottom & 255, shifts[2])};
+    cover_render_gradient(pixels, top, bottom);
+    for (int axis = 0; axis < 2; axis++) {
+        double jump_error = 0;
+        unsigned blocks = 0;
+        for (int y0 = 0; y0 < UI_SCREEN_H; y0 += 6) {
+            const int y1 = y0 + 6 < UI_SCREEN_H ? y0 + 6 : UI_SCREEN_H;
+            for (int x0 = 0; x0 < UI_SCREEN_W; x0 += 6) {
+                const int x1 = x0 + 6 < UI_SCREEN_W ? x0 + 6 : UI_SCREEN_W;
+                if ((axis == 0 && x0 == 0) || (axis == 1 && y0 == 0)) continue;
+                for (int c = 0; c < 3; c++) {
+                    const double current = gradient_block_mean(pixels, c, shifts[c], x0, y0, x1, y1);
+                    const double previous = axis == 0
+                        ? gradient_block_mean(pixels, c, shifts[c], x0 - 6, y0, x0, y1)
+                        : gradient_block_mean(pixels, c, shifts[c], x0, y0 - 6, x1, y0);
+                    const double expected = axis == 0 ? 0
+                        : fabs((double)(tops[c] - bottoms[c]) *
+                               (gradient_reference_position(y0) -
+                                gradient_reference_position(y0 - 6)) / 65535.0);
+                    jump_error += fabs(fabs(current - previous) - expected);
+                }
+                blocks++;
+            }
+        }
+        CHECK(jump_error / (blocks * 3) < 0.35);
+    }
+    for (int axis = 0; axis < 2; axis++) {
+        int64_t interior = 0, boundary = 0;
+        unsigned interior_count = 0, boundary_count = 0;
+        for (int y = 1; y < UI_SCREEN_H - 1; y++) {
+            for (int x = 1; x < UI_SCREEN_W - 1; x++) {
+                const bool edge = axis == 0 ? ((x + 1) % 6) == 0 : ((y + 1) % 6) == 0;
+                const uint16_t current = pixels[y * UI_SCREEN_W + x];
+                const uint16_t next = axis == 0 ? pixels[y * UI_SCREEN_W + x + 1]
+                                                : pixels[(y + 1) * UI_SCREEN_W + x];
+                int64_t *sum = edge ? &boundary : &interior;
+                unsigned *count = edge ? &boundary_count : &interior_count;
+                for (int c = 0; c < 3; c++) {
+                    *sum += abs(gradient_expand_code(gradient_raw(&current, 0, 0, c), shifts[c]) -
+                                gradient_expand_code(gradient_raw(&next, 0, 0, c), shifts[c]));
+                }
+                (*count)++;
+            }
+        }
+        CHECK((long double)boundary / boundary_count <
+              (long double)interior / interior_count * 1.1L);
+    }
+    host_free(pixels);
+}
+
+static void test_gradient_randomized_cover_colors(void) {
+    uint16_t *pixels = host_alloc(sizeof(default_bg));
+    uint32_t rng = 0xC0FFEE;
+    double worst_mean = 0, worst_block = 0;
+    for (unsigned i = 0; i < 80; i++) {
+        uint32_t top;
+        if (i < 64) {
+            rng = rng * 1664525u + 1013904223u;
+            const uint32_t r = 14 + (rng >> 16) % 141;
+            rng = rng * 1664525u + 1013904223u;
+            const uint32_t g = 14 + (rng >> 16) % 141;
+            rng = rng * 1664525u + 1013904223u;
+            const uint32_t b = 22 + (rng >> 16) % 141;
+            top = (r << 16) | (g << 8) | b;
+        } else {
+            rng = rng * 1664525u + 1013904223u;
+            top = rng & 0xFFFFFF;
+        }
+        cover_render_gradient(pixels, top, 0x05060A);
+        const gradient_quality_t quality = gradient_measure(pixels, top, 0x05060A, true);
+        bool varied = false;
+        for (int c = 0; c < 3; c++) {
+            CHECK(quality.mean_error[c] < 0.05);
+            CHECK(quality.max_block_error[c] < 0.25);
+            if (quality.mean_error[c] > worst_mean) worst_mean = quality.mean_error[c];
+            if (quality.max_block_error[c] > worst_block) worst_block = quality.max_block_error[c];
+            varied |= quality.levels[c] > 4;
+        }
+        if (varied) CHECK(quality.lag4_equal < 0.95);
+    }
+    printf("80 random gradients: worst mean %.4f, block %.4f\n", worst_mean, worst_block);
+    host_free(pixels);
+}
+
+static void test_gradient_cover_colors_avoid_banding(void) {
     uint16_t *pixels = host_alloc(sizeof(default_bg));
     for (unsigned i = 0; i < 12; i++) {
         lv_image_dsc_t img = fixture_image(i == 0 ? 1 : 240, i == 0 ? 1 : 240, i * 13);
         if (i == 1 || i == 2) memset((void *)img.data, i == 1 ? 0 : 255, img.data_size);
         baseline_home_apply_cover_gradient(&img);
+        const gradient_quality_t old = gradient_measure(default_bg, cover_gradient_color(&img), 0x05060A, false);
         cover_render_gradient(pixels, cover_gradient_color(&img), 0x05060A);
-        CHECK(!memcmp(default_bg, pixels, sizeof(default_bg))); cover_jpeg_free(&img);
+        const gradient_quality_t quality = gradient_measure(pixels, cover_gradient_color(&img), 0x05060A, true);
+        for (int c = 0; c < 3; c++) {
+            CHECK(quality.mean_error[c] < 0.05);
+            CHECK(quality.max_block_error[c] < 0.25);
+            CHECK(quality.max_block_error[c] <= old.max_block_error[c] + 0.05);
+        }
+        CHECK(quality.lag4_equal + 0.2 < old.lag4_equal);
+        cover_jpeg_free(&img);
     }
     host_free(pixels);
 }
@@ -837,7 +1252,9 @@ CASES = [
     "resize_allocation_failure_placeholder",
     "gradient_allocation_failure_fallback", "lifecycle_stress", "resize_240_identity",
     "resize_wide", "resize_tall", "resize_odd_and_tiny", "resize_failure_preserves_input",
-    "gradient_matches_original_pixels", "gradient_color_matches_original",
+    "gradient_noise_quality", "gradient_perceptual_smoothness",
+    "gradient_constant_and_endpoints", "gradient_preserves_color_accuracy", "gradient_block_balance",
+    "gradient_no_block_grid", "gradient_randomized_cover_colors", "gradient_cover_colors_avoid_banding",
     "player_sequential_navigation", "player_list_tail_auto_differs", "player_all_wrap",
     "player_single_and_one_song", "player_publication_guards",
     "player_shuffle_peek_does_not_advance", "player_duplicate_paths_preserve_indices",
@@ -871,7 +1288,7 @@ def build_harness(directory, baseline_ref, sanitize):
         chunks.append(function(music, name, MUSIC))
     chunks.append(SUPPORT)
     dispatch = "\n".join(f'    if (!strcmp(argv[1], "{name}")) {{ test_{name}(); cleanup(); return 0; }}' for name in CASES)
-    chunks.append('int main(int argc, char **argv) { CHECK(argc == 2);\n' + dispatch + '\n    return 2;\n}\n')
+    chunks.append('int main(int argc, char **argv) { host_cover_storage_init(); CHECK(argc == 2);\n' + dispatch + '\n    return 2;\n}\n')
     for name, text in STUBS.items():
         dest = directory / name
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -882,7 +1299,7 @@ def build_harness(directory, baseline_ref, sanitize):
     command = shlex.split(os.environ.get("CC", "cc")) + [
         "-std=c11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
         "-Wno-unused-function", "-Wno-unused-variable", "-fno-omit-frame-pointer",
-        "-I", str(directory), "-I", str(ROOT / "main"), str(harness), str(SHUFFLE), "-o", str(exe),
+        "-I", str(directory), "-I", str(ROOT / "main"), str(harness), str(SHUFFLE), str(NOISE), "-o", str(exe), "-lm",
     ]
     if sanitize:
         # Non-PIE avoids intermittent GCC ASan shadow mapping collisions on Linux.

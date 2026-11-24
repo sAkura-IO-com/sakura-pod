@@ -57,6 +57,7 @@ idf_component_register(
         "core/ui/lvgl_ppa_accel.c"
         "core/ui/lvgl_mem.c"
         "core/ui/ui_font.c"
+        "core/ui/gradient_noise.c"
         "core/ui/fonts/ui_font_20.c"
         "core/ui/fonts/ui_font_24.c"
         "core/ui/fonts/ui_font_32.c"

@@ -24,6 +24,7 @@
 #include "core/storage/playlist_store.h"
 #include "core/ui/lvgl_port.h"
 #include "core/ui/ui_font.h"
+#include "core/ui/gradient_noise.h"
 #include "core/ui/ui_gesture.h"
 #include "core/ui/ui_status_bar.h"
 #include "core/ui/ui_header.h"
@@ -488,31 +489,95 @@ static bool cover_request_current(uint32_t revision)
     return current;
 }
 
+static uint32_t gradient_position(int y)
+{
+    return (uint32_t)lround(sqrt((double)y / (UI_SCREEN_H - 1)) * 65535.0);
+}
+
 static void cover_render_gradient(uint16_t *pixels, uint32_t top, uint32_t bottom)
 {
-    const int tr = (top >> 16) & 0xFF, tg = (top >> 8) & 0xFF, tb = top & 0xFF;
-    const int br = (bottom >> 16) & 0xFF, bg = (bottom >> 8) & 0xFF, bb = bottom & 0xFF;
-    static const int8_t bayer[4][4] = {
-        { 0, 8, 2, 10 }, { 12, 4, 14, 6 },
-        { 3, 11, 1, 9 }, { 15, 7, 13, 5 },
-    };
-    for (int y = 0; y < UI_SCREEN_H; y++) {
-        const int r = tr + (br - tr) * y / (UI_SCREEN_H - 1);
-        const int g = tg + (bg - tg) * y / (UI_SCREEN_H - 1);
-        const int b = tb + (bb - tb) * y / (UI_SCREEN_H - 1);
-        uint16_t row[4];
-        for (int x = 0; x < 4; x++) {
-            const int d = bayer[y & 3][x] - 8;
-            int rr = r + d, gg = g + d, bb2 = b + d;
-            if (rr < 0) rr = 0;
-            if (rr > 255) rr = 255;
-            if (gg < 0) gg = 0;
-            if (gg > 255) gg = 255;
-            if (bb2 < 0) bb2 = 0;
-            if (bb2 > 255) bb2 = 255;
-            row[x] = (uint16_t)(((rr >> 3) << 11) | ((gg >> 2) << 5) | (bb2 >> 3));
+    const int tr = ((top >> 16) & 0xFF) & ~7;
+    const int tg = ((top >> 8) & 0xFF) & ~3;
+    const int tb = (top & 0xFF) & ~7;
+    const int br = ((bottom >> 16) & 0xFF) & ~7;
+    const int bg = ((bottom >> 8) & 0xFF) & ~3;
+    const int bb = (bottom & 0xFF) & ~7;
+    if (tr == br && tg == bg && tb == bb) {
+        const uint16_t color = (uint16_t)((tr >> 3) << 11 | (tg >> 2) << 5 | (tb >> 3));
+        for (int i = 0; i < UI_SCREEN_W * UI_SCREEN_H; i++) pixels[i] = color;
+        return;
+    }
+    enum { BLOCK = 6, AREA = BLOCK * BLOCK };
+    const int steps[3] = {8, 4, 8};
+    const int shifts[3] = {3, 2, 3};
+    const int top_values[3] = {tr, tg, tb};
+    const int bottom_values[3] = {br, bg, bb};
+    /* 块内配平保证感知平均色，同时保留蓝噪声的高频无方向分布。 */
+    for (int y0 = 0; y0 < UI_SCREEN_H; y0 += BLOCK) {
+        const int y1 = y0 + BLOCK < UI_SCREEN_H ? y0 + BLOCK : UI_SCREEN_H;
+        int row_ideal[BLOCK][3];
+        for (int y = y0; y < y1; y++) {
+            const uint32_t position = gradient_position(y);
+            for (int c = 0; c < 3; c++) {
+                const int64_t blend = (int64_t)top_values[c] * (65535 - position) +
+                                      (int64_t)bottom_values[c] * position;
+                row_ideal[y - y0][c] = (int)(blend * 256 / 65535);
+            }
         }
-        for (int x = 0; x < UI_SCREEN_W; x++) pixels[y * UI_SCREEN_W + x] = row[x & 3];
+        for (int x0 = 0; x0 < UI_SCREEN_W; x0 += BLOCK) {
+            const int x1 = x0 + BLOCK < UI_SCREEN_W ? x0 + BLOCK : UI_SCREEN_W;
+            const int count = (x1 - x0) * (y1 - y0);
+            uint16_t block_pixels[AREA] = {0};
+            for (int c = 0; c < 3; c++) {
+                uint8_t values[AREA], priority[AREA];
+                bool selected[AREA] = {0};
+                int64_t actual = 0, target = 0;
+                int index = 0;
+                for (int y = y0; y < y1; y++) {
+                    const int ideal = row_ideal[y - y0][c];
+                    target += (int64_t)ideal * (x1 - x0);
+                    for (int x = x0; x < x1; x++, index++) {
+                        const uint8_t noise = gradient_noise_sample(c, x, y);
+                        int value = (ideal + noise * steps[c]) >> 8;
+                        value &= ~(steps[c] - 1);
+                        values[index] = (uint8_t)value;
+                        priority[index] = noise;
+                        actual += (int64_t)value * 256;
+                    }
+                }
+                const int64_t diff = target - actual;
+                const int64_t magnitude = diff < 0 ? -diff : diff;
+                const int adjust = (int)((magnitude + steps[c] * 128) /
+                                         (steps[c] * 256));
+                for (int n = 0; n < adjust; n++) {
+                    int best = -1;
+                    for (int i = 0; i < count; i++) {
+                        if (selected[i]) continue;
+                        if (diff > 0 && values[i] > 255 - steps[c]) continue;
+                        if (diff < 0 && values[i] < steps[c]) continue;
+                        if (best < 0 || (diff > 0 ? priority[i] > priority[best]
+                                                 : priority[i] < priority[best])) best = i;
+                    }
+                    if (best < 0) break;
+                    values[best] = (uint8_t)(diff > 0 ? values[best] + steps[c]
+                                                    : values[best] - steps[c]);
+                    selected[best] = true;
+                }
+                index = 0;
+                for (int y = y0; y < y1; y++) {
+                    for (int x = x0; x < x1; x++, index++) {
+                        block_pixels[index] |= (uint16_t)(values[index] >> shifts[c]) <<
+                                               (c == 0 ? 11 : c == 1 ? 5 : 0);
+                    }
+                }
+            }
+            int index = 0;
+            for (int y = y0; y < y1; y++) {
+                for (int x = x0; x < x1; x++, index++) {
+                    pixels[y * UI_SCREEN_W + x] = block_pixels[index];
+                }
+            }
+        }
     }
 }
 
