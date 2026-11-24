@@ -11,10 +11,10 @@ extern "C" {
 /* 按键事件类型（上键=PMU 电源键，下键=GPIO61） */
 typedef enum {
     BUTTON_EVENT_UP_SHORT,     /* 上键短按 */
-    BUTTON_EVENT_UP_LONG,      /* 上键长按（默认 1200ms，息屏 900ms） */
+    BUTTON_EVENT_UP_LONG,      /* 上键长按（亮屏 600ms，息屏 450ms） */
     BUTTON_EVENT_DOWN_SHORT,   /* 下键短按（抬起时上报） */
     BUTTON_EVENT_DOWN_LONG,    /* 下键长按（600ms，不需抬起） */
-    BUTTON_EVENT_BOTH,         /* 双键同时按下（全部抬起后上报一次） */
+    BUTTON_EVENT_BOTH,         /* 双键同时按下（第二个键去抖确认时上报一次） */
 } button_event_t;
 
 /* 按键事件回调（在按键任务上下文中调用，勿做耗时操作） */

@@ -56,6 +56,7 @@ static key_state_t s_keys[BTN_IDX_MAX] = {
 /* 交互状态：一次交互 = 从第一个键按下到所有键全部抬起 */
 static bool s_any_pressed = false;
 static bool s_simultaneous = false;
+static bool s_both_reported;
 
 /* 用户事件回调 */
 static button_event_cb_t s_cb = NULL;
@@ -160,14 +161,21 @@ static void button_scan(void)
                 /* 另一键已按住 → 只有两键按下时刻足够接近才算“双键同时按”。
                    若另一键已经按住很久（例如上键状态异常残留），不要把本次
                    单键操作吞成 BOTH，否则下键短按会变成息屏切换而不是音量。 */
-                const int other = 1 - i;
-                const int64_t now = esp_timer_get_time();
-                const bool close = s_keys[other].pressed &&
-                                   s_keys[other].press_start_us != 0 &&
-                                   (now - s_keys[other].press_start_us) <= 400000;
-                s_simultaneous = close;
+                if (!s_both_reported) {
+                    const int other = 1 - i;
+                    const int64_t now = esp_timer_get_time();
+                    const bool close = s_keys[other].pressed &&
+                                       s_keys[other].press_start_us != 0 &&
+                                       (now - s_keys[other].press_start_us) <= 400000;
+                    s_simultaneous = close;
+                    if (close) {
+                        s_both_reported = true;
+                        button_report(BUTTON_EVENT_BOTH);
+                    }
+                }
             } else {
                 s_simultaneous = false;
+                s_both_reported = false;
             }
             s_any_pressed = true;
         } else {
@@ -184,8 +192,8 @@ static void button_scan(void)
             /* 所有按键已抬起：本次交互结束 */
             s_any_pressed = false;
             if (s_simultaneous) {
-                button_report(BUTTON_EVENT_BOTH);
                 s_simultaneous = false;
+                s_both_reported = false;
             } else if (!was_long) {
                 button_report((i == BTN_IDX_UP) ? BUTTON_EVENT_UP_SHORT
                                                 : BUTTON_EVENT_DOWN_SHORT);
@@ -215,6 +223,10 @@ void button_service_init(void)
         .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&cfg));
+
+    s_any_pressed = false;
+    s_simultaneous = false;
+    s_both_reported = false;
 
     /* 以当前实际状态为去抖基线，但确认状态初始视为"抬起"：若开机时按键已被按住，去抖后仍能正确触发按下事件 */
     for (int i = 0; i < BTN_IDX_MAX; i++) {
