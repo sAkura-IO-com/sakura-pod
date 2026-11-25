@@ -301,9 +301,7 @@ void lvgl_port_init(void)
        会越过缓冲尾部（搬自上游 d7d6fb0）。
        ⚠ 分配逐级回退（/10 → /12 → /16）：DMA 连续块不够时降档并打日志，
        不 assert 挂启动。 */
-    static const uint8_t k_divs_wifi[] = { 16, 12, 10 };
-    /* 固定 /16：WiFi 需要内部 RAM 的 64KB 连续块，/10 在 UI 建好后
-       最大连续块只剩 ~31KB，运行中开启 WiFi 会 ESP_ERR_NO_MEM。 */
+    static const uint8_t k_divs_wifi[] = { 10, 12, 16 };
     const uint8_t *k_buf_divs = k_divs_wifi;
     const size_t k_buf_div_count = 3;
     uint8_t *buf1 = NULL;

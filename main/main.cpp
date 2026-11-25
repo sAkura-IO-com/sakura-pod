@@ -17,6 +17,7 @@
 #include "core/ui/lvgl_mem.h"
 #include "core/ui/lvgl_port.h"
 #include "core/ui/ui.h"
+#include "core/ui/apps/app_music.h"
 #include "core/utils/deep_worker.h"
 #include "core/utils/key_handler.h"
 #include "core/utils/power_service.h"
@@ -91,13 +92,32 @@ extern "C" void app_main(void)
     lvgl_port_start(panel);
     mem_log_mark("lvgl_task");
 
-    /* 3.1 电源服务：CPU 调频 + 自动息屏 + 触摸活动统计 */
+    /* 3. 先完成 UI 首帧，避免自动息屏守护在 SD/曲库初始化期间把屏幕关掉。 */
+    if (lvgl_port_lock(0)) {
+        /* LVGL 对象全放 PSRAM，给 WiFi 留内部连续块。 */
+        lvgl_mem_set_internal_prefer(false);
+
+        ui_font_init();
+        ui_font_init_fallback();
+        mem_log_mark("ui_font");
+
+        ui_theme_init(lv_display_get_default());
+        ui_init();
+        mem_log_mark("ui_init");
+
+        lv_refr_now(NULL);
+        ESP_ERROR_CHECK(display_set_brightness(config_store_get_brightness()));
+        lvgl_port_unlock();
+    }
+    mem_log_mark("first_frame");
+    esp_log_level_set("*", ESP_LOG_INFO);
+
+    /* 4. 电源与音频服务在首帧后启动，曲库后台任务随后异步加载。 */
     power_service_init();
     mem_log_mark("power_service");
     pod_audio_init();
     mem_log_mark("pod_audio");
 
-    /* 3.2 睡眠定时器（默认关闭，按 config_store 的 sleep_auto 决定是否开机自启） */
     sleep_timer_init();
     const uint32_t boot_sleep_min = sleep_timer_boot_autostart_min();
     if (boot_sleep_min > 0) {
@@ -111,45 +131,21 @@ extern "C" void app_main(void)
                             NULL, 0);
 #endif
 
-    /* 4. 触摸：异步初始化（含 400ms 复位），就绪后由回调接入 LVGL */
     touch_init();
     touch_register_ready_cb(on_touch_ready, NULL);
     mem_log_mark("touch_task");
 
-    /* 4.1 TF 卡：4-bit SDMMC 挂载（无卡只打日志，不阻断开机） */
     pod_fs_init();
     mem_log_mark("pod_fs");
+
+    music_library_start();
+    mem_log_mark("music_boot");
 
 #if CONFIG_POD_FONT_CHARSET_DUMP
     font_charset_dump();
 #endif
 
-    /* 5. 在持有 LVGL 锁的情况下装配 UI、立即刷新并点亮屏幕 */
-    if (lvgl_port_lock(0)) {
-        /* LVGL 对象全放 PSRAM，给 WiFi 留内部连续块；
-           保留内部堆给协议栈，绘制缓冲 /16 进一步留出连续空间。 */
-        lvgl_mem_set_internal_prefer(false);
-
-        /* TinyTTF 字体对象在 LVGL 锁内创建（内部走 lv_malloc） */
-        ui_font_init();
-        mem_log_mark("ui_font");
-
-        ui_theme_init(lv_display_get_default());
-        ui_init();
-        mem_log_mark("ui_init");
-
-        /* 强制同步刷出首帧，确保面板 GRAM 已有画面数据 */
-        lv_refr_now(NULL);
-
-        /* 恢复用户亮度（0~255），防止白屏闪烁且保证 SPI 总线互斥 */
-        ESP_ERROR_CHECK(display_set_brightness(config_store_get_brightness()));
-
-        lvgl_port_unlock();
-    }
-
-    mem_log_mark("first_frame");
-
-    /* 5.0 恢复上次的 WiFi 开关状态（异步；UI 首帧之后才启动协议栈） */
+    /* WiFi 在首帧和 SD 挂载之后恢复，避免与 UI 构建及 DMA 初始化争抢内存。 */
     net_infra_restore_saved();
 #if CONFIG_POD_AUDIO_SELFTEST
     audio_selftest_start();
