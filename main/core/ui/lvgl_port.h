@@ -19,8 +19,14 @@ bool lvgl_port_notify_flush_ready(esp_lcd_panel_io_handle_t panel_io,
                                   void *user_ctx);
 
 /**
- * @brief 初始化 LVGL 核心、显示驱动、片上 DMA 双缓冲及 tick
- * @note  可与 display_init() 并行；DMA 完成回调在上下文为空时使用默认 display。
+ * @brief 获取传递给 on_color_trans_done 的上下文指针
+ */
+void *lvgl_port_get_flush_ctx(void);
+
+/**
+ * @brief 初始化 LVGL 核心、显示驱动、片上 DMA 双缓冲及 2ms 心跳定时器
+ * @note  须在 display_init() 之前调用（确保 lvgl_port_get_flush_ctx() 返回有效指针），
+ *        或在 display_init() 之后通过 lvgl_port_bind_panel() 绑定面板句柄。
  */
 void lvgl_port_init(void);
 

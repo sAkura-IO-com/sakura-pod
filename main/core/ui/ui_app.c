@@ -5,7 +5,6 @@
 #include "core/ui/ui_app.h"
 
 #include "core/ui/apps/app_about.h"
-#include "core/ui/apps/app_bt.h"
 #include "core/ui/apps/app_wifi.h"
 #include "core/ui/apps/app_settings.h"
 #include "core/storage/config_store.h"
@@ -20,8 +19,6 @@ static const ui_app_entry_t k_apps[] = {
     { "novel", "小说", LV_SYMBOL_FILE, 0xF59E0B, 0xEF4444, NULL },
     { "wifi", "WiFi", LV_SYMBOL_WIFI, 0x0EA5E9, 0x06B6D4,
       &app_wifi_page_desc },
-    { "bluetooth", "蓝牙", LV_SYMBOL_BLUETOOTH, 0x3B82F6, 0x8B5CF6,
-      &app_bt_page_desc },
     { "keys", "密钥", LV_SYMBOL_DRIVE, 0x10B981, 0x06B6D4, NULL },
     { "files", "文件", LV_SYMBOL_DIRECTORY, 0x6366F1, 0x3B82F6, NULL },
 };

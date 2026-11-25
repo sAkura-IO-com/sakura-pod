@@ -23,7 +23,6 @@ idf_component_register(
         "core/audio_decoders/minimp3_impl.c"
         "core/audio_decoders/dr_flac_impl.c"
         "core/net/net_infra.c"
-        "core/net/bt_audio_profile.c"
         "core/storage/assets.c"
         "core/storage/config_store.c"
         "core/storage/fat_fast.c"
@@ -47,7 +46,6 @@ idf_component_register(
         "core/utils/sleep_timer.c"
         "core/utils/fake_shutdown.c"
         "core/api/pod_audio.c"
-        "core/api/pod_bt.c"
         "core/api/pod_config.c"
         "core/api/pod_fs.c"
         "core/api/pod_power.c"
@@ -82,7 +80,6 @@ idf_component_register(
         "core/ui/apps/app_about.c"
         "core/ui/apps/app_music.c"
         "core/ui/apps/app_wifi.c"
-        "core/ui/apps/app_bt.c"
     INCLUDE_DIRS 
         "."
     REQUIRES 
@@ -103,7 +100,6 @@ idf_component_register(
         esp_netif
         esp_event
         nvs_flash
-        bt
         esp-dsp
         esp_partition
         fatfs

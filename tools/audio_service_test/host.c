@@ -293,20 +293,19 @@ BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t ticks)
 void vQueueDelete(QueueHandle_t q)
 { pthread_mutex_destroy(&q->lock); pthread_cond_destroy(&q->changed); free(q); }
 
-/* Captures are never reset: watermarks are per start/flush epoch. Tests can
- * therefore detect stale or duplicated audio even across a sink reset. */
+/* Captures are never reset: tests can detect stale or duplicated audio across
+ * sink start/stop cycles. Completion watermarks are controlled independently. */
 #define CAPTURE_FRAMES 65536
 static struct {
     sink_view_t view;
     size_t credits, max_write;
     bool auto_complete;
     int16_t pcm[CAPTURE_FRAMES * 2];
-} sinks[SINK_COUNT];
+} sink;
 static pthread_mutex_t sink_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sink_changed;
 static pthread_t writer;
 static bool have_writer;
-static audio_bt_status_t bt_status;
 static void owner(void)
 {
     CHECK(host_is_renderer());
@@ -316,78 +315,64 @@ static void owner(void)
 void host_setup(void)
 {
     cond_init(&sink_changed);
-    for (unsigned i = 0; i < SINK_COUNT; ++i) {
-        sinks[i].max_write = 512;
-        sinks[i].view.epoch = 1;
-    }
+    sink.max_write = 512;
 }
-sink_view_t host_sink(int which)
+sink_view_t host_sink(void)
 {
     pthread_mutex_lock(&sink_lock);
-    sink_view_t result = sinks[which].view;
+    sink_view_t result = sink.view;
     pthread_mutex_unlock(&sink_lock);
     return result;
 }
-void host_sink_grant(int which, size_t frames)
+void host_sink_grant(size_t frames)
 {
-    pthread_mutex_lock(&sink_lock); sinks[which].credits += frames;
+    pthread_mutex_lock(&sink_lock); sink.credits += frames;
     pthread_cond_broadcast(&sink_changed); pthread_mutex_unlock(&sink_lock);
 }
-void host_sink_complete(int which, uint64_t watermark)
+void host_sink_complete(uint64_t watermark)
 {
     pthread_mutex_lock(&sink_lock);
-    CHECK(watermark >= sinks[which].view.completed && watermark <= sinks[which].view.submitted);
-    sinks[which].view.completed = watermark;
+    CHECK(watermark >= sink.view.completed && watermark <= sink.view.submitted);
+    sink.view.completed = watermark;
     pthread_mutex_unlock(&sink_lock); host_signal();
 }
-void host_sink_max_write(int which, size_t frames)
-{ pthread_mutex_lock(&sink_lock); sinks[which].max_write = frames; pthread_mutex_unlock(&sink_lock); }
-void host_sink_autocomplete(int which, bool enabled)
-{ pthread_mutex_lock(&sink_lock); sinks[which].auto_complete = enabled; pthread_mutex_unlock(&sink_lock); }
-void host_capture(int which, size_t start, size_t frames, int16_t *out)
+void host_sink_max_write(size_t frames)
+{ pthread_mutex_lock(&sink_lock); sink.max_write = frames; pthread_mutex_unlock(&sink_lock); }
+void host_sink_autocomplete(bool enabled)
+{ pthread_mutex_lock(&sink_lock); sink.auto_complete = enabled; pthread_mutex_unlock(&sink_lock); }
+void host_capture(size_t start, size_t frames, int16_t *out)
 {
     pthread_mutex_lock(&sink_lock);
-    CHECK(start + frames <= sinks[which].view.captured);
-    memcpy(out, sinks[which].pcm + 2 * start, frames * 2 * sizeof(*out));
+    CHECK(start + frames <= sink.view.captured);
+    memcpy(out, sink.pcm + 2 * start, frames * 2 * sizeof(*out));
     pthread_mutex_unlock(&sink_lock);
 }
-void host_assert_quiet(int which, size_t start)
+void host_assert_quiet(size_t start)
 {
     pthread_mutex_lock(&sink_lock);
-    for (size_t i = start * 2; i < sinks[which].view.captured * 2; ++i) CHECK(!sinks[which].pcm[i]);
+    for (size_t i = start * 2; i < sink.view.captured * 2; ++i) CHECK(!sink.pcm[i]);
     pthread_mutex_unlock(&sink_lock);
 }
-static esp_err_t sink_write(int which, const int16_t *pcm, size_t frames, uint32_t epoch, size_t *written)
+static esp_err_t sink_write(const int16_t *pcm, size_t frames, uint32_t ms, size_t *written)
 {
-    CHECK(pcm && written && frames <= 512);
+    CHECK(pcm && written && frames <= 512 && ms <= 20);
     pthread_mutex_lock(&sink_lock); owner();
-    if (which == BT && (!sinks[which].view.ready || epoch != sinks[which].view.epoch)) {
-        *written = 0;
-        pthread_mutex_unlock(&sink_lock);
-        return ESP_ERR_INVALID_STATE; /* disconnect may race a renderer snapshot */
-    }
-    CHECK(sinks[which].view.ready);
-    ++sinks[which].view.writes;
-    if (!sinks[which].credits) {
-        ++sinks[which].view.blocked; host_signal();
+    CHECK(sink.view.ready);
+    ++sink.view.writes;
+    if (!sink.credits) {
+        ++sink.view.blocked; host_signal();
         struct timespec deadline = after_ms(2);
         int r = pthread_cond_timedwait(&sink_changed, &sink_lock, &deadline);
         CHECK(!r || r == ETIMEDOUT);
     }
-    if (which == BT && (!sinks[which].view.ready || epoch != sinks[which].view.epoch)) {
-        *written = 0;
-        pthread_mutex_unlock(&sink_lock);
-        return ESP_ERR_INVALID_STATE;
-    }
     size_t n = frames;
-    if (n > sinks[which].credits) n = sinks[which].credits;
-    if (n > sinks[which].max_write) n = sinks[which].max_write;
-    CHECK(sinks[which].view.captured + n <= CAPTURE_FRAMES);
-    memcpy(sinks[which].pcm + sinks[which].view.captured * 2, pcm, n * 2 * sizeof(*pcm));
-    sinks[which].view.captured += n; sinks[which].credits -= n;
-    sinks[which].view.submitted += n;
-    if (sinks[which].auto_complete && (which == WIRED || bt_status.streaming))
-        sinks[which].view.completed = sinks[which].view.submitted;
+    if (n > sink.credits) n = sink.credits;
+    if (n > sink.max_write) n = sink.max_write;
+    CHECK(sink.view.captured + n <= CAPTURE_FRAMES);
+    memcpy(sink.pcm + sink.view.captured * 2, pcm, n * 2 * sizeof(*pcm));
+    sink.view.captured += n; sink.credits -= n;
+    sink.view.submitted += n;
+    if (sink.auto_complete) sink.view.completed = sink.view.submitted;
     *written = n;
     pthread_mutex_unlock(&sink_lock); host_signal();
     return n == frames ? ESP_OK : ESP_ERR_TIMEOUT;
@@ -396,97 +381,31 @@ esp_err_t audio_wired_start(uint32_t rate, uint8_t volume)
 {
     CHECK(rate == 32000 || rate == 44100 || rate == 48000);
     pthread_mutex_lock(&sink_lock); owner();
-    CHECK(!sinks[WIRED].view.ready);
-    sinks[WIRED].view.ready = true; ++sinks[WIRED].view.starts;
-    sinks[WIRED].view.submitted = sinks[WIRED].view.completed = 0;
-    sinks[WIRED].view.volume = volume;
+    CHECK(!sink.view.ready);
+    sink.view.ready = true; ++sink.view.starts;
+    sink.view.submitted = sink.view.completed = 0;
+    sink.view.volume = volume;
     pthread_mutex_unlock(&sink_lock); host_signal();
     return ESP_OK;
 }
 esp_err_t audio_wired_write(const int16_t *pcm, size_t frames, uint32_t ms, size_t *written)
-{ CHECK(ms <= 20); return sink_write(WIRED, pcm, frames, 0, written); }
+{ return sink_write(pcm, frames, ms, written); }
 void audio_wired_stop(void)
 {
     pthread_mutex_lock(&sink_lock); owner();
-    sinks[WIRED].view.ready = false; ++sinks[WIRED].view.stops;
-    sinks[WIRED].view.submitted = sinks[WIRED].view.completed = 0;
+    sink.view.ready = false; ++sink.view.stops;
+    sink.view.submitted = sink.view.completed = 0;
     pthread_mutex_unlock(&sink_lock); host_signal();
 }
 esp_err_t audio_wired_volume(uint8_t volume)
 {
-    pthread_mutex_lock(&sink_lock); owner(); CHECK(sinks[WIRED].view.ready);
-    sinks[WIRED].view.volume = volume; ++sinks[WIRED].view.volume_calls;
+    pthread_mutex_lock(&sink_lock); owner(); CHECK(sink.view.ready);
+    sink.view.volume = volume; ++sink.view.volume_calls;
     pthread_mutex_unlock(&sink_lock); host_signal(); return ESP_OK;
 }
-uint64_t audio_wired_completed_frames(void) { CHECK(host_is_renderer()); return host_sink(WIRED).completed; }
-uint64_t audio_wired_submitted_frames(void) { CHECK(host_is_renderer()); return host_sink(WIRED).submitted; }
-bool audio_wired_ready(void) { CHECK(host_is_renderer()); return host_sink(WIRED).ready; }
-static void bt_request(bool active)
-{
-    pthread_mutex_lock(&sink_lock); owner();
-    if (active && !sinks[BT].view.requested) ++sinks[BT].view.requests;
-    if (!active && sinks[BT].view.requested) ++sinks[BT].view.releases;
-    sinks[BT].view.requested = active;
-    pthread_mutex_unlock(&sink_lock); host_signal();
-}
-static esp_err_t bt_write(const int16_t *pcm, size_t frames, uint32_t epoch, size_t *written)
-{ return sink_write(BT, pcm, frames, epoch, written); }
-static uint32_t bt_flush(void)
-{
-    pthread_mutex_lock(&sink_lock); owner(); ++sinks[BT].view.flushes;
-    sinks[BT].view.submitted = sinks[BT].view.completed = 0;
-    uint32_t epoch = ++sinks[BT].view.epoch;
-    pthread_mutex_unlock(&sink_lock); host_signal();
-    return epoch;
-}
-static uint32_t bt_buffered(void)
-{
-    pthread_mutex_lock(&sink_lock);
-    uint32_t frames = (uint32_t)(sinks[BT].view.submitted - sinks[BT].view.completed);
-    pthread_mutex_unlock(&sink_lock);
-    return frames;
-}
-static void bt_progress(audio_bt_progress_t *progress)
-{
-    CHECK(host_is_renderer() && progress);
-    pthread_mutex_lock(&sink_lock);
-    *progress = (audio_bt_progress_t){.epoch = sinks[BT].view.epoch,
-                                    .consumed_frames = sinks[BT].view.completed};
-    pthread_mutex_unlock(&sink_lock);
-}
-static void bt_volume(uint8_t volume)
-{
-    pthread_mutex_lock(&sink_lock); owner(); sinks[BT].view.volume = volume;
-    ++sinks[BT].view.volume_calls;
-    pthread_mutex_unlock(&sink_lock); host_signal();
-}
-void host_bt_register(void)
-{
-    const audio_bt_sink_t ops = {.request_stream = bt_request, .write = bt_write,
-        .flush = bt_flush, .progress = bt_progress, .set_volume = bt_volume,
-        .buffered_frames = bt_buffered};
-    audio_service_register_bt(&ops);
-}
-void host_bt_status(bool connected, bool configured, bool streaming, uint32_t generation)
-{
-    bt_status = (audio_bt_status_t){.connected = connected, .configured = configured,
-        .streaming = streaming, .sample_rate = 48000, .channels = 2,
-        .absolute_volume = true, .generation = generation};
-    pthread_mutex_lock(&sink_lock);
-    /* The real bridge accepts PCM while configured, but only consumes after START. */
-    sinks[BT].view.ready = connected && configured;
-    if (sinks[BT].auto_complete && streaming)
-        sinks[BT].view.completed = sinks[BT].view.submitted;
-    pthread_mutex_unlock(&sink_lock);
-    audio_service_bt_update(&bt_status);
-}
-void host_bt_auto_flush(void)
-{
-    pthread_mutex_lock(&sink_lock); ++sinks[BT].view.flushes;
-    sinks[BT].view.submitted = sinks[BT].view.completed = 0;
-    ++sinks[BT].view.epoch;
-    pthread_mutex_unlock(&sink_lock); host_signal();
-}
+uint64_t audio_wired_completed_frames(void) { CHECK(host_is_renderer()); return host_sink().completed; }
+uint64_t audio_wired_submitted_frames(void) { CHECK(host_is_renderer()); return host_sink().submitted; }
+bool audio_wired_ready(void) { CHECK(host_is_renderer()); return host_sink().ready; }
 void config_store_set_volume_deferred(uint8_t volume)
 {
     CHECK(current_task && !strcmp(current_task->name, "audio_ctrl"));
@@ -504,10 +423,8 @@ void power_service_set_audio_active(bool active)
 }
 void host_dump(void)
 {
-    for (int i = 0; i < SINK_COUNT; ++i) {
-        sink_view_t s = host_sink(i);
-        fprintf(stderr, "%s submitted=%llu completed=%llu captured=%llu epoch=%u starts=%u stops=%u flushes=%u\n",
-            i == WIRED ? "wired" : "bt", (unsigned long long)s.submitted,
-            (unsigned long long)s.completed, (unsigned long long)s.captured, s.epoch, s.starts, s.stops, s.flushes);
-    }
+    sink_view_t s = host_sink();
+    fprintf(stderr, "wired submitted=%llu completed=%llu captured=%llu stops=%u blocked=%u\n",
+            (unsigned long long)s.submitted, (unsigned long long)s.completed,
+            (unsigned long long)s.captured, s.stops, s.blocked);
 }

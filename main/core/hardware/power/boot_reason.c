@@ -50,7 +50,6 @@ const char *boot_reason_wakeup_name(esp_sleep_wakeup_cause_t cause)
     case ESP_SLEEP_WAKEUP_UART0:     return "UART0";
     case ESP_SLEEP_WAKEUP_UART1:     return "UART1";
     case ESP_SLEEP_WAKEUP_UART2:     return "UART2";
-    case ESP_SLEEP_WAKEUP_BT:        return "BT";
     default:                         return "OTHER";
     }
 }

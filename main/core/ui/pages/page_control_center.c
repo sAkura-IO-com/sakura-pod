@@ -1,6 +1,6 @@
 /**
  * @file page_control_center.c
- * @brief 控制中心：WiFi/蓝牙真实状态 + 亮度/音量实时值
+ * @brief 控制中心：WiFi 真实状态 + 亮度/音量实时值
  */
 #include "core/ui/pages/page_control_center.h"
 
@@ -30,9 +30,7 @@ static int32_t s_bright_pending = 0;
 static lv_timer_t *s_tick = NULL;
 
 static lv_obj_t *s_wifi_tile = NULL;
-static lv_obj_t *s_bt_tile = NULL;
 static lv_obj_t *s_wifi_text = NULL;
-static lv_obj_t *s_bt_text = NULL;
 static lv_obj_t *s_info_label = NULL;
 static lv_obj_t *s_vol_slider = NULL;
 static lv_obj_t *s_bright_slider = NULL;
@@ -119,26 +117,7 @@ static void wifi_toggle_cb(lv_event_t *e)
     lv_obj_t *tile = (lv_obj_t *)lv_event_get_target(e);
     const bool on = !tile_on(tile);
     tile_set_on(tile, on);
-    if (on && s_bt_tile != NULL) {
-        tile_set_on(s_bt_tile, false);   /* 硬件互斥 */
-    }
     net_infra_wifi_set(on);
-}
-
-static void bt_toggle_cb(lv_event_t *e)
-{
-    if (ui_gesture_did_drag()) return;
-    if (s_long_fired) { s_long_fired = false; return; }
-    lv_obj_t *tile = (lv_obj_t *)lv_event_get_target(e);
-    const bool on = !tile_on(tile);
-    tile_set_on(tile, on);
-    if (on && s_wifi_tile != NULL) {
-        tile_set_on(s_wifi_tile, false);
-    }
-    if (pod_bt_set(on) != ESP_OK) {
-        tile_set_on(tile, !on);
-        pod_ui_toast("操作繁忙，请重试");
-    }
 }
 
 static void tile_pressed_cb(lv_event_t *e)
@@ -153,14 +132,6 @@ static void wifi_long_cb(lv_event_t *e)
     (void)e;
     s_long_fired = true;
     pod_ui_open_app("wifi");
-}
-
-static void bt_long_cb(lv_event_t *e)
-{
-    if (ui_gesture_did_drag()) return;
-    (void)e;
-    s_long_fired = true;
-    pod_ui_open_app("bluetooth");
 }
 
 static void app_tile_cb(lv_event_t *e)
@@ -205,16 +176,6 @@ static void tick_cb(lv_timer_t *t)
         lv_label_set_text(s_wifi_text,
                           net.wifi_connected ? "已连接"
                                              : (net.wifi_on ? "连接中" : "关闭"));
-    }
-
-    pod_bt_status_t bt;
-    pod_bt_get_status(&bt);
-    tile_set_on(s_bt_tile, bt.on);
-    if (s_bt_text != NULL) {
-        const char *text = !bt.on ? "关闭" : bt.connected ? "已连接" :
-                           bt.connecting ? "连接中" : bt.active ? "开启" :
-                           bt.last_error != ESP_OK ? "启动失败" : "启动中";
-        lv_label_set_text(s_bt_text, text);
     }
 
     /* 滑杆：拖动中不覆盖用户输入，其余时间跟随真实硬件/配置值 */
@@ -281,15 +242,11 @@ void page_control_center_ensure(lv_obj_t *page)
 
     s_wifi_tile = tile_make(grid, LV_SYMBOL_WIFI, "关闭", false,
                             wifi_toggle_cb, NULL, &s_wifi_text);
-    s_bt_tile = tile_make(grid, LV_SYMBOL_BLUETOOTH, "关闭", false,
-                          bt_toggle_cb, NULL, &s_bt_text);
     tile_make(grid, LV_SYMBOL_SETTINGS, "设置", false, app_tile_cb,
               ui_app_find("settings"), NULL);
 
     lv_obj_add_event_cb(s_wifi_tile, tile_pressed_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(s_wifi_tile, wifi_long_cb, LV_EVENT_LONG_PRESSED, NULL);
-    lv_obj_add_event_cb(s_bt_tile, tile_pressed_cb, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(s_bt_tile, bt_long_cb, LV_EVENT_LONG_PRESSED, NULL);
 
     ui_label(root, "亮度", ui_font_caption(), UI_COLOR_TEXT_2);
     s_bright_slider = ui_slider(root, UI_SCREEN_W - 2 * UI_PAGE_PAD_X, 0, 255,

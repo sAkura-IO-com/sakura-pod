@@ -3,7 +3,7 @@
  * @brief LVGL 9 自定义内存分配器：内部 RAM 优先，吃紧时自动溢出 PSRAM
  *
  * 搬自上游 core/ui/lvgl_mem.c 的 CUSTOM 分配器框架，但内存策略按下游实际
- * 反转：上游因 WiFi/BT/上千控件把对象全放 PSRAM；下游 demo 对象树小、内部
+ * 反转：上游因 WiFi/上千控件把对象全放 PSRAM；下游 demo 对象树小、内部
  * RAM 空闲 300KB+，而实测对象在内部 RAM 的遍历/布局速度显著快于 PSRAM
  * （上游 S3 数据 21 vs 11fps），所以**优先内部 RAM**。
  *
@@ -36,7 +36,7 @@ static const char *TAG = "lvgl_mem";
 #define LVGL_MEM_INTERNAL  (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #define LVGL_MEM_PSRAM     (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #define LVGL_MEM_ALIGN     64
-/* 内部 RAM 保留底线：低于它小分配也不再往内部塞，给 WiFi/BT 波动留余量 */
+/* 内部 RAM 保留底线：低于它小分配也不再往内部塞，给 WiFi 波动留余量 */
 #define LVGL_INTERNAL_RESERVE  (64 * 1024)
 /* 尺寸分流阈值：≥2KB 的是图层/图像缓冲（单笔 24KB 级），直接去 PSRAM——
    它们量大、生命周期短，放内部会把 DMA 池碎片化（实测 dma largest=124B）；
@@ -48,7 +48,7 @@ static const char *TAG = "lvgl_mem";
    小分配也溢出 PSRAM，让 WiFi 的分配/释放把池子重新合并出大块。
    2026-11 实测：8KB 护栏下，字体预栅格化/SD 挂载后 largest 掉到 7.8KB，
    WiFi 起不来；提到 32KB 后预栅格化的缓存节点全部走 PSRAM，保留住
-   BT 所需的 >21KB 连续块。 */
+   WiFi 所需的连续块。 */
 #define LVGL_DMA_POOL_GUARD    (32 * 1024)
 
 static bool s_spill_logged = false;

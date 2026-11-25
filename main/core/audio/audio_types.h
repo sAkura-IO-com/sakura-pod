@@ -19,7 +19,6 @@ typedef enum {
 typedef enum {
     AUDIO_ROUTE_NONE = 0,
     AUDIO_ROUTE_WIRED,
-    AUDIO_ROUTE_BLUETOOTH,
 } audio_route_t;
 
 typedef enum {
@@ -56,9 +55,7 @@ typedef struct {
     uint32_t sample_rate;
     uint8_t volume;
     uint8_t streams;
-    bool bluetooth_ready;
     bool media_blocked;
-    bool boot_pending;
     bool shutting_down;
     uint32_t underruns; /* Live-source starvation episodes, not missing frames. */
 } audio_system_status_t;

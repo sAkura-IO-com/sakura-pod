@@ -149,10 +149,9 @@ static void player_task(void *arg)
             seek_serial = requested;
             continue;
         }
-        /* The service permits boot-wait streams to prefill, but explicit pause must
-         * retain both its FIFO and the producer's not-yet-accepted PCM suffix. */
-        if (atomic_load(&s_paused) || status.interrupted ||
-            (status.paused && !system.boot_pending)) {
+        /* Explicit pause must retain both its FIFO and the producer's
+         * not-yet-accepted PCM suffix. */
+        if (atomic_load(&s_paused) || status.interrupted || status.paused) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(PLAYER_IO_MS));
             continue;
         }
@@ -163,7 +162,7 @@ static void player_task(void *arg)
                 reason = MP3_STOP_OUTPUT_ERROR;
                 break;
             }
-            /* Pause/seek/stop and boot resolution remain observable during drain. */
+            /* Pause/seek/stop remain observable during drain. */
             vTaskDelay(1);
             continue;
         }

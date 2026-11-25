@@ -83,11 +83,6 @@ static void wifi_row_cb(lv_event_t *e)
     pod_ui_open_app("wifi");
 }
 
-static void bt_row_cb(lv_event_t *e)
-{
-    pod_ui_open_app("bluetooth");
-}
-
 static void about_row_cb(lv_event_t *e)
 {
     pod_ui_open_app("about");
@@ -155,8 +150,6 @@ static void settings_build(ui_page_t *page, void *arg)
     (void)batt;
 
     ui_menu_row(list, LV_SYMBOL_WIFI, 0x0EA5E9, 0x06B6D4, "WiFi", wifi_row_cb);
-    ui_menu_row(list, LV_SYMBOL_BLUETOOTH, 0x3B82F6, 0x8B5CF6, "蓝牙",
-                bt_row_cb);
     ui_menu_row(list, LV_SYMBOL_LIST, 0x8B5CF6, 0xD946EF, "关于本机",
                 about_row_cb);
 

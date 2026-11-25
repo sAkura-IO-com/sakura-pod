@@ -126,10 +126,8 @@ static void build_content(void)
 
     size_t built = 0;
     for (size_t i = 0; i < total; i++) {
-        /* WiFi/蓝牙已在设置页有入口，应用列表不再重复展示；
-           注册表保留条目，控制中心/设置仍可通过 pod_ui_open_app 打开。 */
-        if (strcmp(apps[i].id, "wifi") == 0 ||
-            strcmp(apps[i].id, "bluetooth") == 0) {
+        /* WiFi 已在设置页有入口，应用列表不再重复展示。 */
+        if (strcmp(apps[i].id, "wifi") == 0) {
             continue;
         }
         cell_create(s_content, &apps[i], s_layout == UI_APP_LAYOUT_GRID);

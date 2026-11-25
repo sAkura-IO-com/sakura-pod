@@ -60,7 +60,7 @@ void ui_config_row_set_value(lv_obj_t *row, const char *value);
 /* 分组标题（灰色小字） */
 lv_obj_t *ui_section_label(lv_obj_t *parent, const char *text);
 
-/* 单行列表项：左主文本 / 右次要文本（WiFi/蓝牙附近设备） */
+/* 单行列表项：左主文本 / 右次要文本（WiFi 附近设备） */
 lv_obj_t *ui_list_row(lv_obj_t *parent, const char *left, const char *right,
                       lv_event_cb_t on_click);
 

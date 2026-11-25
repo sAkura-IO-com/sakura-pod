@@ -12,9 +12,7 @@ static atomic_bool s_ready;
 esp_err_t pod_audio_init(void)
 {
     if (atomic_load(&s_ready)) return ESP_OK;
-    bool boot_pending = config_store_get_bool("radio_bt", false) &&
-                        !config_store_get_bool("radio_wifi", false);
-    esp_err_t err = audio_service_init(config_store_get_volume(), boot_pending);
+    esp_err_t err = audio_service_init(config_store_get_volume());
     if (err == ESP_OK) atomic_store(&s_ready, true);
     return err;
 }

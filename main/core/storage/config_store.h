@@ -223,7 +223,7 @@ void config_store_notify_dispatch(void);
 void config_store_register_cb(config_store_cb_t cb, void *ctx);
 
 /* ---------------- 通用键值配置（app 用，持久化在 NVS） ----------------
- * 键名 ≤15 字符；建议用短前缀：wifi_ssid / bt_name / music_pos ...
+ * 键名 ≤15 字符；建议用短前缀：wifi_ssid / music_pos ...
  * 小配置放 NVS；大文件（播放列表、封面缓存）放 TF/pldata，不要塞这里。
  */
 

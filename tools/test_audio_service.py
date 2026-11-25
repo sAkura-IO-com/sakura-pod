@@ -2,8 +2,8 @@
 """Real audio_service/mixer/SRC pthread regression tests; each case is a fresh process.
 
 The host models only the RTOS primitives used by this service, not ESP scheduling
-priorities, DMA or the BT SDK. Sink credits and independent completion watermarks
-make backpressure deterministic. ASan/UBSan are on by default; leak detection is
+priorities or DMA. Sink credits and independent completion watermarks make
+backpressure deterministic. ASan/UBSan are on by default; leak detection is
 off because the service owns permanent threads and has no deinit API.
 """
 
@@ -119,15 +119,12 @@ STUBS = {
 }
 
 CASES = [
-    "four_producers_wired", "four_producers_bt", "stalled_sink_safety",
+    "four_producers_wired", "stalled_sink_safety",
     "cancel_pause", "cancel_flush", "cancel_close_reuse",
     "live_flush_receipt", "live_close_reuse_receipt",
     "drain_partial_native", "drain_partial_fir_tail",
-    "route_handoff_no_duplicate", "bt_buffer_watermarks", "bt_idle_silence", "bt_live_starvation_keeps_stream", "bt_track_gap_keeps_stream", "interrupt_gate", "disconnect_gate",
-    "resume_only_target", "command_epoch", "delayed_intent_epoch", "boot_success", "boot_failure",
-    "bt_suspend_start", "bt_suspend_flush_start", "bt_automatic_flush",
-    "local_volume_persistence", "remote_volume_no_echo",
-    "shutdown_waits_close", "shutdown_timeout",
+    "interrupt_gate", "resume_only_target", "command_epoch", "delayed_intent_epoch",
+    "local_volume_persistence", "shutdown_waits_close", "shutdown_timeout",
 ]
 
 
@@ -195,7 +192,7 @@ def main():
         result = unittest.main(argv=[sys.argv[0]] + remaining, exit=False).result
         print(f"Real service/renderer/control/mixer/SRC: {result.testsRun} cases; "
               f"{'no sanitizers' if args.no_sanitize else 'ASan+UBSan (no deinit, LSan off)'}. "
-              "pthread functional scheduling, not ESP priority/ISR/DMA/BT SDK validation.")
+              "pthread functional scheduling, not ESP priority/ISR/DMA validation.")
         return 0 if result.wasSuccessful() else 1
 
 

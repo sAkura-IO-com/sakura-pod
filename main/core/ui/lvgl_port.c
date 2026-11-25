@@ -132,14 +132,17 @@ bool lvgl_port_notify_flush_ready(esp_lcd_panel_io_handle_t panel_io,
                                   esp_lcd_panel_io_event_data_t *edata,
                                   void *user_ctx)
 {
-    (void)panel_io;
-    (void)edata;
-    (void)user_ctx;
-    lv_display_t *disp = lv_display_get_default();
+    lv_display_t *disp = (lv_display_t *)user_ctx;
     if (disp != NULL) {
         lv_display_flush_ready(disp);
     }
     return false;
+}
+
+/* 2. 供 display_init() 获取上下文指针 */
+void *lvgl_port_get_flush_ctx(void)
+{
+    return (void *)s_disp;
 }
 
 /* 3. CO5300 QSPI 硬件窗口偶数对齐回调（防止局部刷新坐标奇数导致偏移/花屏） */
@@ -289,19 +292,19 @@ void lvgl_port_init(void)
     lv_display_add_event_cb(s_disp, lvgl_rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
     lv_display_add_event_cb(s_disp, lvgl_render_event_cb, LV_EVENT_RENDER_START, NULL);
 
-    /* 双缓冲：V_RES/12（460×38×2B ≈ 35KB/块，双缓冲 70KB）——无线共存配置档：
-       WiFi/BT 控制器与 DMA 必须吃内部 RAM（WiFi 峰值 ~65KB、BT ~13KB DMA +
-       >21KB 连续块）。/12 在释放 LVGL IRAM 和应用 BSS 后仍能给 BT/I2S 留出
-       足够连续 DMA；/10 会把蓝牙开启时的 DMA 连续块压到约 11KB，导致 I2S
-       启动失败，因此不再上探。必须内部 DMA RAM——SPI 直发，否则每块触发
-       bounce 分配 + memcpy。
+    /* 双缓冲：V_RES/10（460×46×2B ≈ 41KB/块，双缓冲 83KB）——WiFi 内存档：
+       WiFi 控制器与 DMA 必须吃内部 RAM（峰值 ~65KB + >21KB 连续块），/4 的
+       211KB 会挤死它们；/10 在 XIP from PSRAM 下滚动仍 40fps。必须内部 DMA
+       RAM——SPI 直发，否则每块触发 bounce 分配 + memcpy。
        ⚠ 字节数向上取整到 64B 且按 LV_DRAW_BUF_ALIGN 对齐分配：PPA 要求
        out.buffer 与 buffer_size 都按 cache line 对齐，否则驱动内部 msync
        会越过缓冲尾部（搬自上游 d7d6fb0）。
-       ⚠ 分配逐级回退（/12 → /16 → /20）：DMA 连续块不够时降档并打日志，
+       ⚠ 分配逐级回退（/10 → /12 → /16）：DMA 连续块不够时降档并打日志，
        不 assert 挂启动。 */
-    static const uint8_t k_divs_radio[] = { 12, 16, 20 };
-    const uint8_t *k_buf_divs = k_divs_radio;
+    static const uint8_t k_divs_wifi[] = { 16, 12, 10 };
+    /* 固定 /16：WiFi 需要内部 RAM 的 64KB 连续块，/10 在 UI 建好后
+       最大连续块只剩 ~31KB，运行中开启 WiFi 会 ESP_ERR_NO_MEM。 */
+    const uint8_t *k_buf_divs = k_divs_wifi;
     const size_t k_buf_div_count = 3;
     uint8_t *buf1 = NULL;
     uint8_t *buf2 = NULL;
@@ -361,8 +364,8 @@ void lvgl_port_start(esp_lcd_panel_handle_t panel_handle)
 {
     s_panel_handle = panel_handle;
     /* 栈 12KB（上游值）：LVGL 9 绘制管线深，8KB 在重页面渲染时有溢出风险；
-       固定 Core 1：WiFi 和 BT 控制器/HOST 均固定在 Core 0，两者硬件互斥；
-       LVGL 独占 Core 1，避免蓝牙连接后的 BTC/BTU/HCI 调度拖慢滚动。 */
+       固定 Core 1：WiFi 任务 prio 23 在 Core 0（beacon 每 102ms 抢占），
+       LVGL 躲到 Core 1。 */
     xTaskCreatePinnedToCore(lvgl_port_task, "lvgl_task", 12 * 1024, NULL, 5,
                             &s_lvgl_task, 1);
 }

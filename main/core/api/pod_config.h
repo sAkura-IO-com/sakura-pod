@@ -2,10 +2,10 @@
  * @file pod_config.h
  * @brief 应用配置持久化接口（NVS）
  *
- * 适合保存小配置：WiFi SSID/密码、蓝牙名、界面选项、播放进度等。
+ * 适合保存小配置：WiFi SSID/密码、界面选项、播放进度等。
  * 大文件（播放列表、封面缓存）请放 TF 卡 / pldata 分区。
  *
- * 键名限制 1..15 字符（NVS 限制）；建议用短前缀：wifi_ssid、bt_name、app_xxx。
+ * 键名限制 1..15 字符（NVS 限制）；建议用短前缀：wifi_ssid、app_xxx。
  */
 #pragma once
 

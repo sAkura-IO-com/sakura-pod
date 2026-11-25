@@ -108,7 +108,7 @@ static void fake_shutdown_run(void *arg)
         return;
     }
 
-    /* 4. 无线电拆除与音频停止并行，避免蓝牙断开等待叠加到关机末尾。 */
+    /* 4. 无线电拆除与音频停止并行，避免 WiFi 断开等待叠加到关机末尾。 */
     const int64_t net_started_us = esp_timer_get_time();
     esp_err_t net_err = net_infra_shutdown_begin();
     if (net_err != ESP_OK) {

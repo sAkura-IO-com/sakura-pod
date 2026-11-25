@@ -1,6 +1,6 @@
 /**
  * @file page_control_center.h
- * @brief 控制中心（首页下拉）：WiFi/蓝牙/勿扰/省电 + 亮度/音量
+ * @brief 控制中心（首页下拉）：WiFi + 亮度/音量
  */
 #pragma once
 

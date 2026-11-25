@@ -366,7 +366,7 @@ static void music_boot_start(void)
     if (!blocked) s_m.task_running = true;
     portEXIT_CRITICAL(&s_bg_mux);
     if (blocked) return;
-    /* Core0：避开 Core1 上的 BT controller/host 与 LVGL，扫描期 SD/CPU 争用更小 */
+    /* Core0：避开 Core1 上的 LVGL，扫描期 SD/CPU 争用更小 */
     if (xTaskCreatePinnedToCore(music_boot_task, "music_boot", 16384, NULL, 5,
                                 NULL, 0) != pdPASS) {
         s_m.task_running = false;

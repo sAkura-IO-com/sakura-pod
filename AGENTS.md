@@ -106,7 +106,7 @@ const ui_page_desc_t foo_page_desc = {
 - 音乐首页是系统唯一首页（无表盘），全屏、无 header：封面 240、标题 32px
   内容字体、作者 24px、进度条在按钮上方、左右时间、透明控制按钮。
 - 仅首页允许下拉控制中心/上滑应用列表；其他音乐子页上下滑不打开抽屉。
-- 应用列表只剩设置/关于/小说/密钥/文件（WiFi/蓝牙/音乐入口已移除）。
+- 应用列表只剩设置/关于/小说/密钥/文件（WiFi 入口已移除）。
 - 文件夹/歌曲页均 100px 双行；歌曲第二行是内嵌 ARTIST，缺失时隐藏。
 - 歌曲显示顺序按首字母分组排序，只生成显示映射；播放/文件夹顺序不变。
 - 右侧索引栏仅歌曲页：A-Z/#，按下/拖动跳转；当前字母只高亮文字色。
@@ -181,8 +181,8 @@ const ui_page_desc_t foo_page_desc = {
 - 音乐 App 是系统首页：`文件夹(0) ← 歌曲(1) ← 首页(2) → 播放设置(3)`；
   首页右滑进歌曲、再右滑进文件夹，左滑进设置；无播放时首页右滑先到文件夹。
   旧的音乐下滑菜单已移除，重新扫描在播放设置页。
-- 控制中心：WiFi/蓝牙**长按进入对应页面**，短按开关；开启瓷砖文字为白色；
-  每秒刷新真实 WiFi/蓝牙/音量/亮度/电量状态。
+- 控制中心：WiFi **长按进入连接页**，短按开关；开启瓷砖文字为白色；
+  每秒刷新真实 WiFi/音量/亮度/电量状态。
 
 ## 电源 / 按键 / 盲操 / 关机
 
@@ -211,12 +211,12 @@ const ui_page_desc_t foo_page_desc = {
 
 - 小配置全部走 NVS：底层 `config_store_*`，应用层用 `core/api/pod_config.h`
   （`pod_config_get_str/int/bool/blob`）。键名 1~15 字符，建议短前缀：
-  `wifi_ssid`、`wifi_pass`、`bt_name`、`radio_wifi`、`radio_bt`、`bt_disc`。
+  `wifi_ssid`、`wifi_pass`、`radio_wifi`。
 - 大文件（播放列表、封面缓存）放 TF 卡 / `pldata` 分区，**不要塞 NVS**（只有 24KB）。
-- 已接入的持久化：亮度、音量、WiFi SSID/密码、蓝牙名/可发现/开关、应用布局、
+- 已接入的持久化：亮度、音量、WiFi SSID/密码/开关、应用布局、
   盲操、睡眠定时、自动息屏、电池保护、上次歌曲 + 播放秒数 + 是否在播。
 - 播放进度：每 30s、暂停/停止、关机前落盘；开机恢复歌曲并 seek 到上次位置。
-- `net_infra_restore_saved()` 在 UI 首帧后恢复 WiFi/BT 开关；WiFi/BT 硬件互斥。
+- `net_infra_restore_saved()` 在 UI 首帧后恢复 WiFi 开关。
 
 ## 无线连接页
 
@@ -226,20 +226,13 @@ const ui_page_desc_t foo_page_desc = {
 - `app_wifi`：进入页面**不自动开启 WiFi**，由用户点总开关；开启后持续扫描；
   已连接/已保存最多两行；附近列表点击进入「网络详情」页，可连接/取消保存；
   退出页面停止扫描，开关状态保留。
-- `app_bt`：总开关 → 已配对设备 → 附近设备（持续扫描）→ 蓝牙设置
-  （本机名称/可被发现/MAC）；附近设备点击进入详情，可删除配对。
 - 自动化测试开关：`core/net/net_infra.h` 的 `NET_AUTO_ENABLE_ON_PAGE`（默认 0）
-  置 1 后，进入 WiFi/蓝牙页面会自动开启对应无线并开始扫描；正式固件保持 0。
+  置 1 后，进入 WiFi 页面会自动开启 WiFi 并开始扫描；正式固件保持 0。
 - 扫描过程中**不清空列表**，完成后再整体替换；退出页面停止扫描。
-- 蓝牙音频：A2DP Source + AVRCP 已实现（`core/net/bt_audio_profile.c`），
-  系统音频经 `audio_service` 路由到有线 I2S/DAC 或蓝牙 PCM 桥接；
-  媒体异步命令与蓝牙 PCM 写入/进度/清空都携带 `epoch`，不要退回旧接口。
-- 无线开启时内存策略：LVGL 对象全放 PSRAM、绘制缓冲固定 /12，并为 WiFi/BT
-  和 I2S 保留足够内部连续 DMA；不要再上探 /10。
-- LVGL 任务固定 Core1；WiFi、BT 控制器/HOST、音频解码与渲染统一 Core0
-  （WiFi/BT 硬件互斥）。不要把 BT、`mp3_play` 或 `audio_out` 放回 Core1：
-  音频播放时解码/混音会持续抢占 LVGL，蓝牙滚动帧率从40+跌到20级。
-- 上电恢复无线开关在 `net_infra_restore_saved()`，必须发生在 UI 首帧之后。
+- WiFi 开启时内存策略：LVGL 对象全吃 PSRAM、绘制缓冲按 /10 → /12 → /16 回退，
+  为 WiFi 和 I2S 保留足够内部连续 DMA。
+- LVGL 任务固定 Core1；WiFi、音频解码与渲染统一 Core0，避免无线任务抢占刷屏。
+- 上电恢复 WiFi 开关在 `net_infra_restore_saved()`，必须发生在 UI 首帧之后。
 
 ## 定制输入键盘
 
@@ -280,10 +273,10 @@ const ui_page_desc_t foo_page_desc = {
 - 大型非 DMA/非 ISR 应用缓存（封面缓存、播放窗口、扫描结果）优先用
   `heap_caps_calloc(..., MALLOC_CAP_SPIRAM)`；静态名可用指针别名保持调用点不变。
   **不要用 `EXT_RAM_BSS_ATTR`**：与当前 PSRAM XIP 链接布局冲突。
-- 以下必须留内部 RAM：`net_ctrl` 栈/命令与事件队列、BT profile 事件队列、
-  休眠 retention 表、音频 `s_pcm` 与 `s_receipts`、DMA 直读缓冲。
-- LVGL 绘制缓冲固定 `V_RES/12` 双缓冲（约 70 KiB），回退顺序 `/16 → /20`；
-  不要上探 `/10`：蓝牙开启时 DMA 连续块会不足，I2S 无法分配。
+- 以下必须留内部 RAM：`net_ctrl` 栈/命令与事件队列、休眠 retention 表、
+  音频 `s_pcm` 与 `s_receipts`、DMA 直读缓冲。
+- LVGL 绘制缓冲优先 `V_RES/10` 双缓冲（约 83 KiB），回退顺序 `/12 → /16`；
+  WiFi 开启时 DMA 连续块不足会自动降档，不要移除回退。
 - 大列表必须用 `ui_vlist`，不要为每条数据创建一个 `lv_obj`。
 - 扫描期标签缓冲/目录指针/文件名放 PSRAM，避免挤占 SDMMC DMA 所需的内部大块；
   发现 `allocate_dma_buf: not enough mem` 优先查这里。
@@ -307,5 +300,5 @@ const ui_page_desc_t foo_page_desc = {
 - [ ] 左右快速甩页每次只走一页；首尾页不越界。
 - [ ] 左边缘右滑能返回；页面没有返回按钮。
 - [ ] 拖动抽屉/列表后松手不会误打开 App。
-- [ ] 内部 RAM > 80KB（WiFi/BT 关闭时），`dma largest` > 16KB。
+- [ ] 内部 RAM > 80KB（WiFi 关闭时），`dma largest` > 16KB。
 - [ ] 新增中文文案无方框（缺字会回退 16px 或空白）。

@@ -19,21 +19,15 @@
 #define SESSION_COUNT AUDIO_STREAM_LIMIT
 #define COMMAND_COUNT 16
 #define IDLE_STOP_MS 3000
-#define BT_IDLE_STOP_MS 300
-#define BT_START_FRAMES 2560u
-#define BT_LOW_FRAMES 2048u
-#define BT_HIGH_FRAMES 4096u
 #define PROGRESS_TIMEOUT_US 1000000LL
 #define CONTROL_TIMEOUT_MS 1200
 #define RENDER_LOCK_MS 10
-#define BT_OUTPUT_GAIN_Q15 16384u
 
 static const char *TAG = "audio_service";
 
 typedef struct {
     bool used;
     bool interrupted;
-    bool boot_wait;
     bool pending_output;
     bool staged_output;
     uint32_t generation;
@@ -65,15 +59,12 @@ typedef struct {
     uint32_t epoch;
 } command_t;
 
-typedef enum { VOLUME_LOCAL, VOLUME_REMOTE } volume_origin_t;
 typedef struct {
     uint8_t value;
     uint32_t revision;
-    volume_origin_t origin;
 } volume_snapshot_t;
 
 typedef struct {
-    uint32_t pcm_epoch;
     uint64_t end;
     uint8_t mask;
     audio_stream_t streams[AUDIO_STREAM_LIMIT];
@@ -97,26 +88,18 @@ static unsigned s_receipt_head, s_receipt_count;
 static uint64_t s_sink_sent;
 static uint32_t s_applied_epoch;
 static uint32_t s_activation;
-static audio_bt_sink_t s_bt_sink;
-static audio_bt_status_t s_bt;
-static uint32_t s_bt_binding_revision;
 static audio_system_status_t s_status;
 static atomic_bool s_inited;
 static atomic_bool s_blocked;
-static atomic_bool s_boot_pending;
 static atomic_bool s_shutdown;
 static atomic_bool s_sink_fault;
 static atomic_bool s_performance;
 static atomic_bool s_volume_dirty;
 static atomic_uint s_epoch;
-static volume_snapshot_t s_volume = { .value = 16, .origin = VOLUME_LOCAL };
+static volume_snapshot_t s_volume = { .value = 16 };
 static atomic_uint s_active_session;
 static atomic_uint s_shutdown_request;
 static atomic_uint s_shutdown_ack;
-static atomic_uint s_boot_result;
-static atomic_bool s_radio_preparing;
-static atomic_uint s_radio_request;
-static atomic_uint s_radio_ack;
 static atomic_uint s_gate_waiters;
 static int16_t *s_chunk;
 
@@ -152,11 +135,10 @@ static volume_snapshot_t volume_snapshot(void)
     return volume;
 }
 
-static void update_volume(uint8_t value, volume_origin_t origin)
+static void update_volume(uint8_t value)
 {
     portENTER_CRITICAL(&s_guard);
     s_volume.value = value > 30 ? 30 : value;
-    s_volume.origin = origin;
     ++s_volume.revision;
     portEXIT_CRITICAL(&s_guard);
     atomic_store(&s_volume_dirty, true);
@@ -191,15 +173,6 @@ static int session_index(audio_session_t session)
     return (int)slot;
 }
 
-static void bt_snapshot(audio_bt_status_t *status, audio_bt_sink_t *sink, uint32_t *binding_revision)
-{
-    portENTER_CRITICAL(&s_guard);
-    *status = s_bt;
-    *sink = s_bt_sink;
-    if (binding_revision) *binding_revision = s_bt_binding_revision;
-    portEXIT_CRITICAL(&s_guard);
-}
-
 static void apply_interrupt_locked(void)
 {
     uint32_t epoch = atomic_load(&s_epoch);
@@ -210,7 +183,6 @@ static void apply_interrupt_locked(void)
         stream_slot_t *slot = &s_streams[i];
         if (!slot->used || (!sink_fault && slot->config.usage != AUDIO_USAGE_MEDIA)) continue;
         slot->interrupted = true;
-        slot->boot_wait = false;
         slot->write_revision++;
         audio_mixer_pause(s_mixer, i, true);
         xSemaphoreGive(slot->space);
@@ -236,11 +208,11 @@ static void reset_delivery_locked(void)
     }
 }
 
-static void complete_delivery_locked(uint64_t completed, uint32_t pcm_epoch)
+static void complete_delivery_locked(uint64_t completed)
 {
     while (s_receipt_count) {
         receipt_t *receipt = &s_receipts[s_receipt_head];
-        if (receipt->pcm_epoch != pcm_epoch || receipt->end > completed) break;
+        if (receipt->end > completed) break;
         for (unsigned i = 0; i < AUDIO_STREAM_LIMIT; ++i) {
             stream_slot_t *slot = &s_streams[i];
             if (!(receipt->mask & (1u << i)) || !slot->used ||
@@ -288,36 +260,24 @@ static void renderer_task(void *arg)
 {
     (void)arg;
     audio_route_t route = AUDIO_ROUTE_NONE;
-    audio_bt_sink_t bt_sink = {0};
     uint32_t output_epoch = atomic_load(&s_epoch), stopped_request = 0;
-    uint32_t radio_request = 0;
-    uint32_t bt_generation = 0, pcm_epoch = 0, rate = 48000;
-    uint32_t volume_generation = 0, volume_revision = 0;
-    bool volume_bound = false, volume_capable = false;
-    bool bt_streaming = false, bt_refill = true;
+    uint32_t rate = 48000;
     uint8_t applied_volume = 255;
     bool clock_locked = false, gate_held = false, reset_needed = false;
     bool underrunning = false;
     size_t pending = 0, offset = 0;
-    bool pending_silence = false, bt_silence_sent = false;
     receipt_t receipt = {0};
     uint64_t last_completed = 0;
     int64_t last_work = -(IDLE_STOP_MS * 1000LL);
-    int64_t send_wait = 0, receipt_wait = 0, stream_wait = 0, lock_wait = 0;
+    int64_t send_wait = 0, receipt_wait = 0, lock_wait = 0;
     int64_t starve_log_at = 0;
 
     for (;;) {
-        audio_bt_status_t bt;
-        uint32_t binding_revision;
-        bt_snapshot(&bt, &bt_sink, &binding_revision);
         uint32_t epoch = atomic_load(&s_epoch);
         uint32_t request = atomic_load(&s_shutdown_request);
         if (epoch != output_epoch || request != stopped_request) {
             audio_wired_stop();
-            if (bt_sink.flush) pcm_epoch = bt_sink.flush();
-            if (bt_sink.request_stream) bt_sink.request_stream(false);
             pending = offset = 0;
-            pending_silence = bt_silence_sent = false;
             if (gate_held) { xSemaphoreGive(s_render_gate); gate_held = false; }
             output_epoch = epoch;
             stopped_request = request;
@@ -325,57 +285,11 @@ static void renderer_task(void *arg)
             route = AUDIO_ROUTE_NONE;
             applied_volume = 255;
             reset_needed = true;
-            send_wait = receipt_wait = stream_wait = lock_wait = 0;
+            send_wait = receipt_wait = lock_wait = 0;
             last_work = -(IDLE_STOP_MS * 1000LL);
-            bt_streaming = false;
-            bt_refill = true;
-        }
-        uint32_t radio = atomic_load(&s_radio_request);
-        if (radio != radio_request) {
-            audio_wired_stop();
-            pending = offset = 0;
-            pending_silence = bt_silence_sent = false;
-            if (gate_held) { xSemaphoreGive(s_render_gate); gate_held = false; }
-            radio_request = radio;
-            clock_locked = false;
-            route = AUDIO_ROUTE_NONE;
-            applied_volume = 255;
-            reset_needed = true;
-            send_wait = receipt_wait = stream_wait = lock_wait = 0;
-            bt_streaming = false;
-            bt_refill = true;
         }
 
-        bool bt_metered = bt_sink.buffered_frames != NULL;
-        uint32_t bt_buffered = bt_metered ? bt_sink.buffered_frames() : 0;
-        if (bt.streaming != bt_streaming) {
-            bt_streaming = bt.streaming;
-            bt_refill = !bt_metered || bt_buffered <= BT_LOW_FRAMES;
-            if (bt.streaming) {
-                bt_silence_sent = false;
-                ESP_LOGI(TAG, "BT stream start: rate=%u prime=%u frames low=%u high=%u",
-                         bt.sample_rate, bt_buffered, BT_LOW_FRAMES, BT_HIGH_FRAMES);
-            }
-        }
-
-        audio_bt_progress_t progress = {0};
-        if (route == AUDIO_ROUTE_BLUETOOTH) {
-            if (!bt_sink.progress || !bt_sink.write || !bt_sink.flush) {
-                interrupt_output();
-                continue;
-            }
-            bt_sink.progress(&progress);
-            if (progress.epoch != pcm_epoch) {
-                /* SDK reset cancels only in-flight mixing, never the original-rate FIFO. */
-                pcm_epoch = progress.epoch;
-                pending = offset = 0;
-                pending_silence = bt_silence_sent = false;
-                if (gate_held) { xSemaphoreGive(s_render_gate); gate_held = false; }
-                reset_needed = true;
-            }
-        } else if (route == AUDIO_ROUTE_WIRED) {
-            progress.consumed_frames = audio_wired_completed_frames();
-        }
+        uint64_t consumed = audio_wired_completed_frames();
         if (!render_lock()) {
             if (stalled(&lock_wait, true, false, esp_timer_get_time())) {
                 interrupt_output();
@@ -386,8 +300,8 @@ static void renderer_task(void *arg)
         apply_interrupt_locked();
         if (reset_needed) {
             reset_delivery_locked();
-            s_sink_sent = progress.consumed_frames;
-            last_completed = progress.consumed_frames;
+            s_sink_sent = consumed;
+            last_completed = consumed;
             receipt_wait = 0;
             reset_needed = false;
         }
@@ -402,18 +316,10 @@ static void renderer_task(void *arg)
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
             continue;
         }
-        if (atomic_load(&s_radio_preparing)) {
-            s_status.route = AUDIO_ROUTE_NONE;
-            atomic_store(&s_radio_ack, radio);
-            xSemaphoreGive(s_lock);
-            set_performance(false);
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
-            continue;
-        }
-        complete_delivery_locked(progress.consumed_frames, pcm_epoch);
+        complete_delivery_locked(consumed);
         bool work = audio_mixer_has_work(s_mixer);
         bool queued = s_receipt_count != 0;
-        bool has_live_media = false, has_idle_media = false;
+        bool has_live_media = false;
         size_t mixer_frames = 0;
         unsigned pending_streams = 0;
         for (unsigned i = 0; i < AUDIO_STREAM_LIMIT; ++i) {
@@ -421,8 +327,6 @@ static void renderer_task(void *arg)
             audio_mixer_state(s_mixer, i, &state);
             mixer_frames += state.buffered_frames;
             if (state.active && !state.paused && !state.drained) has_live_media = true;
-            if (s_streams[i].config.usage == AUDIO_USAGE_MEDIA && state.active &&
-                (state.paused || state.drained)) has_idle_media = true;
             if (s_streams[i].pending_output) ++pending_streams;
         }
         bool starving = has_live_media && !work && !gate_held && !queued;
@@ -433,73 +337,31 @@ static void renderer_task(void *arg)
         s_status.sample_rate = rate;
         xSemaphoreGive(s_lock);
 
-        if (bt_silence_sent && has_live_media && route == AUDIO_ROUTE_BLUETOOTH &&
-            bt.streaming && !gate_held && !pending) {
-            pcm_epoch = bt_sink.flush();
-            bt_sink.progress(&progress);
-            pending_silence = bt_silence_sent = false;
-            bt_refill = true;
-            reset_needed = true;
-        }
-
         int64_t now = esp_timer_get_time();
-        if (starving && route == AUDIO_ROUTE_BLUETOOTH && bt.streaming && now >= starve_log_at) {
+        if (starving && route == AUDIO_ROUTE_WIRED && now >= starve_log_at) {
             starve_log_at = now + 500000;
-            ESP_LOGW(TAG, "PCM starve: mixer=%u receipts=%u pending=%u bt=%u underruns=%u",
+            ESP_LOGW(TAG, "PCM starve: mixer=%u receipts=%u pending=%u underruns=%u",
                      (unsigned)mixer_frames, s_receipt_count, pending_streams,
-                     bt_buffered, s_status.underruns);
+                     s_status.underruns);
         }
-        bool bt_ready = bt.connected && bt.configured && bt_sink.write &&
-                        bt_sink.progress && bt_sink.flush;
-        bool waiting_bt_stream = route == AUDIO_ROUTE_BLUETOOTH && bt_ready && !bt.streaming;
         bool send_stalled = stalled(&send_wait, work || gate_held, false, now);
-        bool receipt_stalled = stalled(&receipt_wait, queued && !waiting_bt_stream,
-                                        progress.consumed_frames > last_completed, now);
-        bool stream_stalled = stalled(&stream_wait, waiting_bt_stream &&
-            (work || gate_held || queued), false, now);
-        last_completed = progress.consumed_frames;
-        if (send_stalled || receipt_stalled || stream_stalled) {
+        bool receipt_stalled = stalled(&receipt_wait, queued,
+                                       consumed > last_completed, now);
+        last_completed = consumed;
+        if (send_stalled || receipt_stalled) {
             ESP_LOGW(TAG, "output made no progress; pausing media");
             interrupt_output();
             continue;
         }
-        const int64_t idle_ms = route == AUDIO_ROUTE_BLUETOOTH ? BT_IDLE_STOP_MS : IDLE_STOP_MS;
-        bool warm = now - last_work < idle_ms * 1000LL;
-        bool request_stream = bt_ready && (has_live_media || work || gate_held || queued || warm);
-        if (route == AUDIO_ROUTE_BLUETOOTH && !bt.streaming && has_live_media &&
-            request_stream && (!bt_metered || bt_buffered < BT_START_FRAMES)) {
-            request_stream = false;
-        }
-        if (bt_sink.request_stream) {
-            bt_sink.request_stream(request_stream);
-        }
-        set_performance(has_live_media || work || gate_held || queued || (bt.streaming && warm));
+        bool warm = now - last_work < IDLE_STOP_MS * 1000LL;
+        set_performance(has_live_media || work || gate_held || queued);
         if (!has_live_media && !gate_held && !queued) clock_locked = false;
 
         volume_snapshot_t volume = volume_snapshot();
-        if (!bt.connected) volume_bound = false;
-        if (bt_ready && bt.absolute_volume && bt_sink.set_volume) {
-            bool binding = !volume_bound || volume_generation != bt.generation || !volume_capable;
-            /* Initial binding may sync saved volume, but never echo this peer's notification. */
-            bool initial_sync = binding && volume.revision == binding_revision;
-            if ((binding || volume_revision != volume.revision) &&
-                (volume.origin == VOLUME_LOCAL || initial_sync)) {
-                bt_sink.set_volume(volume.value);
-            }
-            volume_bound = true;
-            volume_generation = bt.generation;
-            volume_revision = volume.revision;
-        }
-        volume_capable = bt.absolute_volume;
 
         audio_route_t desired = AUDIO_ROUTE_WIRED;
-        if (bt_ready && (bt.streaming || route != AUDIO_ROUTE_WIRED || (!work && !gate_held && !queued))) {
-            desired = AUDIO_ROUTE_BLUETOOTH;
-        }
-        uint32_t desired_rate = desired == AUDIO_ROUTE_BLUETOOTH ? bt.sample_rate :
-                                (clock_locked ? rate : preferred);
-        bool changing = desired != route || desired_rate != rate ||
-                        (desired == AUDIO_ROUTE_BLUETOOTH && bt_generation != bt.generation);
+        uint32_t desired_rate = clock_locked ? rate : preferred;
+        bool changing = desired != route || desired_rate != rate;
         if (changing && !gate_held) {
             if (queued) {
                 ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5));
@@ -515,14 +377,9 @@ static void renderer_task(void *arg)
                 continue;
             }
             if (route == AUDIO_ROUTE_WIRED) audio_wired_stop();
-            if (route == AUDIO_ROUTE_BLUETOOTH || desired == AUDIO_ROUTE_BLUETOOTH) {
-                pcm_epoch = bt_sink.flush();
-            } else pcm_epoch = 0;
             rate = desired_rate;
             route = desired;
-            bt_generation = bt.generation;
             applied_volume = 255;
-            pending_silence = bt_silence_sent = false;
             reset_needed = true;
             if (render_lock()) {
                 s_status.sample_rate = rate;
@@ -531,35 +388,18 @@ static void renderer_task(void *arg)
             continue;
         }
 
-        bool bt_idle = route == AUDIO_ROUTE_BLUETOOTH && bt.streaming && has_idle_media && (warm || queued);
         if (!work && !gate_held && !queued && !has_live_media && !warm) {
             if (route == AUDIO_ROUTE_WIRED && audio_wired_ready()) {
                 audio_wired_stop();
                 s_sink_sent = last_completed = 0;
             }
-            if (bt_sink.request_stream) bt_sink.request_stream(false);
             set_performance(false);
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
             continue;
         }
-        if (route == AUDIO_ROUTE_BLUETOOTH && !bt.streaming) {
-            if (!has_live_media || (bt_metered && bt_buffered >= BT_START_FRAMES)) {
-                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
-                continue;
-            }
-        }
-        /* Keep an already-started BT stream fed until its short idle timeout. */
-        if (!work && !gate_held && !bt_idle) {
+        if (!work && !gate_held) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5));
             continue;
-        }
-        if (route == AUDIO_ROUTE_BLUETOOTH && bt.streaming && bt_metered) {
-            if (bt_buffered >= BT_HIGH_FRAMES) bt_refill = false;
-            else if (bt_buffered <= BT_LOW_FRAMES) bt_refill = true;
-            if (!bt_refill) {
-                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5));
-                continue;
-            }
         }
         if (route == AUDIO_ROUTE_WIRED) {
             bool starting = !audio_wired_ready();
@@ -604,7 +444,6 @@ static void renderer_task(void *arg)
                 continue;
             }
             memset(&receipt, 0, sizeof(receipt));
-            receipt.pcm_epoch = pcm_epoch;
             for (unsigned i = 0; i < AUDIO_STREAM_LIMIT; ++i) {
                 audio_mixer_stream_state_t state;
                 audio_mixer_state(s_mixer, i, &state);
@@ -614,11 +453,6 @@ static void renderer_task(void *arg)
                 receipt.revisions[i] = s_streams[i].revision;
             }
             bool produced = audio_mixer_render(s_mixer, s_chunk, AUDIO_RENDER_FRAMES, receipt.totals);
-            bool render_silence = !produced && receipt.mask == 0 && bt_idle;
-            if (render_silence) {
-                memset(s_chunk, 0, AUDIO_RENDER_FRAMES * 2 * sizeof(*s_chunk));
-                produced = true;
-            }
             for (unsigned i = 0; i < AUDIO_STREAM_LIMIT; ++i) {
                 if (produced && (receipt.mask & (1u << i))) {
                     s_streams[i].pending_output = true;
@@ -631,21 +465,8 @@ static void renderer_task(void *arg)
                 xSemaphoreGive(s_render_gate); gate_held = false;
                 continue;
             }
-            if (!render_silence) {
-                clock_locked = true;
-                last_work = esp_timer_get_time();
-            }
-            pending_silence = render_silence;
-            uint32_t gain = route == AUDIO_ROUTE_BLUETOOTH ? BT_OUTPUT_GAIN_Q15 : 32768u;
-            if (volume.value == 0) gain = 0;
-            else if (route == AUDIO_ROUTE_BLUETOOTH && !bt.absolute_volume) {
-                gain = volume.value * BT_OUTPUT_GAIN_Q15 / 30u;
-            }
-            if (gain != 32768) {
-                for (unsigned i = 0; i < AUDIO_RENDER_FRAMES * 2; ++i) {
-                    s_chunk[i] = (int16_t)((int32_t)s_chunk[i] * (int32_t)gain / 32768);
-                }
-            }
+            clock_locked = true;
+            last_work = esp_timer_get_time();
             pending = AUDIO_RENDER_FRAMES;
             offset = 0;
         }
@@ -654,11 +475,7 @@ static void renderer_task(void *arg)
             size_t written = 0;
             esp_err_t err;
             if (volume.value == 0) memset(s_chunk + offset * 2, 0, pending * 2 * sizeof(int16_t));
-            if (route == AUDIO_ROUTE_WIRED) {
-                err = audio_wired_write(s_chunk + offset * 2, pending, 20, &written);
-            } else {
-                err = bt_sink.write(s_chunk + offset * 2, pending, receipt.pcm_epoch, &written);
-            }
+            err = audio_wired_write(s_chunk + offset * 2, pending, 20, &written);
             if (written > pending) {
                 interrupt_output();
                 continue;
@@ -668,14 +485,9 @@ static void renderer_task(void *arg)
             s_sink_sent += written;
             if (written) {
                 send_wait = esp_timer_get_time();
-                if (pending_silence) bt_silence_sent = true;
-                else last_work = send_wait;
+                last_work = send_wait;
             }
             if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
-                audio_bt_progress_t current = {0};
-                if (route == AUDIO_ROUTE_BLUETOOTH) bt_sink.progress(&current);
-                if (err == ESP_ERR_INVALID_STATE && !written && route == AUDIO_ROUTE_BLUETOOTH &&
-                    current.epoch != pcm_epoch) continue;
                 ESP_LOGW(TAG, "sink write: %s", esp_err_to_name(err));
                 interrupt_output();
                 continue;
@@ -735,34 +547,12 @@ static void dispatch_all(audio_command_t command, uint32_t epoch)
     for (unsigned i = 0; i < SESSION_COUNT; ++i) if (sessions[i]) dispatch(sessions[i], command, epoch);
 }
 
-static void apply_boot_result(void)
-{
-    unsigned result = atomic_load(&s_boot_result);
-    if (!result || !atomic_load(&s_boot_pending)) return;
-    if (result == 2) audio_service_interrupt();
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    apply_interrupt_locked();
-    atomic_store(&s_boot_pending, false);
-    for (unsigned i = 0; i < AUDIO_STREAM_LIMIT; ++i) {
-        stream_slot_t *slot = &s_streams[i];
-        if (!slot->used || !slot->boot_wait) continue;
-        slot->boot_wait = false;
-        if (result == 1 && !slot->interrupted && !atomic_load(&s_shutdown)) {
-            audio_mixer_pause(s_mixer, i, false);
-        }
-        xSemaphoreGive(slot->space);
-    }
-    xSemaphoreGive(s_lock);
-    wake_renderer();
-}
-
 static void control_task(void *arg)
 {
     (void)arg;
     uint32_t seen_epoch = 0, seen_stop = 0;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
-        apply_boot_result();
         uint32_t epoch = atomic_load(&s_epoch);
         if (seen_epoch != epoch) {
             seen_epoch = epoch;
@@ -785,7 +575,7 @@ static void control_task(void *arg)
     }
 }
 
-esp_err_t audio_service_init(uint8_t volume, bool boot_pending)
+esp_err_t audio_service_init(uint8_t volume)
 {
     portENTER_CRITICAL(&s_guard);
     if (!s_init_lock) s_init_lock = xSemaphoreCreateMutexStatic(&s_init_storage);
@@ -808,9 +598,8 @@ esp_err_t audio_service_init(uint8_t volume, bool boot_pending)
     }
     if (!allocated) goto fail;
     portENTER_CRITICAL(&s_guard);
-    s_volume = (volume_snapshot_t) { .value = volume > 30 ? 30 : volume, .origin = VOLUME_LOCAL };
+    s_volume = (volume_snapshot_t) { .value = volume > 30 ? 30 : volume };
     portEXIT_CRITICAL(&s_guard);
-    atomic_store(&s_boot_pending, boot_pending);
     s_status.sample_rate = 48000;
     if (xTaskCreatePinnedToCore(control_task, "audio_ctrl", 7168, NULL, 5, &s_control, 0) != pdPASS) goto fail;
     if (xTaskCreatePinnedToCore(renderer_task, "audio_out", 7168, NULL, 10, &s_renderer, 0) != pdPASS) goto fail;
@@ -835,61 +624,6 @@ fail:
     return ESP_ERR_NO_MEM;
 }
 
-void audio_service_register_bt(const audio_bt_sink_t *sink)
-{
-    portENTER_CRITICAL(&s_guard);
-    if (sink) s_bt_sink = *sink;
-    else memset(&s_bt_sink, 0, sizeof(s_bt_sink));
-    portEXIT_CRITICAL(&s_guard);
-    wake_renderer();
-}
-
-void audio_service_bt_update(const audio_bt_status_t *status)
-{
-    if (!status) return;
-    portENTER_CRITICAL(&s_guard);
-    bool lost = s_bt.connected && !status->connected;
-    if (status->connected && (!s_bt.connected || s_bt.generation != status->generation)) {
-        s_bt_binding_revision = s_volume.revision;
-    }
-    s_bt = *status;
-    portEXIT_CRITICAL(&s_guard);
-    if (status->configured) audio_service_radio_ready();
-    if (lost) audio_service_interrupt();
-    wake_renderer();
-}
-
-void audio_service_remote_volume(uint8_t volume)
-{
-    update_volume(volume, VOLUME_REMOTE);
-}
-
-esp_err_t audio_service_prepare_radio(uint32_t timeout_ms)
-{
-    if (!atomic_load(&s_inited)) return ESP_ERR_INVALID_STATE;
-    atomic_store(&s_radio_preparing, true);
-    uint32_t request = atomic_fetch_add(&s_radio_request, 1) + 1;
-    wake_renderer();
-    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
-    while (atomic_load(&s_radio_ack) != request) {
-        if (esp_timer_get_time() >= deadline) {
-            atomic_store(&s_radio_preparing, false);
-            wake_renderer();
-            return ESP_ERR_TIMEOUT;
-        }
-        vTaskDelay(pdMS_TO_TICKS(5));
-    }
-    ESP_LOGI(TAG, "radio prepare %u: wired DMA released (largest=%u)", (unsigned)request,
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
-    return ESP_OK;
-}
-
-void audio_service_radio_ready(void)
-{
-    atomic_store(&s_radio_preparing, false);
-    wake_renderer();
-}
-
 void audio_service_interrupt(void)
 {
     portENTER_CRITICAL(&s_guard);
@@ -904,20 +638,12 @@ uint32_t audio_service_intent_epoch(void) { return atomic_load(&s_epoch); }
 
 bool audio_service_media_blocked(void)
 {
-    return atomic_load(&s_blocked) || atomic_load(&s_boot_pending) || atomic_load(&s_shutdown);
+    return atomic_load(&s_blocked) || atomic_load(&s_shutdown);
 }
 
 bool audio_service_needs_performance(void)
 {
     return atomic_load(&s_performance);
-}
-
-void audio_service_boot_resolved(bool bluetooth_available)
-{
-    if (!atomic_load(&s_boot_pending)) return;
-    unsigned expected = 0;
-    atomic_compare_exchange_strong(&s_boot_result, &expected, bluetooth_available ? 1u : 2u);
-    wake_control();
 }
 
 esp_err_t audio_service_open(const audio_stream_config_t *config, audio_stream_t *stream)
@@ -952,7 +678,6 @@ esp_err_t audio_service_open(const audio_stream_config_t *config, audio_stream_t
             slot->owner = xTaskGetCurrentTaskHandle();
             slot->producer = NULL;
             slot->interrupted = media && atomic_load(&s_blocked);
-            slot->boot_wait = media && atomic_load(&s_boot_pending) && !config->paused;
             slot->submitted = slot->canceled = slot->last_output = 0;
             slot->pending_output = false;
             slot->staged_output = false;
@@ -993,7 +718,7 @@ esp_err_t audio_service_write(audio_stream_t stream, const int16_t *pcm,
         audio_mixer_stream_state_t state = {0};
         if (stream_index(stream) == index) audio_mixer_state(s_mixer, index, &state);
         if (!state.active || state.eof || slot->interrupted || atomic_load(&s_shutdown) ||
-            revision != slot->write_revision || (state.paused && !slot->boot_wait)) {
+            revision != slot->write_revision || state.paused) {
             xSemaphoreGive(s_lock);
             err = ESP_ERR_INVALID_STATE;
             break;
@@ -1057,13 +782,11 @@ static esp_err_t change_stream(audio_stream_t stream, unsigned operation, uint16
     switch (operation) {
     case 0:
         slot->write_revision++;
-        slot->boot_wait = false;
         audio_mixer_pause(s_mixer, index, true);
         break;
     case 1:
         slot->interrupted = false;
-        slot->boot_wait = slot->config.usage == AUDIO_USAGE_MEDIA && atomic_load(&s_boot_pending);
-        audio_mixer_pause(s_mixer, index, slot->boot_wait);
+        audio_mixer_pause(s_mixer, index, false);
         break;
     case 2:
         slot->write_revision++;
@@ -1196,7 +919,7 @@ esp_err_t audio_service_beep(uint16_t hz, uint16_t ms, bool decay)
 
 esp_err_t audio_service_set_volume(uint8_t volume)
 {
-    update_volume(volume, VOLUME_LOCAL);
+    update_volume(volume);
     return ESP_OK;
 }
 
@@ -1220,13 +943,8 @@ void audio_service_status(audio_system_status_t *status)
     *status = s_status;
     for (unsigned i = 0; i < AUDIO_STREAM_LIMIT; ++i) if (s_streams[i].used) ++status->streams;
     xSemaphoreGive(s_lock);
-    audio_bt_status_t bt;
-    audio_bt_sink_t sink;
-    bt_snapshot(&bt, &sink, NULL);
-    status->bluetooth_ready = bt.connected && bt.configured;
     status->volume = volume_snapshot().value;
     status->media_blocked = atomic_load(&s_blocked);
-    status->boot_pending = atomic_load(&s_boot_pending);
     status->shutting_down = atomic_load(&s_shutdown);
 }
 
