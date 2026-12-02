@@ -93,6 +93,16 @@ menu "SakuraPod 应用配置"
         help
             优先走 esp_driver_jpeg 硬件解码，失败自动回退 esp_jpeg 软件解码。
 
+    config POD_COVER_STRESS
+        bool "封面压力测试：循环解码并渲染 SD 卡全部封面（调试用）"
+        default n
+        help
+            SD 挂载且曲库就绪后，用独立后台任务按顺序遍历所有歌曲：
+            cover_art_find → cover_jpeg_decode（硬件优先、失败回退软解）
+            → 在独立屏幕上按比例显示并同步重绘；一圈结束后从头再来，
+            每张封面打印路径、解码耗时，每圈打印 ok/noimg/fail 汇总。
+            用于无人值守复现硬件 JPEG 解码/渲染问题。正式固件关闭。
+
     config POD_LOW_BATT_PERCENT
         int "低电量提醒阈值（百分比）"
         default 15

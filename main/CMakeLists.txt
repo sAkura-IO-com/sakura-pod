@@ -4,6 +4,7 @@ idf_component_register(
         "core/diag/mem_log.c"
         "core/diag/audio_selftest.c"
         "core/diag/font_charset_dump.c"
+        "core/diag/cover_stress.c"
         "core/hardware/display.c"
         "core/hardware/touch.c"
         "core/hardware/rtc.c"

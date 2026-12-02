@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -41,6 +42,21 @@ static bool supported_rate(uint32_t rate)
            rate == 32000 || rate == 44100 || rate == 48000;
 }
 
+static const char *state_name(mp3_player_state_t state)
+{
+    return state == MP3_STATE_PLAYING ? "PLAYING" :
+           state == MP3_STATE_PAUSED ? "PAUSED" : "IDLE";
+}
+
+static void log_task_context(const char *what)
+{
+    ESP_LOGI(TAG, "%s: task=%s sp=%p stack_hwm=%u int_free=%u psram_free=%u",
+             what, pcTaskGetName(NULL), esp_cpu_get_sp(),
+             (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
 static void player_task(void *arg)
 {
     (void)arg;
@@ -53,12 +69,19 @@ static void player_task(void *arg)
     uint32_t position_base = s_start_position;
     uint32_t stream_epoch = s_start_epoch;
     size_t pending = 0, offset = 0;
-    bool started = false, eof = false;
+    bool started = false, eof = false, epoch_gate_logged = false;
+    mp3_player_state_t last_state = MP3_STATE_IDLE;
     char err[128] = "";
+
+    ESP_LOGI(TAG, "task enter: gen=%u session=%u paused=%d pos=%u epoch=%u path=%s",
+             (unsigned)generation, (unsigned)s_session, (int)atomic_load(&s_paused),
+             (unsigned)position_base, (unsigned)stream_epoch, s_path);
+    log_task_context("task enter ctx");
 
     if (atomic_load(&s_stop)) goto cleanup;
     FILE *probe = fopen(s_path, "rb");
     if (!probe) {
+        ESP_LOGW(TAG, "probe open failed: %s", s_path);
         reason = MP3_STOP_FILE_MISSING;
         goto cleanup;
     }
@@ -72,79 +95,148 @@ static void player_task(void *arg)
     sr = audio_decoder_sample_rate(dec);
     channels = audio_decoder_channels(dec);
     if (!supported_rate(sr) || (channels != 1 && channels != 2)) {
+        ESP_LOGW(TAG, "unsupported format: type=%s %uHz %uch", audio_decoder_type_name(dec),
+                 (unsigned)sr, (unsigned)channels);
         reason = MP3_STOP_FORMAT_UNSUPPORTED;
         goto cleanup;
     }
     atomic_store(&s_duration_s, (uint32_t)(audio_decoder_total_frames(dec) / sr));
     if (atomic_load(&s_duration_s) && position_base > atomic_load(&s_duration_s))
         position_base = atomic_load(&s_duration_s);
-    if (position_base && audio_decoder_seek(dec, position_base) != ESP_OK) position_base = 0;
+    ESP_LOGI(TAG, "decoder ready: type=%s %uHz %uch total=%llu frames duration=%us",
+             audio_decoder_type_name(dec), (unsigned)sr, (unsigned)channels,
+             (unsigned long long)audio_decoder_total_frames(dec),
+             (unsigned)atomic_load(&s_duration_s));
+    if (position_base) {
+        esp_err_t seek_err = audio_decoder_seek(dec, position_base);
+        ESP_LOGI(TAG, "restore seek: target=%us result=%s pos=%us",
+                 (unsigned)position_base, esp_err_to_name(seek_err),
+                 (unsigned)(seek_err == ESP_OK ? position_base : 0));
+        if (seek_err != ESP_OK) position_base = 0;
+    }
     started = position_base > 0; /* restoring/seeking exactly to EOF is not a bad track */
     atomic_store(&s_position_s, position_base);
     if (atomic_load(&s_stop)) goto cleanup;
 
-    pcm = heap_caps_malloc(sizeof(int16_t) * PLAYER_PCM_FRAMES * channels,
-                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!pcm) pcm = heap_caps_malloc(sizeof(int16_t) * PLAYER_PCM_FRAMES * channels,
-                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const size_t pcm_bytes = sizeof(int16_t) * PLAYER_PCM_FRAMES * channels;
+    const char *pcm_caps = "internal";
+    pcm = heap_caps_malloc(pcm_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!pcm) {
+        pcm_caps = "psram";
+        pcm = heap_caps_malloc(pcm_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!pcm) {
+        ESP_LOGE(TAG, "pcm alloc failed: bytes=%u int_free=%u psram_free=%u",
+                 (unsigned)pcm_bytes,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         reason = MP3_STOP_OUTPUT_ERROR;
         goto cleanup;
     }
+    ESP_LOGI(TAG, "pcm buffer: %u bytes at %p (%s) int_free=%u psram_free=%u",
+             (unsigned)pcm_bytes, pcm, pcm_caps,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     const pod_audio_stream_config_t config = {
         .sample_rate = sr, .channels = channels, .usage = AUDIO_USAGE_MEDIA,
         .session = s_session,
         .paused = atomic_load(&s_paused) || stream_epoch != pod_audio_intent_epoch(),
     };
-    if (pod_audio_stream_open(&config, &stream) != ESP_OK) {
+    esp_err_t open_err = pod_audio_stream_open(&config, &stream);
+    ESP_LOGI(TAG, "stream open: id=0x%08x api=%s sr=%u ch=%u paused=%d session=%u "
+                  "open_epoch=%u intent_epoch=%u int_free=%u psram_free=%u",
+             (unsigned)stream, esp_err_to_name(open_err), (unsigned)sr,
+             (unsigned)channels, (int)config.paused, (unsigned)s_session,
+             (unsigned)stream_epoch, (unsigned)pod_audio_intent_epoch(),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    if (open_err != ESP_OK) {
         reason = MP3_STOP_OUTPUT_ERROR;
         goto cleanup;
     }
     atomic_store(&s_stream, stream);
     /* Close the pause-before-open race without turning a boot wait into an explicit pause. */
-    if (atomic_load(&s_paused)) pod_audio_stream_pause(stream);
+    if (atomic_load(&s_paused)) {
+        esp_err_t pause_err = pod_audio_stream_pause(stream);
+        ESP_LOGI(TAG, "initial pause: id=0x%08x api=%s", (unsigned)stream,
+                 esp_err_to_name(pause_err));
+    }
 
     while (!atomic_load(&s_stop)) {
         if (atomic_exchange(&s_resume_requested, false)) {
             uint32_t epoch = atomic_load(&s_resume_epoch);
-            if (pod_audio_stream_resume_at(stream, epoch) == ESP_OK) {
+            esp_err_t resume_err = pod_audio_stream_resume_at(stream, epoch);
+            ESP_LOGI(TAG, "resume request: id=0x%08x epoch=%u api=%s", (unsigned)stream,
+                     (unsigned)epoch, esp_err_to_name(resume_err));
+            if (resume_err == ESP_OK) {
                 stream_epoch = epoch;
                 atomic_store(&s_paused, false);
+                epoch_gate_logged = false;
             }
         }
-        if (stream_epoch != pod_audio_intent_epoch()) {
+        uint32_t intent_epoch = pod_audio_intent_epoch();
+        if (stream_epoch != intent_epoch) {
             atomic_store(&s_paused, true);
+            if (!epoch_gate_logged) {
+                ESP_LOGW(TAG, "intent gate: stream_epoch=%u intent_epoch=%u, pausing",
+                         (unsigned)stream_epoch, (unsigned)intent_epoch);
+                epoch_gate_logged = true;
+            }
             pod_audio_stream_pause(stream);
         }
         pod_audio_system_status_t system;
         pod_audio_system_status(&system);
-        if (system.shutting_down) { reason = MP3_STOP_USER; break; }
+        if (system.shutting_down) {
+            ESP_LOGW(TAG, "system shutting down, stop playback");
+            reason = MP3_STOP_USER;
+            break;
+        }
         pod_audio_stream_status_t status;
-        if (pod_audio_stream_get_status(stream, &status) != ESP_OK) {
+        esp_err_t status_err = pod_audio_stream_get_status(stream, &status);
+        if (status_err != ESP_OK) {
+            ESP_LOGW(TAG, "stream status failed: id=0x%08x api=%s", (unsigned)stream,
+                     esp_err_to_name(status_err));
             reason = MP3_STOP_OUTPUT_ERROR;
             break;
         }
         /* Submitted is the sink boundary (not "heard at the headphones"). Never count
          * decoded, blocked-write, merely accepted, rendered or canceled frames as played. */
         atomic_store(&s_position_s, position_base + (uint32_t)(status.submitted_frames / sr));
-        atomic_store(&s_state, status.paused || status.interrupted || atomic_load(&s_paused)
-                                  ? MP3_STATE_PAUSED : MP3_STATE_PLAYING);
+        mp3_player_state_t state = status.paused || status.interrupted || atomic_load(&s_paused)
+                                  ? MP3_STATE_PAUSED : MP3_STATE_PLAYING;
+        atomic_store(&s_state, state);
+        if (state != last_state) {
+            ESP_LOGI(TAG, "state %s -> %s: submitted=%llu accepted=%llu rendered=%llu "
+                          "buffered=%u paused=%d interrupted=%d draining=%d pos=%us",
+                     state_name(last_state), state_name(state),
+                     (unsigned long long)status.submitted_frames,
+                     (unsigned long long)status.accepted_frames,
+                     (unsigned long long)status.rendered_frames,
+                     (unsigned)status.buffered_frames, (int)status.paused,
+                     (int)status.interrupted, (int)status.draining,
+                     (unsigned)atomic_load(&s_position_s));
+            last_state = state;
+        }
 
         uint32_t requested = atomic_load(&s_seek_serial);
         if (requested != seek_serial) {
             uint32_t target = atomic_load(&s_seek_target);
             uint32_t duration = atomic_load(&s_duration_s);
             if (duration && target > duration) target = duration;
-            pod_audio_stream_flush(stream); /* this stream only; never resume a safety gate */
+            esp_err_t flush_err = pod_audio_stream_flush(stream); /* this stream only; never resume a safety gate */
             pending = offset = 0;
             eof = false;
-            if (audio_decoder_seek(dec, target) == ESP_OK) {
+            esp_err_t seek_err = audio_decoder_seek(dec, target);
+            if (seek_err == ESP_OK) {
                 position_base = target;
                 if (target) started = true;
             } else {
                 position_base = atomic_load(&s_position_s);
-                ESP_LOGW(TAG, "seek to %u s failed", (unsigned)target);
             }
+            ESP_LOGI(TAG, "seek: target=%us flush=%s seek=%s pos=%us serial=%u",
+                     (unsigned)target, esp_err_to_name(flush_err),
+                     esp_err_to_name(seek_err), (unsigned)position_base,
+                     (unsigned)requested);
             atomic_store(&s_position_s, position_base);
             seek_serial = requested;
             continue;
@@ -157,8 +249,16 @@ static void player_task(void *arg)
         }
         if (eof) {
             esp_err_t result = pod_audio_stream_drain(stream, PLAYER_IO_MS);
-            if (result == ESP_OK) break; /* includes this stream's SRC/sink tail */
+            if (result == ESP_OK) {
+                ESP_LOGI(TAG, "drain complete: id=0x%08x submitted=%llu pos=%us",
+                         (unsigned)stream,
+                         (unsigned long long)status.submitted_frames,
+                         (unsigned)atomic_load(&s_position_s));
+                break; /* includes this stream's SRC/sink tail */
+            }
             if (result != ESP_ERR_TIMEOUT && result != ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(TAG, "drain failed: id=0x%08x api=%s", (unsigned)stream,
+                         esp_err_to_name(result));
                 reason = MP3_STOP_OUTPUT_ERROR;
                 break;
             }
@@ -169,11 +269,16 @@ static void player_task(void *arg)
         if (offset == pending) {
             int frames = audio_decoder_read(dec, pcm, PLAYER_PCM_FRAMES);
             if (frames < 0) {
+                ESP_LOGW(TAG, "decoder read failed: pos=%us",
+                         (unsigned)atomic_load(&s_position_s));
                 reason = MP3_STOP_DATA_CORRUPT;
                 break;
             }
             if (!frames) {
                 eof = true;
+                ESP_LOGI(TAG, "decoder EOF: pos=%us submitted=%llu",
+                         (unsigned)atomic_load(&s_position_s),
+                         (unsigned long long)status.submitted_frames);
                 continue;
             }
             started = true;
@@ -187,6 +292,9 @@ static void player_task(void *arg)
                                                   pending - offset, PLAYER_IO_MS, &written);
         offset += written; /* partial acceptance is valid even when result != ESP_OK */
         if (result != ESP_OK && result != ESP_ERR_TIMEOUT && result != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "stream write failed: id=0x%08x api=%s written=%u/%u",
+                     (unsigned)stream, esp_err_to_name(result), (unsigned)written,
+                     (unsigned)(pending - (offset - written)));
             reason = MP3_STOP_OUTPUT_ERROR;
             break;
         }
@@ -196,6 +304,12 @@ static void player_task(void *arg)
 cleanup:
     if (atomic_load(&s_stop)) reason = MP3_STOP_USER;
     else if (!started && reason == MP3_STOP_NATURAL) reason = MP3_STOP_DATA_CORRUPT;
+    ESP_LOGI(TAG, "cleanup begin: reason=%d gen=%u stream=0x%08x started=%d eof=%d "
+                  "pos_base=%u pos=%u pending=%u offset=%u",
+             (int)reason, (unsigned)generation, (unsigned)stream, (int)started, (int)eof,
+             (unsigned)position_base, (unsigned)atomic_load(&s_position_s),
+             (unsigned)pending, (unsigned)offset);
+    log_task_context("cleanup ctx");
     if (stream) {
         pod_audio_stream_status_t status;
         if (sr && pod_audio_stream_get_status(stream, &status) == ESP_OK)
@@ -203,19 +317,32 @@ cleanup:
         if (reason != MP3_STOP_NATURAL) {
             /* Stop submitting before potentially expensive decoder teardown. The
              * stream stays registered until its SD reader has actually closed. */
-            pod_audio_stream_pause(stream);
-            pod_audio_stream_flush(stream);
+            esp_err_t pause_err = pod_audio_stream_pause(stream);
+            esp_err_t flush_err = pod_audio_stream_flush(stream);
+            ESP_LOGI(TAG, "cleanup gate: stream=0x%08x pause=%s flush=%s",
+                     (unsigned)stream, esp_err_to_name(pause_err),
+                     esp_err_to_name(flush_err));
         }
     }
     free(pcm);
     /* A closed stream is the shutdown acknowledgement: release SD reads FIRST. */
-    if (dec) audio_decoder_close(dec);
+    if (dec) {
+        ESP_LOGI(TAG, "decoder close begin: type=%s", audio_decoder_type_name(dec));
+        audio_decoder_close(dec);
+        ESP_LOGI(TAG, "decoder close done");
+    }
     atomic_store(&s_stream, AUDIO_STREAM_INVALID);
-    if (stream) pod_audio_stream_close(stream);
+    if (stream) {
+        esp_err_t close_err = pod_audio_stream_close(stream);
+        ESP_LOGI(TAG, "stream close done: id=0x%08x api=%s", (unsigned)stream,
+                 esp_err_to_name(close_err));
+    }
     atomic_store(&s_state, MP3_STATE_IDLE);
     mp3_player_stopped_cb_t cb = s_stopped_cb;
     if (cb) cb(reason, generation);
-    ESP_LOGI(TAG, "player task exit (reason=%d, generation=%u)", reason, (unsigned)generation);
+    ESP_LOGI(TAG, "player task exit (reason=%d, generation=%u, stack_hwm=%u sp=%p)",
+             reason, (unsigned)generation,
+             (unsigned)uxTaskGetStackHighWaterMark(NULL), esp_cpu_get_sp());
     if (s_task_lock != NULL) xSemaphoreTake(s_task_lock, portMAX_DELAY);
     s_task = NULL;
     atomic_store(&s_running, false); /* final shared access before deleting this task */
@@ -251,8 +378,15 @@ esp_err_t mp3_player_start(const char *path, audio_session_t session, bool pause
         s_task_lock = xSemaphoreCreateMutexStatic(&s_task_lock_storage);
     }
     TaskHandle_t task = NULL;
+    ESP_LOGI(TAG, "start: path=%s session=%u paused=%d pos=%u gen=%u epoch=%u",
+             s_path, (unsigned)s_session, (int)paused, (unsigned)position_s,
+             (unsigned)generation, (unsigned)intent_epoch);
     if (task_create_psram_stack(player_task, "mp3_play", PLAYER_TASK_STACK, NULL,
                                 PLAYER_TASK_PRIO, &task, PLAYER_TASK_CORE) != pdPASS) {
+        ESP_LOGE(TAG, "create player task failed (stack=%u int free=%u psram free=%u)",
+                 (unsigned)PLAYER_TASK_STACK,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         atomic_store(&s_running, false);
         atomic_store(&s_state, MP3_STATE_IDLE);
         return ESP_ERR_NO_MEM;
@@ -260,6 +394,7 @@ esp_err_t mp3_player_start(const char *path, audio_session_t session, bool pause
     xSemaphoreTake(s_task_lock, portMAX_DELAY);
     if (atomic_load(&s_running)) s_task = task;
     xSemaphoreGive(s_task_lock);
+    ESP_LOGI(TAG, "start accepted: gen=%u task=%p", (unsigned)generation, (void *)task);
     return ESP_OK;
 }
 
@@ -281,13 +416,21 @@ esp_err_t mp3_player_pause(void)
     if (!atomic_load(&s_running)) return ESP_ERR_INVALID_STATE;
     mp3_player_interrupt();
     pod_audio_stream_t stream = atomic_load(&s_stream);
-    return stream ? pod_audio_stream_pause(stream) : ESP_OK;
+    esp_err_t err = stream ? pod_audio_stream_pause(stream) : ESP_OK;
+    ESP_LOGI(TAG, "pause request: stream=0x%08x api=%s", (unsigned)stream,
+             esp_err_to_name(err));
+    return err;
 }
 
 esp_err_t mp3_player_resume_at(uint32_t intent_epoch)
 {
     if (!atomic_load(&s_running) || atomic_load(&s_stop) ||
-        intent_epoch != pod_audio_intent_epoch()) return ESP_ERR_INVALID_STATE;
+        intent_epoch != pod_audio_intent_epoch()) {
+        ESP_LOGW(TAG, "resume rejected: running=%d stop=%d epoch=%u intent=%u",
+                 (int)atomic_load(&s_running), (int)atomic_load(&s_stop),
+                 (unsigned)intent_epoch, (unsigned)pod_audio_intent_epoch());
+        return ESP_ERR_INVALID_STATE;
+    }
     /* Producer applies this after open, with the original epoch validated again
      * under the service lock. No delayed resume can clear a newer interruption. */
     atomic_store(&s_resume_epoch, intent_epoch);
@@ -296,6 +439,7 @@ esp_err_t mp3_player_resume_at(uint32_t intent_epoch)
         if (atomic_load(&s_running) && s_task != NULL) xTaskNotifyGive(s_task);
         xSemaphoreGive(s_task_lock);
     }
+    ESP_LOGI(TAG, "resume request queued: epoch=%u", (unsigned)intent_epoch);
     return ESP_OK;
 }
 
@@ -323,9 +467,14 @@ esp_err_t mp3_player_wait_stopped(uint32_t timeout_ms)
 
 esp_err_t mp3_player_seek(uint32_t target_s)
 {
-    if (!atomic_load(&s_running)) return ESP_ERR_INVALID_STATE;
+    if (!atomic_load(&s_running)) {
+        ESP_LOGW(TAG, "seek rejected: not running (target=%us)", (unsigned)target_s);
+        return ESP_ERR_INVALID_STATE;
+    }
     atomic_store(&s_seek_target, target_s);
-    atomic_fetch_add(&s_seek_serial, 1);
+    uint32_t serial = atomic_fetch_add(&s_seek_serial, 1) + 1;
+    ESP_LOGI(TAG, "seek request queued: target=%us serial=%u", (unsigned)target_s,
+             (unsigned)serial);
     return ESP_OK;
 }
 

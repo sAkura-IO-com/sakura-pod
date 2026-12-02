@@ -89,6 +89,11 @@ void *heap_caps_calloc(size_t n, size_t width, unsigned caps)
     return calloc(n, width);
 }
 void heap_caps_free(void *p) { free(p); }
+size_t heap_caps_get_free_size(unsigned caps)
+{
+    (void)caps;
+    return 128 * 1024;
+}
 size_t heap_caps_get_largest_free_block(unsigned caps)
 {
     CHECK(caps == MALLOC_CAP_DMA);

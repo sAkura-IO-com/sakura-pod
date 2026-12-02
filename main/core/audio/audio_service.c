@@ -233,18 +233,22 @@ static void complete_delivery_locked(uint64_t completed)
 static void set_performance(bool active)
 {
     if (atomic_exchange(&s_performance, active) != active) {
+        ESP_LOGI(TAG, "performance -> %d", (int)active);
         power_service_set_audio_active(active);
     }
 }
 
-static void interrupt_output(void)
+static void interrupt_output(const char *reason)
 {
     /* A failed sink must not automatically replay an old SYSTEM FIFO either. */
     portENTER_CRITICAL(&s_guard);
+    uint32_t old_epoch = atomic_load(&s_epoch);
     atomic_store(&s_sink_fault, true);
     atomic_store(&s_blocked, true);
-    atomic_fetch_add(&s_epoch, 1);
+    uint32_t new_epoch = atomic_fetch_add(&s_epoch, 1) + 1;
     portEXIT_CRITICAL(&s_guard);
+    ESP_LOGW(TAG, "output interrupt (%s): epoch %u -> %u", reason,
+             (unsigned)old_epoch, (unsigned)new_epoch);
     wake_renderer();
     wake_control();
 }
@@ -292,7 +296,7 @@ static void renderer_task(void *arg)
         uint64_t consumed = audio_wired_completed_frames();
         if (!render_lock()) {
             if (stalled(&lock_wait, true, false, esp_timer_get_time())) {
-                interrupt_output();
+                interrupt_output("render lock stalled");
             }
             continue;
         }
@@ -350,7 +354,7 @@ static void renderer_task(void *arg)
         last_completed = consumed;
         if (send_stalled || receipt_stalled) {
             ESP_LOGW(TAG, "output made no progress; pausing media");
-            interrupt_output();
+            interrupt_output(send_stalled ? "send stalled" : "receipt stalled");
             continue;
         }
         bool warm = now - last_work < IDLE_STOP_MS * 1000LL;
@@ -372,15 +376,21 @@ static void renderer_task(void *arg)
             xSemaphoreGive(s_lock);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "mixer rate %u: %s", (unsigned)desired_rate, esp_err_to_name(err));
-                interrupt_output();
+                interrupt_output("mixer rate");
                 ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
                 continue;
             }
+            audio_route_t old_route = route;
+            uint32_t old_rate = rate;
             if (route == AUDIO_ROUTE_WIRED) audio_wired_stop();
             rate = desired_rate;
             route = desired;
             applied_volume = 255;
             reset_needed = true;
+            ESP_LOGI(TAG, "output switch: route %d -> %d, rate %u -> %u "
+                          "(preferred=%u clock_locked=%d live=%d)",
+                     (int)old_route, (int)route, (unsigned)old_rate, (unsigned)rate,
+                     (unsigned)preferred, (int)clock_locked, (int)has_live_media);
             if (render_lock()) {
                 s_status.sample_rate = rate;
                 xSemaphoreGive(s_lock);
@@ -411,9 +421,11 @@ static void renderer_task(void *arg)
             if (starting) {
                 s_sink_sent = last_completed = 0;
                 applied_volume = volume.value;
+                ESP_LOGI(TAG, "wired start: rate=%u volume=%u", (unsigned)rate,
+                         (unsigned)volume.value);
             } else if (applied_volume != volume.value) {
                 if (audio_wired_volume(volume.value) != ESP_OK) {
-                    interrupt_output();
+                    interrupt_output("volume set");
                     continue;
                 }
                 applied_volume = volume.value;
@@ -477,7 +489,9 @@ static void renderer_task(void *arg)
             if (volume.value == 0) memset(s_chunk + offset * 2, 0, pending * 2 * sizeof(int16_t));
             err = audio_wired_write(s_chunk + offset * 2, pending, 20, &written);
             if (written > pending) {
-                interrupt_output();
+                ESP_LOGE(TAG, "sink overrun: pending=%u written=%u", (unsigned)pending,
+                         (unsigned)written);
+                interrupt_output("sink overrun");
                 continue;
             }
             pending -= written;
@@ -489,7 +503,7 @@ static void renderer_task(void *arg)
             }
             if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
                 ESP_LOGW(TAG, "sink write: %s", esp_err_to_name(err));
-                interrupt_output();
+                interrupt_output("sink write");
                 continue;
             }
             if (pending) {
@@ -555,11 +569,13 @@ static void control_task(void *arg)
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
         uint32_t epoch = atomic_load(&s_epoch);
         if (seen_epoch != epoch) {
+            ESP_LOGW(TAG, "intent epoch %u -> %u", (unsigned)seen_epoch, (unsigned)epoch);
             seen_epoch = epoch;
             dispatch_all(AUDIO_COMMAND_INTERRUPTED, epoch);
         }
         uint32_t stop = atomic_load(&s_shutdown_request);
         if (seen_stop != stop) {
+            ESP_LOGW(TAG, "shutdown request %u -> %u", (unsigned)seen_stop, (unsigned)stop);
             seen_stop = stop;
             dispatch_all(AUDIO_COMMAND_STOP, stop);
         }
@@ -662,6 +678,8 @@ esp_err_t audio_service_open(const audio_stream_config_t *config, audio_stream_t
         return ESP_ERR_INVALID_ARG;
     }
     esp_err_t err = ESP_ERR_NO_MEM;
+    unsigned opened_slot = AUDIO_STREAM_LIMIT;
+    uint32_t opened_generation = 0;
     for (unsigned i = 0; i < AUDIO_STREAM_LIMIT; ++i) {
         stream_slot_t *slot = &s_streams[i];
         if (slot->used) continue;
@@ -682,11 +700,23 @@ esp_err_t audio_service_open(const audio_stream_config_t *config, audio_stream_t
             slot->pending_output = false;
             slot->staged_output = false;
             *stream = make_id(i, slot->generation);
+            opened_slot = i;
+            opened_generation = slot->generation;
         }
         break;
     }
     xSemaphoreGive(s_lock);
     wake_renderer();
+    ESP_LOGI(TAG, "stream open: id=0x%08x result=%s slot=%d gen=%u sr=%u ch=%u "
+                  "usage=%d session=%u paused=%d blocked=%d int_free=%u psram_free=%u",
+             (unsigned)*stream, esp_err_to_name(err),
+             opened_slot < AUDIO_STREAM_LIMIT ? (int)opened_slot : -1,
+             (unsigned)opened_generation, (unsigned)config->sample_rate,
+             (unsigned)config->channels, (int)config->usage,
+             (unsigned)config->session, (int)config->paused,
+             (int)audio_service_media_blocked(),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     return err;
 }
 
@@ -767,11 +797,23 @@ static esp_err_t change_stream(audio_stream_t stream, unsigned operation, uint16
     apply_interrupt_locked();
     int index = stream_index(stream);
     esp_err_t err = ESP_OK;
+    uint32_t generation = 0, revision = 0, write_revision = 0;
+    bool was_used = false, state_changed = true;
+    audio_mixer_stream_state_t before = {0};
     if (index < 0 || (atomic_load(&s_shutdown) && operation != 3)) {
         err = ESP_ERR_INVALID_STATE;
         goto done;
     }
     stream_slot_t *slot = &s_streams[index];
+    generation = slot->generation;
+    revision = slot->revision;
+    write_revision = slot->write_revision;
+    was_used = slot->used;
+    if (operation <= 2) {
+        audio_mixer_state(s_mixer, index, &before);
+        if (operation == 0) state_changed = !before.paused;
+        else if (operation == 1) state_changed = before.paused;
+    }
     if (operation == 1) {
         portENTER_CRITICAL(&s_guard);
         bool current = epoch == atomic_load(&s_epoch) && !atomic_load(&s_shutdown);
@@ -806,12 +848,23 @@ static esp_err_t change_stream(audio_stream_t stream, unsigned operation, uint16
         audio_mixer_gain(s_mixer, index, gain);
         break;
     }
+    revision = slot->revision;
+    write_revision = slot->write_revision;
     xSemaphoreGive(slot->space);
 done:
     xSemaphoreGive(s_lock);
     if (gate) {
         xSemaphoreGive(s_render_gate);
         atomic_fetch_sub(&s_gate_waiters, 1);
+    }
+    static const char *const op_names[] = { "pause", "resume", "flush", "close" };
+    if (operation <= 3 && (err != ESP_OK || state_changed)) {
+        ESP_LOGI(TAG, "stream %s: id=0x%08x result=%s slot=%d gen=%u rev=%u/%u "
+                      "was_used=%d paused_before=%d active_before=%d epoch=%u",
+                 op_names[operation], (unsigned)stream, esp_err_to_name(err), index,
+                 (unsigned)generation, (unsigned)revision, (unsigned)write_revision,
+                 (int)was_used, (int)before.paused, (int)before.active,
+                 (unsigned)epoch);
     }
     wake_renderer();
     return err;
@@ -838,7 +891,8 @@ esp_err_t audio_service_drain(audio_stream_t stream, uint32_t timeout_ms)
 {
     if (timeout_ms == UINT32_MAX) return ESP_ERR_INVALID_ARG;
     if (!atomic_load(&s_inited)) return ESP_ERR_INVALID_STATE;
-    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    int64_t started = esp_timer_get_time();
+    int64_t deadline = started + (int64_t)timeout_ms * 1000;
     bool first = true;
     uint32_t revision = 0;
     for (;;) {
@@ -867,10 +921,17 @@ esp_err_t audio_service_drain(audio_stream_t stream, uint32_t timeout_ms)
             audio_mixer_state(s_mixer, index, &state);
         }
         bool done = state.drained && !s_streams[index].pending_output;
+        uint64_t submitted = s_streams[index].submitted;
         SemaphoreHandle_t space = s_streams[index].space;
         xSemaphoreGive(s_lock);
         wake_renderer();
-        if (done) return ESP_OK;
+        if (done) {
+            ESP_LOGI(TAG, "drain done: id=0x%08x elapsed=%lld ms submitted=%llu",
+                     (unsigned)stream,
+                     (long long)((esp_timer_get_time() - started) / 1000),
+                     (unsigned long long)submitted);
+            return ESP_OK;
+        }
         TickType_t left = remaining_ticks(deadline);
         if (!left || xSemaphoreTake(space, left) != pdTRUE) return ESP_ERR_TIMEOUT;
     }
@@ -1060,7 +1121,8 @@ esp_err_t audio_service_shutdown(uint32_t timeout_ms)
 {
     if (timeout_ms == UINT32_MAX) return ESP_ERR_INVALID_ARG;
     if (!atomic_load(&s_inited)) return ESP_OK;
-    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    int64_t started = esp_timer_get_time();
+    int64_t deadline = started + (int64_t)timeout_ms * 1000;
     TaskHandle_t caller = xTaskGetCurrentTaskHandle();
     if (caller == s_control || caller == s_renderer) return ESP_ERR_INVALID_STATE;
     if (xSemaphoreTake(s_lock, remaining_ticks(deadline)) != pdTRUE) return ESP_ERR_TIMEOUT;
@@ -1082,19 +1144,38 @@ esp_err_t audio_service_shutdown(uint32_t timeout_ms)
     uint32_t request = atomic_load(&s_shutdown_request);
     portEXIT_CRITICAL(&s_guard);
     xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "shutdown begin: request=%u timeout=%u ms int_free=%u psram_free=%u",
+             (unsigned)request, (unsigned)timeout_ms,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     wake_renderer();
     wake_control();
     for (;;) {
-        if (xSemaphoreTake(s_lock, remaining_ticks(deadline)) != pdTRUE) return ESP_ERR_TIMEOUT;
+        if (xSemaphoreTake(s_lock, remaining_ticks(deadline)) != pdTRUE) {
+            ESP_LOGW(TAG, "shutdown timeout waiting lock: request=%u", (unsigned)request);
+            return ESP_ERR_TIMEOUT;
+        }
         bool closed = true;
+        unsigned open_streams = 0;
         for (unsigned i = 0; i < AUDIO_STREAM_LIMIT; ++i) {
-            if (s_streams[i].used) closed = false;
+            if (s_streams[i].used) {
+                closed = false;
+                ++open_streams;
+            }
             xSemaphoreGive(s_streams[i].space);
         }
         xSemaphoreGive(s_lock);
-        if (closed && atomic_load(&s_shutdown_ack) == request) return ESP_OK;
+        if (closed && atomic_load(&s_shutdown_ack) == request) {
+            ESP_LOGI(TAG, "shutdown done: request=%u elapsed=%lld ms", (unsigned)request,
+                     (long long)((esp_timer_get_time() - started) / 1000));
+            return ESP_OK;
+        }
         TickType_t left = remaining_ticks(deadline);
-        if (!left) return ESP_ERR_TIMEOUT;
+        if (!left) {
+            ESP_LOGW(TAG, "shutdown timeout: request=%u open_streams=%u", (unsigned)request,
+                     open_streams);
+            return ESP_ERR_TIMEOUT;
+        }
         TickType_t poll = pdMS_TO_TICKS(10);
         vTaskDelay(left < poll ? left : poll);
     }

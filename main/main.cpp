@@ -7,6 +7,9 @@
 #if CONFIG_POD_FONT_CHARSET_DUMP
 #include "core/diag/font_charset_dump.h"
 #endif
+#if CONFIG_POD_COVER_STRESS
+#include "core/diag/cover_stress.h"
+#endif
 #include "core/hardware/display.h"
 #include "core/hardware/power/boot_reason.h"
 #include "core/hardware/power/button_service.h"
@@ -140,6 +143,10 @@ extern "C" void app_main(void)
 
     music_library_start();
     mem_log_mark("music_boot");
+
+#if CONFIG_POD_COVER_STRESS
+    cover_stress_start();
+#endif
 
 #if CONFIG_POD_FONT_CHARSET_DUMP
     font_charset_dump();

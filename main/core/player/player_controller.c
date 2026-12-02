@@ -418,6 +418,9 @@ static void player_play_global(uint32_t global)
     const uint32_t generation = atomic_fetch_add(&s_play_generation, 1) + 1;
     const uint32_t epoch = atomic_load(&s_active_epoch);
     const bool paused = s_start_paused || atomic_load(&s_interrupted) || epoch != pod_audio_intent_epoch();
+    ESP_LOGI(TAG, "start gen=%u pos=%u epoch=%u paused=%d session=%u path=%s",
+             (unsigned)generation, (unsigned)pos, (unsigned)epoch, (int)paused,
+             (unsigned)s_session, s_path_buf);
     esp_err_t r = mp3_player_start(s_path_buf, s_session, paused, pos, generation, epoch);
     if (r != ESP_OK) {
         s_autoplay = false;
@@ -539,6 +542,8 @@ static void player_persist_position(void);
 static void player_cmd_play(uint32_t epoch)
 {
     mp3_player_state_t st = mp3_player_get_state();
+    ESP_LOGI(TAG, "play command: state=%d epoch=%u song=#%u",
+             (int)st, (unsigned)epoch, (unsigned)s_cur_global);
     if (st == MP3_STATE_IDLE) player_play_global(s_cur_global);
     else mp3_player_resume_at(epoch); /* explicit PLAY also releases a not-yet-observed boot gate */
 }
@@ -546,6 +551,9 @@ static void player_cmd_play(uint32_t epoch)
 static void player_cmd_pause(void)
 {
     s_autoplay = false;
+    ESP_LOGI(TAG, "pause command: state=%d pos=%us song=#%u",
+             (int)mp3_player_get_state(), (unsigned)mp3_player_get_position_s(),
+             (unsigned)s_cur_global);
     mp3_player_pause();
     player_persist_position();
     config_store_set_was_playing(false);
@@ -605,6 +613,9 @@ static void player_task(void *arg)
         if (atomic_exchange(&s_interrupt_pending, false)) {
             s_autoplay = false;
             bool stop = atomic_exchange(&s_stop_pending, false);
+            ESP_LOGW(TAG, "interrupt latch: stop=%d state=%d pos=%us",
+                     (int)stop, (int)mp3_player_get_state(),
+                     (unsigned)mp3_player_get_position_s());
             if (stop) mp3_player_stop();
             else mp3_player_pause();
             pod_audio_system_status_t system;
@@ -654,7 +665,12 @@ static void player_task(void *arg)
         case CMD_PREV:
             if (player_activate(msg.epoch)) player_play_global(player_manual_prev());
             break;
-        case CMD_SEEK: mp3_player_seek(msg.arg); break; /* seek is not a resume intent */
+        case CMD_SEEK: {
+            esp_err_t seek_err = mp3_player_seek(msg.arg); /* seek is not a resume intent */
+            ESP_LOGI(TAG, "seek command: target=%us result=%s", (unsigned)msg.arg,
+                     esp_err_to_name(seek_err));
+            break;
+        }
         case CMD_PLAY_SONG:
             if (msg.arg >= s_song_count || !player_activate(msg.epoch)) break;
             if (s_shuffle) player_shuffle_relocate(msg.arg);
@@ -692,6 +708,11 @@ static void player_task(void *arg)
             /* Completion belongs to one producer, not whichever song is current now.
              * USER/output cancellation must never enter the bad-track skip path. */
             mp3_player_stop_reason_t reason = (mp3_player_stop_reason_t)msg.arg;
+            ESP_LOGI(TAG, "finished: reason=%d gen=%u current_gen=%u autoplay=%d "
+                          "interrupted=%d blocked=%d",
+                     (int)reason, (unsigned)msg.generation,
+                     (unsigned)atomic_load(&s_play_generation), (int)s_autoplay,
+                     (int)atomic_load(&s_interrupted), (int)pod_audio_media_blocked());
             if (msg.generation != atomic_load(&s_play_generation)) break;
             if (reason == MP3_STOP_USER || reason == MP3_STOP_OUTPUT_ERROR) {
                 s_autoplay = false;
@@ -725,6 +746,9 @@ static void player_task(void *arg)
         case CMD_INTERRUPTED: break; /* handled by the lossless latch at loop top */
         case CMD_STOP:
             s_autoplay = false;
+            ESP_LOGI(TAG, "stop command: state=%d pos=%us song=#%u",
+                     (int)mp3_player_get_state(), (unsigned)mp3_player_get_position_s(),
+                     (unsigned)s_cur_global);
             config_store_set_was_playing(false);
             /* Stop preserves position, but explicitly disables automatic continuation. */
             if (mp3_player_get_state() != MP3_STATE_IDLE) {

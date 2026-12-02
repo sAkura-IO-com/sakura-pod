@@ -223,6 +223,37 @@ static void cover_hw_padded_size(jpeg_down_sampling_type_t sampling,
     *padded_h = (height + mcu_y - 1) / mcu_y * mcu_y;
 }
 
+/* 硬件解码失败时的缓冲隔离区：DMA2D 停止后可能仍有残余写回，立刻 free 会让
+   这块内存被重新分配并踩坏堆。先挂起，等下一次解码（通常 ≥100ms）再释放。 */
+static uint8_t *s_hw_quarantine = NULL;
+
+static void cover_hw_quarantine_release(void)
+{
+    if (s_hw_quarantine != NULL) {
+        free(s_hw_quarantine);
+        s_hw_quarantine = NULL;
+    }
+}
+
+static void cover_hw_quarantine_put(uint8_t *buf)
+{
+    cover_hw_quarantine_release();
+    s_hw_quarantine = buf;
+}
+
+/* 尾部 EOI 预检：部分内嵌封面缺少 FFD9，硬件解码会以 INVALID_STATE 失败，
+   软件解码则能容忍。提前拦截这类图，避免进入失败清理路径。 */
+static bool cover_jpeg_has_eoi(const uint8_t *jpeg, uint32_t len)
+{
+    uint32_t tail = len < 128 ? len : 128;
+    for (uint32_t i = tail; i >= 2; i--) {
+        if (jpeg[len - i] == 0xFF && jpeg[len - i + 1] == 0xD9) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* 懒创建解码引擎。返回 NULL 表示硬件路径不可用（此后一直走软件解码）。 */
 static jpeg_decoder_handle_t cover_hw_engine(void)
 {
@@ -253,6 +284,9 @@ static jpeg_decoder_handle_t cover_hw_engine(void)
 static esp_err_t cover_decode_hw(const uint8_t *jpeg, uint32_t len,
                                  lv_image_dsc_t *out)
 {
+    /* 上一轮失败缓冲此时已静置至少一次软件解码的时长，DMA 早已结束 */
+    cover_hw_quarantine_release();
+
     jpeg_decoder_handle_t engine = cover_hw_engine();
     if (engine == NULL) {
         return ESP_ERR_NOT_SUPPORTED;
@@ -270,6 +304,10 @@ static esp_err_t cover_decode_hw(const uint8_t *jpeg, uint32_t len,
         (info.width * info.height) % 8 != 0) {
         ESP_LOGW(TAG, "hw jpeg unsupported size: %ux%u",
                  (unsigned)info.width, (unsigned)info.height);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (!cover_jpeg_has_eoi(jpeg, len)) {
+        ESP_LOGD(TAG, "hw jpeg missing EOI, use sw");
         return ESP_ERR_NOT_SUPPORTED;
     }
 
@@ -305,7 +343,7 @@ static esp_err_t cover_decode_hw(const uint8_t *jpeg, uint32_t len,
     if (r != ESP_OK) {
         ESP_LOGW(TAG, "hw jpeg decode failed: %s，本次退回软件解码",
                  esp_err_to_name(r));
-        free(buf);
+        cover_hw_quarantine_put(buf);
         return r;
     }
 

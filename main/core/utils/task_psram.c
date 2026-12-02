@@ -21,12 +21,25 @@ BaseType_t task_create_psram_stack(TaskFunction_t task_func,
                                                      core_id,
                                                      MALLOC_CAP_SPIRAM);
     if (ret == pdPASS) {
+        ESP_LOGI(TAG, "task %s: stack=%u PSRAM handle=%p core=%d "
+                      "(int free=%u, spiram free=%u)",
+                 name, (unsigned)stack_bytes,
+                 (out_handle && *out_handle) ? (void *)*out_handle : NULL,
+                 (int)core_id,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         return ret;
     }
 
     /* 2. PSRAM 不可用/耗尽：回退内部 RAM（保持原有行为，不因省内存而丢功能） */
     ESP_LOGW(TAG, "task %s: PSRAM stack alloc failed, fallback to internal RAM",
              name);
-    return xTaskCreatePinnedToCore(task_func, name, stack_bytes, arg,
-                                   priority, out_handle, core_id);
+    ret = xTaskCreatePinnedToCore(task_func, name, stack_bytes, arg,
+                                  priority, out_handle, core_id);
+    ESP_LOGI(TAG, "task %s: stack=%u internal fallback ret=%d handle=%p "
+                  "(int free=%u)",
+             name, (unsigned)stack_bytes, (int)ret,
+             (out_handle && *out_handle) ? (void *)*out_handle : NULL,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    return ret;
 }

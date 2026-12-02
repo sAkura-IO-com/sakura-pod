@@ -5,8 +5,11 @@
 #include <string.h>
 #include <strings.h>
 
+#include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 /* 第三方解码库：minimp3 / dr_flac 的实现分别在 *_impl.c；OGG 使用 Tremor libvorbisidec… */
 #include "minimp3_ex.h"
@@ -19,6 +22,10 @@ static const char *TAG = "audio_dec";
 /* 解码器 stdio 读缓冲：MP3/FLAC 16KB，OGG 64KB。缓冲放 PSRAM，减少 FATFS 小读，同时不挤占内部 RAM */
 #define DECODER_IO_BUF_SIZE (16 * 1024)
 #define OGG_IO_BUF_SIZE     (64 * 1024)
+
+/* Long playback diagnostics: one line every ~20-30 s, not per PCM block. */
+#define DECODER_READ_LOG_PERIOD 2048
+#define FLAC_IO_LOG_PERIOD      4096
 
 typedef struct {
     FILE *fp;
@@ -36,6 +43,8 @@ struct audio_decoder {
     uint32_t sample_rate;
     uint32_t channels;
     uint64_t total_frames;
+    uint64_t read_calls;
+    uint64_t frames_decoded;
     union {
         mp3_stream_t mp3;
         flac_stream_t flac;
@@ -43,6 +52,9 @@ struct audio_decoder {
     } u;
     char *io_buf;   /* MP3/FLAC/OGG 共用的 stdio 缓冲（close 时释放） */
 };
+
+static uint32_t s_flac_io_calls;
+static uint64_t s_flac_io_bytes;
 
 /* fopen 后、任何流 I/O 前调用；失败返回 NULL（继续无缓冲读写）。
  * 默认 PSRAM（不挤占内部 DMA 池）；若日志显示读错误，再排查 SDMMC 兼容性。 */
@@ -67,9 +79,11 @@ static char *attach_io_buf(FILE *fp, size_t size)
         free(buf);
         return NULL;
     }
-    ESP_LOGD(TAG, "io_buf %u B at %p (int free=%u largest=%u)", (unsigned)size,
-             buf, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    ESP_LOGI(TAG, "io_buf %u B at %p (int free=%u largest=%u psram free=%u)",
+             (unsigned)size, buf,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     return buf;
 }
 
@@ -87,7 +101,25 @@ static int mp3_seek_cb(uint64_t position, void *user_data)
 
 static size_t flac_read_cb(void *user_data, void *out, size_t bytes)
 {
-    return fread(out, 1, bytes, (FILE *)user_data);
+    FILE *fp = (FILE *)user_data;
+    size_t got = fread(out, 1, bytes, fp);
+    uint32_t call = ++s_flac_io_calls;
+    s_flac_io_bytes += got;
+    if (got < bytes && ferror(fp)) {
+        ESP_LOGW(TAG, "FLAC io error: call=%u req=%u got=%u pos=%ld feof=%d ferror=%d",
+                 (unsigned)call, (unsigned)bytes, (unsigned)got, ftell(fp),
+                 feof(fp), ferror(fp));
+    }
+    if (call % FLAC_IO_LOG_PERIOD == 0) {
+        ESP_LOGI(TAG, "FLAC io heartbeat: call=%u req=%u got=%u total=%llu pos=%ld "
+                      "feof=%d ferror=%d task=%s sp=%p stack_hwm=%u psram_free=%u",
+                 (unsigned)call, (unsigned)bytes, (unsigned)got,
+                 (unsigned long long)s_flac_io_bytes, ftell(fp), feof(fp), ferror(fp),
+                 pcTaskGetName(NULL), esp_cpu_get_sp(),
+                 (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    }
+    return got;
 }
 
 static drflac_bool32 flac_seek_cb(void *user_data, int offset,
@@ -213,10 +245,16 @@ audio_decoder_t *audio_decoder_open(const char *path, char *err, size_t err_len)
         }
         char *io_buf = attach_io_buf(f->fp, DECODER_IO_BUF_SIZE);
 
+        s_flac_io_calls = 0;
+        s_flac_io_bytes = 0;
+        ESP_LOGI(TAG, "FLAC open begin: %s", path);
         /* 不用 drflac_open_file：它内部自己 fopen，无法 setvbuf */
         f->dec = drflac_open(flac_read_cb, flac_seek_cb, flac_tell_cb,
                              f->fp, NULL);
         if (!f->dec) {
+            ESP_LOGW(TAG, "FLAC open failed: io_calls=%u io_bytes=%llu feof=%d ferror=%d",
+                     (unsigned)s_flac_io_calls, (unsigned long long)s_flac_io_bytes,
+                     feof(f->fp), ferror(f->fp));
             snprintf(err, err_len, "FLAC 解码器打开失败");
             fclose(f->fp);
             f->fp = NULL;
@@ -276,26 +314,46 @@ int audio_decoder_read(audio_decoder_t *dec, int16_t *out, int max_frames)
         return -1;
     }
 
+    uint64_t call = ++dec->read_calls;
+    if (call % DECODER_READ_LOG_PERIOD == 0) {
+        unsigned pos_s = dec->sample_rate ? (unsigned)(dec->frames_decoded / dec->sample_rate) : 0;
+        ESP_LOGI(TAG, "%s read heartbeat: call=%llu req=%d total=%llu pos=%us "
+                      "task=%s sp=%p stack_hwm=%u int_free=%u psram_free=%u",
+                 audio_decoder_type_name(dec), (unsigned long long)call, max_frames,
+                 (unsigned long long)dec->frames_decoded, pos_s,
+                 pcTaskGetName(NULL), esp_cpu_get_sp(),
+                 (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    }
+
     if (dec->type == AUDIO_DEC_MP3) {
         if (dec->channels == 0) {
             return -1;
         }
         size_t want = (size_t)max_frames * dec->channels;
         size_t got = mp3dec_ex_read(&dec->u.mp3.ex, out, want);
+        int frames = (int)(got / dec->channels);
+        dec->frames_decoded += (uint64_t)frames;
         if (got == 0) {
-            ESP_LOGD(TAG, "MP3 read 0 (feof=%d ferror=%d)",
-                     feof(dec->u.mp3.fp), ferror(dec->u.mp3.fp));
+            ESP_LOGI(TAG, "MP3 read 0 (feof=%d ferror=%d total=%llu)",
+                     feof(dec->u.mp3.fp), ferror(dec->u.mp3.fp),
+                     (unsigned long long)dec->frames_decoded);
         }
-        return (int)(got / dec->channels);
+        return frames;
     }
 
     if (dec->type == AUDIO_DEC_FLAC) {
         drflac_uint64 n = drflac_read_pcm_frames_s16(dec->u.flac.dec,
                                                      (drflac_uint64)max_frames,
                                                      out);
+        dec->frames_decoded += n;
         if (n == 0) {
-            ESP_LOGD(TAG, "FLAC read 0 (feof=%d ferror=%d)",
-                     feof(dec->u.flac.fp), ferror(dec->u.flac.fp));
+            ESP_LOGI(TAG, "FLAC read 0 (feof=%d ferror=%d total=%llu io_calls=%u io_bytes=%llu)",
+                     feof(dec->u.flac.fp), ferror(dec->u.flac.fp),
+                     (unsigned long long)dec->frames_decoded,
+                     (unsigned)s_flac_io_calls,
+                     (unsigned long long)s_flac_io_bytes);
         }
         return (int)n;
     }
@@ -309,9 +367,13 @@ int audio_decoder_read(audio_decoder_t *dec, int16_t *out, int max_frames)
             got = ov_read(&dec->u.vorbis, (char *)out, bytes_req, &bitstream);
         }
         if (got <= 0) {
+            ESP_LOGW(TAG, "OGG read %ld (total=%llu)", got,
+                     (unsigned long long)dec->frames_decoded);
             return (int)got;
         }
-        return (int)(got / (2 * (int)dec->channels));
+        int frames = (int)(got / (2 * (int)dec->channels));
+        dec->frames_decoded += (uint64_t)frames;
+        return frames;
     }
     return -1;
 }
@@ -322,21 +384,27 @@ esp_err_t audio_decoder_seek(audio_decoder_t *dec, uint32_t seconds)
         return ESP_ERR_INVALID_STATE;
     }
 
+    esp_err_t result = ESP_ERR_INVALID_STATE;
+    uint64_t target_frame = (uint64_t)seconds * dec->sample_rate;
     if (dec->type == AUDIO_DEC_MP3) {
-        uint64_t pos = (uint64_t)seconds * dec->sample_rate * dec->channels;
-        return mp3dec_ex_seek(&dec->u.mp3.ex, pos) == 0 ? ESP_OK : ESP_FAIL;
+        uint64_t pos = target_frame * dec->channels;
+        result = mp3dec_ex_seek(&dec->u.mp3.ex, pos) == 0 ? ESP_OK : ESP_FAIL;
+    } else if (dec->type == AUDIO_DEC_FLAC) {
+        drflac_bool32 ok = drflac_seek_to_pcm_frame(dec->u.flac.dec, target_frame);
+        result = ok ? ESP_OK : ESP_FAIL;
+    } else if (dec->type == AUDIO_DEC_OGG) {
+        int ok = ov_pcm_seek(&dec->u.vorbis, (ogg_int64_t)target_frame);
+        result = ok == 0 ? ESP_OK : ESP_FAIL;
     }
-    if (dec->type == AUDIO_DEC_FLAC) {
-        drflac_bool32 ok = drflac_seek_to_pcm_frame(
-            dec->u.flac.dec, (drflac_uint64)seconds * dec->sample_rate);
-        return ok ? ESP_OK : ESP_FAIL;
+    if (result == ESP_OK) {
+        dec->frames_decoded = target_frame;
     }
-    if (dec->type == AUDIO_DEC_OGG) {
-        int ok = ov_pcm_seek(&dec->u.vorbis,
-                             (ogg_int64_t)seconds * dec->sample_rate);
-        return ok == 0 ? ESP_OK : ESP_FAIL;
-    }
-    return ESP_ERR_INVALID_STATE;
+    ESP_LOGI(TAG, "%s seek: target=%us frame=%llu result=%s io_calls=%u io_bytes=%llu",
+             audio_decoder_type_name(dec), (unsigned)seconds,
+             (unsigned long long)target_frame, esp_err_to_name(result),
+             dec->type == AUDIO_DEC_FLAC ? (unsigned)s_flac_io_calls : 0u,
+             dec->type == AUDIO_DEC_FLAC ? (unsigned long long)s_flac_io_bytes : 0ull);
+    return result;
 }
 
 uint32_t audio_decoder_sample_rate(const audio_decoder_t *dec)
@@ -372,6 +440,13 @@ void audio_decoder_close(audio_decoder_t *dec)
     if (!dec) {
         return;
     }
+    ESP_LOGI(TAG, "close begin: type=%s %uHz %uch reads=%llu decoded=%llu "
+                  "io_calls=%u io_bytes=%llu",
+             audio_decoder_type_name(dec), (unsigned)dec->sample_rate,
+             (unsigned)dec->channels, (unsigned long long)dec->read_calls,
+             (unsigned long long)dec->frames_decoded,
+             dec->type == AUDIO_DEC_FLAC ? (unsigned)s_flac_io_calls : 0u,
+             dec->type == AUDIO_DEC_FLAC ? (unsigned long long)s_flac_io_bytes : 0ull);
     if (dec->type == AUDIO_DEC_MP3) {
         mp3dec_ex_close(&dec->u.mp3.ex);
         if (dec->u.mp3.fp) {

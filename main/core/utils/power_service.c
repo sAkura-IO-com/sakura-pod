@@ -60,11 +60,13 @@ static int screen_off_frequency(void)
 static esp_err_t power_service_set_cpu_freq(int mhz)
 {
     xSemaphoreTake(s_pm_mux, portMAX_DELAY);
+    int requested_mhz = mhz;
     if (mhz == PM_CPU_FREQ_OFF_MHZ) mhz = screen_off_frequency();
     if (s_configured_mhz == mhz) {
         xSemaphoreGive(s_pm_mux);
         return ESP_OK;
     }
+    int previous_mhz = s_configured_mhz;
     const esp_pm_config_t pm_cfg = {
         .max_freq_mhz = mhz,
         .min_freq_mhz = mhz,
@@ -72,13 +74,22 @@ static esp_err_t power_service_set_cpu_freq(int mhz)
     };
     esp_err_t result = esp_pm_configure(&pm_cfg);
     if (result == ESP_OK) s_configured_mhz = mhz;
+    int actual_mhz = (int)(esp_clk_cpu_freq() / 1000000);
+    ESP_LOGI(TAG, "cpu freq: request=%d resolved=%d previous=%d result=%s actual=%d "
+                  "screen_off=%d audio=%d task=%s",
+             requested_mhz, mhz, previous_mhz, esp_err_to_name(result), actual_mhz,
+             (int)s_screen_off, (int)atomic_load(&s_audio_active), pcTaskGetName(NULL));
     xSemaphoreGive(s_pm_mux);
     return result;
 }
 
 void power_service_set_audio_active(bool active)
 {
-    atomic_store(&s_audio_active, active);
+    bool previous = atomic_exchange(&s_audio_active, active);
+    if (previous != active) {
+        ESP_LOGI(TAG, "audio active %d -> %d (screen_off=%d)",
+                 (int)previous, (int)active, (int)s_screen_off);
+    }
     if (s_pm_mux) {
         power_service_set_cpu_freq(s_screen_off ? PM_CPU_FREQ_OFF_MHZ : PM_CPU_FREQ_ON_MHZ);
     }
@@ -204,9 +215,9 @@ static void power_service_do_screen_off(void *arg)
     }
 
     ESP_LOGI(TAG, "screen off: AMOLED sleep in, LVGL %s, CPU %d MHz "
-                  "(actual %d MHz)",
+                  "(actual %d MHz, audio=%d)",
              lvgl_port_is_suspended() ? "suspended" : "RUNNING", off_mhz,
-             (int)(esp_clk_cpu_freq() / 1000000));
+             (int)(esp_clk_cpu_freq() / 1000000), (int)atomic_load(&s_audio_active));
 
     /* 4. 盲操模式：只有 LVGL 确实挂起时才启动独立触摸轮询，
           否则会和仍在运行的 LVGL 抢触摸控制器。 */
@@ -255,9 +266,9 @@ static void power_service_do_screen_on(void *arg)
     }
 
     ESP_LOGI(TAG, "screen on: LVGL resumed, brightness %u restored, CPU fixed %d MHz "
-                  "(actual %d MHz)",
+                  "(actual %d MHz, audio=%d)",
              (unsigned)config_store_get_brightness(), PM_CPU_FREQ_ON_MHZ,
-             (int)(esp_clk_cpu_freq() / 1000000));
+             (int)(esp_clk_cpu_freq() / 1000000), (int)atomic_load(&s_audio_active));
 }
 
 void power_service_screen_off(void)

@@ -146,6 +146,10 @@ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_320=y
 # 息屏时固定 80MHz / 亮屏 320MHz（power_service 的 esp_pm_configure）
 CONFIG_PM_ENABLE=y
 
+# AMOLED QSPI 时钟：临时上 80MHz 复测撕裂/黑竖线（默认 60MHz）
+# 40MHz 最稳、60MHz 推荐、80MHz 历史实测有 1px 黑竖线
+CONFIG_DISPLAY_QSPI_80M=y
+
 
 # 上键（PMU PWRON）短按/长按/双键判定依赖 PMU 中断
 CONFIG_PMU_KEY_IRQ=y
@@ -162,3 +166,12 @@ CONFIG_LV_FONT_MONTSERRAT_10=y
 CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y
 CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=4096
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072
+
+# 封面硬件 JPEG 解码：保持开启（软解约慢 10 倍）。
+# 失败路径已加固：缺少 EOI 的图提前走软解；硬件解码失败时输出缓冲先隔离，
+# 等下一次解码前再释放，避免 DMA2D 残余写回踩坏堆。
+CONFIG_UI_COVER_HW_JPEG=y
+
+# 封面压力测试（调试用）：连续解码 + 渲染 SD 卡全部封面。
+# 测试时改 y；正式固件保持 n。
+CONFIG_POD_COVER_STRESS=n
