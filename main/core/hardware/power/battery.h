@@ -19,6 +19,12 @@ extern "C" {
 /* 临界低电压（mV）：低于此值视为"电池电压过低"（约对应 OCV 表 4%） */
 #define BATTERY_CRITICAL_LOW_MV 3450
 
+/* 电池健康保护（软件限充）阈值：充到 4.1V 停止、放电到 4.0V 恢复。
+   ⚠ 实现方式是写 0x18[1] 抑制充电，CV 始终 4.2V（降 CV 会让 PMU 在
+     电池电压高于目标时断开 BATFET，拔电瞬间直接掉电）。 */
+#define BATTERY_CARE_STOP_MV    4100u
+#define BATTERY_CARE_RESUME_MV  4000u
+
 /** 一次完整电池快照（UI 状态栏/控制中心一次读取即可） */
 typedef struct {
     bool     available;             /* AXP2101 是否就绪 */
@@ -53,14 +59,14 @@ bool battery_is_charging(void);
 esp_err_t battery_read_info(battery_info_t *info);
 /* ⚠ 不提供电池温度：本板 TS 脚是固定电阻（无 NTC），读数恒定无意义，设置页已移除「电池温度」一项 */
 
-/** 应用/取消"电池健康保护"（充电到约 4.0V 后软件停充）
- *  ⚠ 不能改成"把 CV 降到 4.0V" */
+/** 应用/取消"电池健康保护"（充电到约 4.1V 后软件停充）
+ *  ⚠ 不能改成"把 CV 降到 4.1V" */
 esp_err_t battery_set_health_protection(bool on);
 
 /** 电池健康保护的周期检查（建议 1s 调一次） */
 void battery_health_protection_tick(void);
 
-/** 当前是否处于"保护性停止充电"状态（保护开启且已到 4.0V 停充） */
+/** 当前是否处于"保护性停止充电"状态（保护开启且已到 4.1V 停充） */
 bool battery_health_protection_is_stopped(void);
 
 /* ---------------------------- 纯函数（可自检） -------------------------- */

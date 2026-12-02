@@ -60,6 +60,7 @@ void pod_audio_pause_all(void);
 bool pod_audio_media_blocked(void);
 void pod_audio_set_fade(uint16_t gain_q15);
 esp_err_t pod_audio_shutdown(uint32_t timeout_ms);
+esp_err_t pod_audio_recover_after_failed_shutdown(void);
 
 esp_err_t pod_audio_play(const char *path);
 void pod_audio_pause(void);

@@ -74,7 +74,7 @@ static void batt_row_cb(lv_event_t *e)
     const bool on = !pod_power_get_batt_care();
     pod_power_set_batt_care(on);
     ui_config_row_set_value((lv_obj_t *)lv_event_get_target(e),
-                            on ? "充电上限约 4.0V" : "标准 4.2V");
+                            on ? "充电上限约 4.1V" : "标准 4.2V");
     ui_toggle_row_set(s_batt_sw, on);
 }
 
@@ -112,6 +112,15 @@ static void settings_build(ui_page_t *page, void *arg)
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
 
     char buf[64];
+    pod_battery_t bat;
+    if (pod_power_battery(&bat) && bat.percent != 0xFF) {
+        snprintf(buf, sizeof(buf), "电量 %u%% · %s", (unsigned)bat.percent,
+                 bat.charging ? "充电中" : bat.vbus ? "已接电源" : "未充电");
+    } else {
+        snprintf(buf, sizeof(buf), "电池信息不可用");
+    }
+    ui_config_row(list, "电池状态", buf, NULL);
+
     const uint32_t bright = config_store_get_brightness();
     snprintf(buf, sizeof(buf), "当前 %u%%", (unsigned)(bright * 100u / 255u));
     ui_config_row(list, "显示亮度", buf, NULL);
@@ -143,7 +152,7 @@ static void settings_build(ui_page_t *page, void *arg)
     (void)blind;
     lv_obj_t *batt = ui_toggle_row(list, "电池保护",
                                    pod_power_get_batt_care()
-                                       ? "充电上限约 4.0V"
+                                       ? "充电上限约 4.1V"
                                        : "标准 4.2V",
                                    pod_power_get_batt_care(), batt_row_cb,
                                    &s_batt_sw);

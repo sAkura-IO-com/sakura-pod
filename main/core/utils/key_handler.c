@@ -92,9 +92,10 @@ static void on_button_event(button_event_t event, void *ctx)
         }
         break;
     case BUTTON_EVENT_UP_LONG:
-        /* 上键长按：关机（不论亮屏/息屏；fake_shutdown 在息屏时会先亮屏显示「正在关机...」，再保存数据并让 PMU 断电） */
-        ESP_LOGW(TAG, "UP key long press: shutdown");
-        fake_shutdown_wait_power_off();
+        /* 上键长按：用户意图关机。插着充电器时进充电界面待机（继续限充），
+           否则 PMU 真断电；fake_shutdown 在息屏时会先亮屏显示提示。 */
+        ESP_LOGW(TAG, "UP key long press: user shutdown");
+        fake_shutdown_user_off();
         break;
     case BUTTON_EVENT_DOWN_LONG:
         if (sleeping) {

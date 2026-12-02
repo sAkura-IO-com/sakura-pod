@@ -99,6 +99,10 @@ void pod_audio_pause_all(void) { audio_service_interrupt(); }
 bool pod_audio_media_blocked(void) { return audio_service_media_blocked(); }
 void pod_audio_set_fade(uint16_t gain_q15) { audio_service_set_fade(gain_q15); }
 esp_err_t pod_audio_shutdown(uint32_t timeout_ms) { return audio_service_shutdown(timeout_ms); }
+esp_err_t pod_audio_recover_after_failed_shutdown(void)
+{
+    return audio_service_recover_after_failed_shutdown();
+}
 
 esp_err_t pod_audio_play(const char *path)
 {

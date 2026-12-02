@@ -122,7 +122,7 @@ bool config_store_get_blind_op(void);
 /** @brief 触摸测试白点开关（true=开机创建跟随手指的白色圆点；默认关） */
 bool config_store_get_touch_test(void);
 
-/** 电池健康保护开关（true=PMU 恒压目标 4.0V，约 75~80% 电量；默认关） */
+/** 电池健康保护开关（true=软件限充到约 4.1V（CV 仍 4.2V）；默认关） */
 bool config_store_get_batt_care(void);
 
 /** @brief 时间显示是否 24 小时制（true=24h，默认；false=12h，不显示上下午） */

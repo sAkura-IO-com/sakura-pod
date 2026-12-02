@@ -5,6 +5,8 @@
 #include "core/hardware/audio/mp3_player.h"
 #include "core/net/net_infra.h"
 #include "core/hardware/power/axp2101.h"
+#include "core/hardware/power/battery.h"
+#include "core/hardware/power/boot_reason.h"
 #include "core/hardware/display.h"
 #include "core/hardware/sd_card.h"
 #include "core/player/player_controller.h"
@@ -16,6 +18,7 @@
 #include "core/utils/power_service.h"
 
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -26,7 +29,7 @@ static const char *TAG = "fake_shutdown";
 /* S31 关机流程（AXP2101 软关机，替代 S3 的 deepsleep 伪关机）
    ⚠ 顺序不能反 */
 
-#define FS_UI_MIN_MS           250
+#define FS_UI_MIN_MS           500
 #define FS_POWER_OFF_WAIT_MS  2500
 #define FS_NET_WAIT_MS        5000
 
@@ -125,9 +128,10 @@ static void fake_shutdown_run(void *arg)
     mp3_player_stop();
     esp_err_t producer_err = mp3_player_wait_stopped(3000);
     if (audio_err != ESP_OK || producer_err != ESP_OK) {
-        ESP_LOGE(TAG, "shutdown audio failed (%s, producer %s); audio remains closed, SD kept mounted",
+        ESP_LOGE(TAG, "shutdown audio failed (%s, producer %s); recovering audio",
                  esp_err_to_name(audio_err), esp_err_to_name(producer_err));
-        fake_shutdown_ui_show("关机失败，音频已关闭\n请长按电源键重试");
+        pod_audio_recover_after_failed_shutdown();
+        fake_shutdown_ui_show("关机失败\n请长按电源键重试");
         s_shutting_down = false;
         return;
     }
@@ -137,9 +141,9 @@ static void fake_shutdown_run(void *arg)
                                      : (uint32_t)(FS_NET_WAIT_MS - net_elapsed_ms);
     net_err = net_infra_shutdown_wait(net_wait_ms);
     if (net_err != ESP_OK) {
-        ESP_LOGE(TAG, "shutdown radio failed (%s); audio remains closed, SD kept mounted",
-                 esp_err_to_name(net_err));
-        fake_shutdown_ui_show("关机失败，音频已关闭\n请长按电源键重试");
+        ESP_LOGE(TAG, "shutdown radio failed (%s); recovering audio", esp_err_to_name(net_err));
+        pod_audio_recover_after_failed_shutdown();
+        fake_shutdown_ui_show("关机失败\n请长按电源键重试");
         s_shutting_down = false;
         return;
     }
@@ -150,9 +154,10 @@ static void fake_shutdown_run(void *arg)
     /* 6. 卸载 SD（FAT 落盘 + 释放 SDMMC 主机） */
     esp_err_t sd_err = s_sd_unmounted ? ESP_OK : sd_card_deinit();
     if (sd_err != ESP_OK) {
-        ESP_LOGE(TAG, "sd_card_deinit failed: %s; audio remains closed", esp_err_to_name(sd_err));
+        ESP_LOGE(TAG, "sd_card_deinit failed: %s; recovering audio", esp_err_to_name(sd_err));
         lvgl_port_resume();
-        fake_shutdown_ui_show("关机失败，音频已关闭\n请长按电源键重试");
+        pod_audio_recover_after_failed_shutdown();
+        fake_shutdown_ui_show("关机失败\n请长按电源键重试");
         s_shutting_down = false;
         return;
     }
@@ -174,16 +179,88 @@ static void fake_shutdown_run(void *arg)
         ESP_LOGE(TAG, "PMU power-off write failed: %s", esp_err_to_name(err));
     }
 
-    /* 9. PMU 正常会在几十 ms 内断电；仍存活说明关机失败，恢复 LVGL 并显示原因… */
+    /* 9. PMU 正常会在几十 ms 内断电；仍存活说明关机失败，恢复 LVGL/音频并显示原因 */
     vTaskDelay(pdMS_TO_TICKS(FS_POWER_OFF_WAIT_MS));
-    ESP_LOGE(TAG, "PMU power-off did not cut power (write %s); audio/radio remain closed, retry power-off only",
+    ESP_LOGE(TAG, "PMU power-off did not cut power (write %s); recovering audio",
              esp_err_to_name(err));
 
     lvgl_port_resume();
-    fake_shutdown_ui_show("关机失败，音频已关闭\n请重按电源键");
+    fake_shutdown_ui_show("关机失败，请长按电源键 4 秒");
+    pod_audio_recover_after_failed_shutdown();
 
     /* 允许用户再次长按重试（例如拔掉 USB 后再试一次） */
     s_shutting_down = false;
+}
+
+/* ------------------------------------------------------------------ */
+/* 插着充电器关机 → 保存现场后重启进充电界面（不断电）                   */
+/* ------------------------------------------------------------------ */
+
+/* 为什么不断电：软件限充、电量计读数与低电保护都依赖固件常驻；PMU 断电后
+   整夜插电会一路充到 4.2V。插电时的"关机"改为进充电界面待机：拔电真断电，
+   按住上键 0.6s 回正常系统。 */
+static void fake_charge_ui_run(void *arg)
+{
+    (void)arg;
+    const char *msg = "正在进入充电界面...";
+
+    fake_shutdown_ui_show(msg);
+    const int64_t t_shown_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "charge-ui switch: UI shown, saving data");
+
+    if (!s_audio_shutdown_started) {
+        player_controller_save_last_position();
+        config_store_flush_pending(true);
+        s_audio_shutdown_started = true;
+    }
+
+    /* 停解码 + 音频服务，避免复位瞬间 I2S 抽时钟留下爆音 */
+    esp_err_t audio_err = pod_audio_shutdown(3000);
+    mp3_player_stop();
+    esp_err_t producer_err = mp3_player_wait_stopped(2000);
+    if (audio_err != ESP_OK || producer_err != ESP_OK) {
+        ESP_LOGW(TAG, "charge-ui: audio stop incomplete (%s, producer %s)",
+                 esp_err_to_name(audio_err), esp_err_to_name(producer_err));
+    }
+
+    esp_err_t err = boot_reason_request_charge_ui();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "charge-ui flag write failed (%s), fall back to PMU power-off",
+                 esp_err_to_name(err));
+        fake_shutdown_run(NULL);
+        return;
+    }
+
+    int64_t shown_ms = (esp_timer_get_time() - t_shown_us) / 1000;
+    if (shown_ms < FS_UI_MIN_MS) {
+        vTaskDelay(pdMS_TO_TICKS(FS_UI_MIN_MS - shown_ms));
+    }
+    ESP_LOGW(TAG, "restarting into charge-only UI (PMU stays on)");
+    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_restart();
+}
+
+static void fake_charge_ui_start(const char *reason)
+{
+    if (s_shutting_down) {
+        ESP_LOGW(TAG, "shutdown already in progress, ignore (%s)", reason);
+        return;
+    }
+    s_shutting_down = true;
+    ESP_LOGW(TAG, "=== charge-ui switch requested: %s ===", reason);
+
+    if (power_service_is_screen_off()) {
+        ESP_LOGI(TAG, "screen off, waking up to show charge-ui message");
+        power_service_screen_on();
+    }
+
+    if (!deep_worker_call(fake_charge_ui_run, NULL)) {
+        ESP_LOGE(TAG, "deep_worker unavailable, PMU power-off without switch chain");
+        s_shutting_down = false;
+        if (axp2101_power_off() != ESP_OK) {
+            ESP_LOGE(TAG, "PMU power-off failed as well, device keeps running");
+        }
+    }
 }
 
 /* 统一入口：先亮屏（若已息屏），再委托 deep_worker 执行关机链 */
@@ -223,8 +300,23 @@ void fake_shutdown_enter(void)
 
 void fake_shutdown_wait_power_off(void)
 {
-    /* 电源键长按关机（PMU 按键事件调用）：走同一条「正在关机...」流程 */
-    fake_shutdown_start("power key long press");
+    /* 电源键长按关机：兼容旧入口，按"用户意图关机"处理 */
+    fake_shutdown_user_off();
+}
+
+void fake_shutdown_user_off(void)
+{
+    /* 用户意图关机（上键长按 / 睡眠定时到点）：
+       · 正在充电 → 重启进充电界面，不断电（固件留下继续限充/读电量）；
+       · 未充电/读数不可用 → PMU 真断电。 */
+    battery_info_t info;
+    const bool charging = (battery_read_info(&info) == ESP_OK)
+                          && (info.vbus_present || info.charging);
+    if (!charging) {
+        fake_shutdown_start("user off (not charging)");
+        return;
+    }
+    fake_charge_ui_start("user off while charging");
 }
 
 void fake_shutdown_charger_unplugged(void)

@@ -52,7 +52,7 @@ uint32_t pod_power_get_sleep_min(void);
 void pod_power_set_blind_op(bool on);
 bool pod_power_get_blind_op(void);
 
-/** 电池健康保护（充到约 4.0V 软件停充） */
+/** 电池健康保护（充到约 4.1V 软件停充） */
 esp_err_t pod_power_set_batt_care(bool on);
 bool pod_power_get_batt_care(void);
 

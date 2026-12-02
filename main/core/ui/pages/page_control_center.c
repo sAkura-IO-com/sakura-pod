@@ -192,8 +192,10 @@ static void tick_cb(lv_timer_t *t)
         char buf[128];
         const bool bat_ok = pod_power_battery(&bat) && bat.percent != 0xFF;
         if (bat_ok) {
-            snprintf(buf, sizeof(buf), "电量 %u%%  TF:%s  WiFi:%s",
-                     (unsigned)bat.percent,
+            const char *chg = bat.charging ? " 充电中"
+                                            : bat.vbus ? " 已接电源" : "";
+            snprintf(buf, sizeof(buf), "电量 %u%%%s  TF:%s  WiFi:%s",
+                     (unsigned)bat.percent, chg,
                      pod_fs_ready() ? "就绪" : "无卡",
                      net.wifi_connected ? "已连"
                                         : (net.wifi_on ? "连接中" : "关"));

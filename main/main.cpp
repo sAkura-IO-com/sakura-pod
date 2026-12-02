@@ -17,6 +17,7 @@
 #include "core/hardware/touch.h"
 #include "core/net/net_infra.h"
 #include "core/storage/config_store.h"
+#include "core/ui/charge_ui.h"
 #include "core/ui/lvgl_mem.h"
 #include "core/ui/lvgl_port.h"
 #include "core/ui/ui.h"
@@ -55,11 +56,6 @@ static void on_touch_ready(esp_lcd_touch_handle_t tp, void *ctx)
 {
     (void)ctx;
     lvgl_port_set_touch_handle(tp);
-    /* 复用触摸驱动建立的 I2C0 总线初始化 PCF85063A */
-    rtc_init();
-    /* AXP2101 电量/充电状态（同一个 I2C0） */
-    pod_power_init();
-    boot_reason_init();
     button_service_init();
     key_handler_init();
     mem_log_mark("touch_ready");
@@ -69,11 +65,6 @@ static void on_touch_ready(esp_lcd_touch_handle_t tp, void *ctx)
 extern "C" void app_main(void)
 {
     mem_log_init();
-
-    /* 0. WiFi 基础设施先于 LVGL 建好（NVS/netif/控制任务）；默认关闭，
-           控制中心开关按需初始化，关闭时回收内部 RAM（见 net_infra.c） */
-    net_infra_init();
-    mem_log_mark("net_infra");
 
     /* 0.1 配置存储：音量/亮度/布局等；音频与 UI 都依赖它 */
     config_store_init();
@@ -95,16 +86,48 @@ extern "C" void app_main(void)
     lvgl_port_start(panel);
     mem_log_mark("lvgl_task");
 
-    /* 3. 先完成 UI 首帧，避免自动息屏守护在 SD/曲库初始化期间把屏幕关掉。 */
+    /* 3.1 字体/主题与 LVGL 内存策略先就绪：充电界面与正常 UI 共用。
+           LVGL 对象全放 PSRAM，给 WiFi 留内部连续块。 */
     if (lvgl_port_lock(0)) {
-        /* LVGL 对象全放 PSRAM，给 WiFi 留内部连续块。 */
         lvgl_mem_set_internal_prefer(false);
-
         ui_font_init();
         ui_font_init_fallback();
-        mem_log_mark("ui_font");
-
         ui_theme_init(lv_display_get_default());
+        lvgl_port_unlock();
+    }
+    mem_log_mark("ui_font");
+
+    /* 3.2 触摸驱动建立 I2C0 总线；RTC/AXP2101 复用该总线。
+           充电模式只用到 PMU/RTC，不注册触摸回调（避免按键服务与充电监控抢键）。 */
+    touch_init();
+    rtc_init();
+    pod_power_init();
+    boot_reason_init();
+    mem_log_mark("power_hw");
+
+    /* 3.3 插充电器开机 / 插着电关机后重启：只进充电界面，不初始化音频/SD/曲库 */
+    if (charge_ui_boot_requested()) {
+        boot_reason_clear_charge_ui_request();
+        charge_ui_start();
+        ESP_LOGI(TAG, "charge-only boot: audio/SD/library skipped");
+        return;
+    }
+
+    /* 3.4 低电开机保护：<=2% 且未插电时提示 5 秒，期间插电则进充电界面 */
+    bool charger_plugged = false;
+    if (charge_ui_low_battery_boot(&charger_plugged)) {
+        if (charger_plugged) {
+            charge_ui_start();
+        }
+        return;
+    }
+
+    /* 3.5 WiFi 基础设施在正常启动路径才创建；默认关闭，控制中心按需初始化 */
+    net_infra_init();
+    mem_log_mark("net_infra");
+
+    /* 3.6 正常 UI 首帧，避免自动息屏守护在 SD/曲库初始化期间把屏幕关掉。 */
+    if (lvgl_port_lock(0)) {
         ui_init();
         mem_log_mark("ui_init");
 
@@ -134,7 +157,6 @@ extern "C" void app_main(void)
                             NULL, 0);
 #endif
 
-    touch_init();
     touch_register_ready_cb(on_touch_ready, NULL);
     mem_log_mark("touch_task");
 

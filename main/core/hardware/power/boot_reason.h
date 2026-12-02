@@ -49,6 +49,15 @@ const boot_reason_t *boot_reason_get(void);
 /** 本次是否属于"插充电器开机"（应进入充电专用界面） */
 bool boot_reason_is_charger_boot(void);
 
+/** 请求下一次启动进入充电专用界面（写 PCF85063A 备份 RAM，软复位不掉） */
+esp_err_t boot_reason_request_charge_ui(void);
+
+/** 本次启动是否被请求进入充电专用界面（"插着电关机"路径） */
+bool boot_reason_charge_ui_requested(void);
+
+/** 消费/清除充电界面启动请求 */
+void boot_reason_clear_charge_ui_request(void);
+
 /** @brief 复位原因的可读名字（日志用；未知返回 "OTHER"） */
 const char *boot_reason_reset_name(esp_reset_reason_t reason);
 

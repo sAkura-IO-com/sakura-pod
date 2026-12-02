@@ -40,7 +40,7 @@ static const char *TAG = "config_store";
 #define KEY_LAST_VALID       "last_valid"
 #define KEY_PLAY_POS         "play_pos"     /* 上次播放秒数（新键，避免与旧项目废弃的 last_pos 冲突） */
 /* ⚠ 旧键 "last_pos"（播放秒数）已废弃：NightPlayer 机制只记"当前歌曲"，秒数位置恒为 0… */
-#define KEY_BATT_CARE        "battcare"     /* 电池健康保护：1=CV 4.0V，0=4.2V */
+#define KEY_BATT_CARE        "battcare"     /* 电池健康保护：1=软件限充到约 4.1V，0=4.2V */
 
 /* 变更回调容量（设置页 + 通知栏 + 应用列表等，够用） */
 #define CONFIG_STORE_MAX_CB  6
@@ -84,7 +84,7 @@ static bool     s_blind_op    = (CONFIG_STORE_BLIND_OP_DEFAULT != 0);
 static bool     s_touch_test  = (CONFIG_STORE_TOUCH_TEST_DEFAULT != 0);
 /* 关机前播放状态：默认 true（无记录时开机自动播放，保持旧行为） */
 static bool     s_was_playing = true;
-/* 电池健康保护（默认关）：true=把 PMU 的恒压目标限制到 4.0V（约 75~80% 电量） */
+/* 电池健康保护（默认关）：true=软件限充到约 4.1V（约 85~90% 电量），CV 仍为 4.2V */
 static bool     s_batt_care = (CONFIG_STORE_BATT_CARE_DEFAULT != 0);
 
 /* 延迟落盘（NVS 写预算，见 ideas_and_exps/NVS_WRITE_BUDGET.md） */

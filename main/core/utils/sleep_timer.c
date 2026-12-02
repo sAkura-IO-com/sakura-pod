@@ -3,6 +3,7 @@
 #include "core/api/pod_audio.h"
 #include "core/hardware/rtc.h"
 #include "core/storage/config_store.h"
+#include "core/utils/fake_shutdown.h"
 #include "core/utils/power_service.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -62,9 +63,9 @@ static void sleep_timer_task(void *arg)
 
         int64_t remain_us = s_deadline_us - esp_timer_get_time();
         if (remain_us <= 0) {
-            /* S31：真正的关机由 AXP2101 负责（尚未适配），睡眠定时到点改为 "暂停播放 + 息屏"——既停止出声，又避免屏幕整夜亮着 */
-            ESP_LOGI(TAG, "sleep timer expired (%u min), pause playback and "
-                          "turn screen off", (unsigned)s_minutes);
+            /* 睡眠定时到点：按用户意图关机（插电→充电界面待机，否则 PMU 断电） */
+            ESP_LOGI(TAG, "sleep timer expired (%u min), shutting down",
+                     (unsigned)s_minutes);
             s_minutes = 0;
 
             /* Gate every media stream BEFORE restoring gain: no full-volume burst. */
@@ -72,7 +73,7 @@ static void sleep_timer_task(void *arg)
             s_fade_active = false;
             pod_audio_set_fade(FADE_UNITY);
             s_last_fade_level = FADE_UNITY;
-            power_service_screen_off();
+            fake_shutdown_user_off();
 
             /* ⚠ 必须跳过下面的渐降段：到点后 remain_us <= 0，若继续用 remain_ms 计算渐降档位… */
             continue;

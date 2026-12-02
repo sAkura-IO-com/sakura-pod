@@ -110,6 +110,14 @@ menu "SakuraPod 应用配置"
         help
             状态栏在放电且低于该值时弹一次"电量低"提示。
 
+    config POD_PAUSE_AUTO_SHUTDOWN_MIN
+        int "息屏且未播放自动关机（分钟，0=关闭）"
+        default 10
+        range 0 120
+        help
+            息屏且不在播放、也未充电持续该时长后，走用户关机流程
+            （AXP2101 真断电；插着充电器时改为进入充电界面待机）。
+
     config POD_FONT_CHARSET_DUMP
         bool "开机导出曲库字符集（生成烘焙字体用，调试）"
         default n

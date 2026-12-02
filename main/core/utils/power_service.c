@@ -11,6 +11,7 @@
 #include "core/ui/lvgl_port.h"
 #include "core/utils/blind_op.h"
 #include "core/utils/deep_worker.h"
+#include "core/utils/fake_shutdown.h"
 #include "core/utils/task_psram.h"
 
 #include "esp_private/esp_clk.h"
@@ -36,6 +37,20 @@ static const char *TAG = "power_service";
 /* 音频活动时保留 SBC 编码和多路 FIR 的执行预算。 */
 #define PM_CPU_FREQ_ON_MHZ  320
 #define PM_CPU_FREQ_OFF_MHZ 80
+
+/* 低电自动关机：电量 < 5% 且未充电持续 60s → PMU 真断电。 */
+#define LOW_BAT_SHUTDOWN_PERCENT  5
+#define LOW_BAT_SHUTDOWN_SEC      60
+
+/* 息屏且不在播放 → 超时自动关机（分钟；0=关闭；充电中不触发）。 */
+#ifndef CONFIG_POD_PAUSE_AUTO_SHUTDOWN_MIN
+#define CONFIG_POD_PAUSE_AUTO_SHUTDOWN_MIN 10
+#endif
+#define PAUSE_SHUTDOWN_MIN  CONFIG_POD_PAUSE_AUTO_SHUTDOWN_MIN
+
+static uint32_t s_low_bat_sec;
+static bool s_prev_paused;
+static int64_t s_pause_start_us;
 
 /* S31 平台说明：S3 时代的"暂停超时自动伪关机"与"低电压自动伪关机"两条策略都依赖 deep sleep 伪关机… */
 
@@ -108,15 +123,71 @@ static void power_service_touch_cb(bool pressed, uint16_t tx, uint16_t ty, void 
 
 /* ------------------------------------------------------------------ */
 
-/* 守护任务：亮屏且距最近活动超过配置时长 → 自动息屏 */
+static bool power_service_is_playing(void)
+{
+    pod_audio_status_t st;
+    pod_audio_status(&st);
+    return st.playing;
+}
+
+static void power_service_check_low_battery(void)
+{
+    battery_info_t info;
+    const bool low = (battery_read_info(&info) == ESP_OK)
+                     && info.available && info.percent != 0xFF
+                     && info.percent < LOW_BAT_SHUTDOWN_PERCENT
+                     && !info.vbus_present && !info.charging;
+    if (!low) {
+        s_low_bat_sec = 0;
+        return;
+    }
+    if (++s_low_bat_sec >= LOW_BAT_SHUTDOWN_SEC) {
+        ESP_LOGW(TAG, "battery %u%% and not charging for %u s, shutting down",
+                 (unsigned)info.percent, (unsigned)s_low_bat_sec);
+        s_low_bat_sec = 0;
+        fake_shutdown_enter();
+    }
+}
+
+static void power_service_check_pause_shutdown(void)
+{
+#if PAUSE_SHUTDOWN_MIN > 0
+    battery_info_t info;
+    const bool charging = (battery_read_info(&info) == ESP_OK)
+                          && (info.vbus_present || info.charging);
+    if (!s_screen_off || charging || power_service_is_playing()) {
+        s_prev_paused = false;
+        return;
+    }
+    if (!s_prev_paused) {
+        s_prev_paused = true;
+        s_pause_start_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "screen off & not playing: auto shutdown in %d min",
+                 PAUSE_SHUTDOWN_MIN);
+        return;
+    }
+    if (esp_timer_get_time() - s_pause_start_us
+            >= (int64_t)PAUSE_SHUTDOWN_MIN * 60 * 1000000LL) {
+        ESP_LOGW(TAG, "screen off & not playing for %d min, shutting down",
+                 PAUSE_SHUTDOWN_MIN);
+        s_prev_paused = false;
+        fake_shutdown_enter();
+    }
+#endif
+}
+
+/* 守护任务：亮屏且距最近活动超过配置时长 → 自动息屏；
+   另含低电自动关机与"息屏且不在播放"超时关机。 */
 static void power_service_task(void *arg)
 {
     (void)arg;
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(POWER_SVC_CHECK_MS));
 
-        /* 电池健康保护（4.0V 软件限充）：每秒检查一次，达到 4.0V 停充、降到 3.9V 恢复；保护关闭时几乎零开销（快速返回） */
+        /* 电池健康保护（4.1V 软件限充）：每秒检查一次；保护关闭时几乎零开销 */
         battery_health_protection_tick();
+        power_service_check_low_battery();
+        power_service_check_pause_shutdown();
 
         if (s_screen_off) {
             const int actual_mhz = (int)(esp_clk_cpu_freq() / 1000000);

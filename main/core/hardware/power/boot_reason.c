@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "core/hardware/power/axp2101.h"
+#include "core/hardware/rtc.h"
 #include "esp_log.h"
 
 static const char *TAG = "boot_reason";
@@ -187,4 +188,46 @@ bool boot_reason_is_charger_boot(void)
         return false;
     }
     return true;
+}
+
+/* PCF85063A RAM 字节里"重启后进入充电界面"的请求位（电池备份，软复位不掉） */
+#define BOOT_REASON_RTC_CHARGE_UI_BIT  (1u << 2)
+
+esp_err_t boot_reason_request_charge_ui(void)
+{
+    if (!rtc_is_ready()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint8_t value = 0;
+    esp_err_t err = rtc_read_reg(RTC_REG_RAM_BYTE, &value);
+    if (err != ESP_OK) {
+        return err;
+    }
+    value |= BOOT_REASON_RTC_CHARGE_UI_BIT;
+    return rtc_write_reg(RTC_REG_RAM_BYTE, value);
+}
+
+bool boot_reason_charge_ui_requested(void)
+{
+    if (!rtc_is_ready()) {
+        return false;
+    }
+    uint8_t value = 0;
+    if (rtc_read_reg(RTC_REG_RAM_BYTE, &value) != ESP_OK) {
+        return false;
+    }
+    return (value & BOOT_REASON_RTC_CHARGE_UI_BIT) != 0;
+}
+
+void boot_reason_clear_charge_ui_request(void)
+{
+    if (!rtc_is_ready()) {
+        return;
+    }
+    uint8_t value = 0;
+    if (rtc_read_reg(RTC_REG_RAM_BYTE, &value) != ESP_OK) {
+        return;
+    }
+    value &= (uint8_t)~BOOT_REASON_RTC_CHARGE_UI_BIT;
+    rtc_write_reg(RTC_REG_RAM_BYTE, value);
 }

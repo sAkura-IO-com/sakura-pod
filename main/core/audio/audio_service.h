@@ -13,6 +13,8 @@ bool audio_service_media_blocked(void);
 bool audio_service_needs_performance(void);
 /* Finite total deadline; rejects control callbacks and callers owning an open stream. */
 esp_err_t audio_service_shutdown(uint32_t timeout_ms);
+/* 关机失败（PMU 未断电）后撤销 shutdown 闩锁，让音频重新可用 */
+esp_err_t audio_service_recover_after_failed_shutdown(void);
 
 esp_err_t audio_service_open(const audio_stream_config_t *config, audio_stream_t *stream);
 esp_err_t audio_service_write(audio_stream_t stream, const int16_t *pcm,

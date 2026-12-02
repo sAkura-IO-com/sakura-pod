@@ -1117,6 +1117,32 @@ void audio_service_session_command(audio_command_t command)
     if (message.session && xQueueSend(s_commands, &message, 0) == pdTRUE) wake_control();
 }
 
+esp_err_t audio_service_recover_after_failed_shutdown(void)
+{
+    if (!atomic_load(&s_inited)) return ESP_ERR_INVALID_STATE;
+    if (!atomic_load(&s_shutdown)) return ESP_OK;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    bool recovered = false;
+    portENTER_CRITICAL(&s_guard);
+    if (atomic_load(&s_shutdown)) {
+        atomic_store(&s_shutdown, false);
+        atomic_store(&s_blocked, false);
+        atomic_store(&s_shutdown_request, 0);
+        atomic_store(&s_shutdown_ack, 0);
+        uint32_t epoch = atomic_fetch_add(&s_epoch, 1) + 1;
+        if (!epoch) epoch = atomic_fetch_add(&s_epoch, 1) + 1;
+        recovered = true;
+    }
+    portEXIT_CRITICAL(&s_guard);
+    xSemaphoreGive(s_lock);
+    if (recovered) {
+        ESP_LOGW(TAG, "shutdown aborted: audio service re-enabled");
+        wake_renderer();
+        wake_control();
+    }
+    return ESP_OK;
+}
+
 esp_err_t audio_service_shutdown(uint32_t timeout_ms)
 {
     if (timeout_ms == UINT32_MAX) return ESP_ERR_INVALID_ARG;
