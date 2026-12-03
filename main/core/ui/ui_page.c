@@ -6,13 +6,14 @@
 
 #include "core/ui/ui_gesture.h"
 #include "core/ui/ui_header.h"
+#include "core/ui/ui_shell.h"
 #include "core/ui/ui_theme.h"
 
 #include "esp_log.h"
 
 static const char *TAG = "ui_page";
 
-#define PAGE_MAX     4
+#define PAGE_MAX     16
 #define PAGE_ANIM_MS 120
 
 typedef struct ui_page {
@@ -52,6 +53,10 @@ ui_page_t *ui_page_open(const ui_page_desc_t *desc, void *arg)
         ESP_LOGW(TAG, "page stack full (%u)", (unsigned)s_depth);
         return NULL;
     }
+    /* 当前页即将被覆盖：通知它暂停（例如搜索页停掉后台搜索） */
+    if (s_depth > 0 && s_stack[s_depth - 1].desc->on_pause != NULL) {
+        s_stack[s_depth - 1].desc->on_pause(&s_stack[s_depth - 1]);
+    }
 
     lv_obj_t *scr = lv_obj_create(NULL);
     if (scr == NULL) {
@@ -85,6 +90,8 @@ ui_page_t *ui_page_open(const ui_page_desc_t *desc, void *arg)
 
     desc->build(page, arg);
     ui_gesture_attach_click_guard(scr);
+    /* 所有页面支持下拉控制中心（控制中心抽屉由 ui_shell 创建） */
+    ui_shell_bind_control_center_trigger(scr);
 
     /* 左边缘 32px 透明触摸条：专门捕获返回手势，避免被页面里的列表/按钮抢走。
        必须最后创建并置顶，PRESS_LOCK 保证手指滑到右侧也不会丢事件。 */
@@ -132,6 +139,9 @@ bool ui_page_close(void)
 
     /* 直接切回上一屏并删除当前页（无平移动画） */
     lv_screen_load(prev);
+    if (s_depth > 0 && s_stack[s_depth - 1].desc->on_resume != NULL) {
+        s_stack[s_depth - 1].desc->on_resume(&s_stack[s_depth - 1]);
+    }
     /* ⚠ 异步删除：本函数可能正处在 screen 的 PRESS/GESTURE 回调里，
        同步 lv_obj_delete 会释放正在处理事件的对象 → 重启闪退。 */
     lv_obj_delete_async(page->screen);

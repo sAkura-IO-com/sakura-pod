@@ -28,6 +28,8 @@ typedef struct {
     const char *title;              /* 状态栏标题 */
     ui_page_build_cb_t build;       /* 构建内容（必须非 NULL） */
     void (*on_enter)(ui_page_t *page);
+    void (*on_resume)(ui_page_t *page); /* 从子页面返回本页时调用 */
+    void (*on_pause)(ui_page_t *page);  /* 打开子页面、本页被覆盖前调用 */
     void (*on_exit)(ui_page_t *page);
     void (*on_destroy)(void *arg);  /* pop 后释放 arg（可为 NULL） */
 } ui_page_desc_t;

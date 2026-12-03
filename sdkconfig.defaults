@@ -146,9 +146,8 @@ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_320=y
 # 亮屏 320MHz / 息屏 80MHz / 息屏播放 160MHz（power_service 的 esp_pm_configure）
 CONFIG_PM_ENABLE=y
 
-# AMOLED QSPI 时钟：临时上 80MHz 复测撕裂/黑竖线（默认 60MHz）
-# 40MHz 最稳、60MHz 推荐、80MHz 历史实测有 1px 黑竖线
-CONFIG_DISPLAY_QSPI_80M=y
+# AMOLED QSPI 时钟：60MHz（80MHz 有 1px 黑竖线，回退到 60MHz）
+CONFIG_DISPLAY_QSPI_60M=y
 
 
 # 上键（PMU PWRON）短按/长按/双键判定依赖 PMU 中断
@@ -175,3 +174,18 @@ CONFIG_UI_COVER_HW_JPEG=y
 # 封面压力测试（调试用）：连续解码 + 渲染 SD 卡全部封面。
 # 测试时改 y；正式固件保持 n。
 CONFIG_POD_COVER_STRESS=n
+
+# ==================== 小说 App / HTTPS ====================
+# esp_http_client 访问 legado API 需校验 HTTPS，使用系统根证书 bundle。
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+
+# ==================== 拼音输入法（lvgl_pinyin_ime） ====================
+# 字体走「分区」模式避免把 ~2.7MB 生成字体编进 app；运行时用项目 Noto CJK
+# (ui_font_content) 覆盖，故不需要真正存在 font 分区。
+CONFIG_LV_USE_FS_MEMFS=y
+CONFIG_LV_FS_MEMFS_LETTER=77
+CONFIG_LV_PINYIN_IME_FONT_SRC_PARTITION=y
+# 系统词典走独立 dict 分区（partitions.csv 中 1.94MB 的 dict 分区）。
+CONFIG_LV_PINYIN_IME_DICT_SRC_PARTITION=y
+CONFIG_LV_PINYIN_IME_DICT_PARTITION="dict"

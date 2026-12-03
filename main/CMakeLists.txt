@@ -87,6 +87,16 @@ idf_component_register(
         "core/ui/apps/app_about.c"
         "core/ui/apps/app_music.c"
         "core/ui/apps/app_wifi.c"
+        "core/ui/apps/app_novel.c"
+        "core/ui/apps/app_novel_search.c"
+        "core/ui/apps/app_novel_detail.c"
+        "core/ui/apps/app_novel_toc.c"
+        "core/ui/apps/app_novel_reader.c"
+        "core/ui/novel_ime.c"
+        "core/ui/novel_cover_ui.c"
+        "core/ui/novel_list.c"
+        "core/ui/ime_dict_stub.c"
+        "core/storage/novel_font.c"
     INCLUDE_DIRS 
         "."
     REQUIRES 
@@ -116,6 +126,8 @@ idf_component_register(
         tremor
         esp_jpeg
         libhelix-aac
+        novel_core
+        lvgl_pinyin_ime
 )
 
 # CUSTOM 分配器链接顺序修正（搬自上游）：链接顺序是 liblvgl → libmain → liblvgl，
@@ -123,6 +135,11 @@ idf_component_register(
 # 第二遍 liblvgl 才产生该未定义符号但已不回看 libmain → undefined reference。
 # -u 提前把符号标为未定义，强制扫 libmain 时拉入 lvgl_mem.o。
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,-u,lv_malloc_core")
+# 强制拉入 ime_dict_stub.o：拼音组件(静态库)引用 _binary_dict_pinyin_dat_* 作空回退，
+# 若无 -u，链接器扫描 libmain 时无人引用该符号，stub 目标文件不会被拉入 → 未定义。
+target_link_options(${COMPONENT_LIB} INTERFACE
+    "-Wl,-u,_binary_dict_pinyin_dat_start"
+    "-Wl,-u,_binary_dict_pinyin_dat_end")
 
 # LVGL perf monitor 的 CPU% 取 idle 钩子：IDF FreeRTOS 未接 LVGL 的 trace 钩子，
 # 默认 lv_os_get_idle_percent 恒 0（CPU 恒 100%）。把宏指到 lvgl_port.c 里

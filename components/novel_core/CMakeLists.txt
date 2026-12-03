@@ -1,0 +1,18 @@
+idf_component_register(
+    SRCS
+        "src/novel_config.c"
+        "src/novel_http_esp.c"
+        "src/novel_api.c"
+        "src/novel_cache.c"
+        "src/novel_store.c"
+        "src/novel_cover.c"
+        "src/novel_book_cache.c"
+        "third_party/cjson/cJSON.c"
+    INCLUDE_DIRS
+        "include"
+        "third_party/cjson"
+    REQUIRES
+        esp_http_client
+        esp-tls
+        mbedtls
+)

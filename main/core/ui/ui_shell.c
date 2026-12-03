@@ -97,11 +97,17 @@ lv_obj_t *ui_shell_home_pager(void)
 
 void ui_shell_bind_control_center_trigger(lv_obj_t *obj)
 {
+    if (s_cc == NULL || obj == NULL) {
+        return;
+    }
     ui_gesture_drawer_bind_open(s_cc, obj);
 }
 
 void ui_shell_bind_app_list_trigger(lv_obj_t *obj)
 {
+    if (s_apps == NULL || obj == NULL) {
+        return;
+    }
     ui_gesture_drawer_bind_open(s_apps, obj);
 }
 

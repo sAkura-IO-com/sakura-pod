@@ -39,6 +39,10 @@ lv_font_t *ui_font_content_title(void);
 /* 20px 动态内容小字（作者/次要信息，TinyTTF 缺字回退） */
 lv_font_t *ui_font_content_small(void);
 
+/* 小说专用预烘焙中文字体（dict 分区 binfont，24px；失败回退 content）。
+ * 长篇正文用它避免 TinyTTF 运行时栅格化卡顿。 */
+lv_font_t *ui_font_novel(void);
+
 #ifdef __cplusplus
 }
 #endif

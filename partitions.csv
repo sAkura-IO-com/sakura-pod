@@ -4,9 +4,11 @@
 nvs,      data, nvs,     0x9000,   0x6000,
 phy_init, data, phy,     0xf000,   0x1000,
 factory,  app,  factory, 0x10000,  0x400000,
-# 只读 UI 资源：Noto Sans CJK 子集（约 5.9MB，放偏移 0）由 esp_partition_mmap
-# 零拷贝映射给 TinyTTF。tools/flash_assets.sh 写入；idf.py flash 不覆盖它。
-# 缩到 0x7F0000（仍 > 5.9MB），结尾正好 0xC00000（64KB 对齐）。
-assets,   data, 0x40,    0x410000, 0x7F0000,
+# 只读 UI 资源：Noto Sans CJK 子集（约 5.92MB）由 esp_partition_mmap 零拷贝映射。
+# 缩小到 6MB（0x600000），紧贴 5.92MB 字体，为 dict 分区腾空间。
+assets,   data, 0x40,    0x410000, 0x600000,
+# 拼音输入法系统词典 dict_pinyin.dat（约 1.02MB），lvgl_pinyin_ime 按
+# (data, subtype 0x40, label "dict") 查找并 mmap 加载。
+dict,     data, 0x40,    0xA10000, 0x1F0000,
 # 播放列表数据结构分区：锚定末尾 4MB，mmap 后不占堆 RAM。
 pldata,   data, 0x41,    0xC00000, 0x400000,
