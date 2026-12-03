@@ -17,7 +17,7 @@ esp_err_t audio_service_shutdown(uint32_t timeout_ms);
 esp_err_t audio_service_recover_after_failed_shutdown(void);
 
 esp_err_t audio_service_open(const audio_stream_config_t *config, audio_stream_t *stream);
-esp_err_t audio_service_write(audio_stream_t stream, const int16_t *pcm,
+esp_err_t audio_service_write(audio_stream_t stream, const float *pcm,
                               size_t frames, uint32_t timeout_ms, size_t *written);
 esp_err_t audio_service_pause(audio_stream_t stream);
 uint32_t audio_service_intent_epoch(void);

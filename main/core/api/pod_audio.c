@@ -4,6 +4,9 @@
 #include <string.h>
 
 #include "core/audio/audio_service.h"
+#include "core/hardware/audio/audio.h"
+#include "core/hardware/audio/cs43131.h"
+#include "core/hardware/audio/eq.h"
 #include "core/hardware/audio/mp3_player.h"
 #include "core/storage/config_store.h"
 
@@ -12,6 +15,14 @@ static atomic_bool s_ready;
 esp_err_t pod_audio_init(void)
 {
     if (atomic_load(&s_ready)) return ESP_OK;
+    audio_set_volume_unlock(config_store_get_volume_unlock());
+    cs43131_set_pcm_filter((cs43131_filter_t)config_store_get_dac_filter());
+    eq_preset_t preset;
+    if (config_store_get_eq(NULL, 0, &preset)) {
+        eq_apply(&preset);
+    } else {
+        eq_apply(NULL);
+    }
     esp_err_t err = audio_service_init(config_store_get_volume());
     if (err == ESP_OK) atomic_store(&s_ready, true);
     return err;
@@ -47,7 +58,7 @@ esp_err_t pod_audio_stream_open(const pod_audio_stream_config_t *config, pod_aud
     return err == ESP_OK ? audio_service_open(config, stream) : err;
 }
 
-esp_err_t pod_audio_stream_write(pod_audio_stream_t stream, const int16_t *pcm,
+esp_err_t pod_audio_stream_write(pod_audio_stream_t stream, const float *pcm,
                                   size_t frames, uint32_t timeout_ms, size_t *written)
 {
     return audio_service_write(stream, pcm, frames, timeout_ms, written);
@@ -127,4 +138,69 @@ void pod_audio_status(pod_audio_status_t *out)
     out->paused = state == MP3_STATE_PAUSED;
     out->position_s = mp3_player_get_position_s();
     out->duration_s = mp3_player_get_duration_s();
+}
+
+void pod_audio_set_volume_unlock(bool unlock)
+{
+    config_store_set_volume_unlock(unlock);
+    audio_set_volume_unlock(unlock);
+}
+
+bool pod_audio_get_volume_unlock(void)
+{
+    return config_store_get_volume_unlock();
+}
+
+esp_err_t pod_audio_set_dac_filter(uint8_t filter)
+{
+    esp_err_t err = cs43131_set_pcm_filter((cs43131_filter_t)filter);
+    if (err == ESP_OK || err == ESP_ERR_NOT_FOUND) {
+        config_store_set_dac_filter(filter);
+        return ESP_OK;
+    }
+    return err;
+}
+
+uint8_t pod_audio_get_dac_filter(void)
+{
+    return config_store_get_dac_filter();
+}
+
+void pod_audio_set_replay_gain_enabled(bool on)
+{
+    config_store_set_replay_gain(on);
+    if (!on) {
+        audio_set_replay_gain(AUDIO_REPLAY_GAIN_UNITY);
+    }
+}
+
+bool pod_audio_get_replay_gain_enabled(void)
+{
+    return config_store_get_replay_gain();
+}
+
+int pod_audio_scan_eq(char (*names)[64], int max)
+{
+    return eq_scan_files(names, max);
+}
+
+int pod_audio_apply_eq(const char *name)
+{
+    if (name == NULL || name[0] == '\0') {
+        eq_apply(NULL);
+        config_store_set_eq(NULL, NULL);
+        return EQ_PARSE_OK;
+    }
+    eq_preset_t preset;
+    int rc = eq_parse_named(name, &preset);
+    if (rc == EQ_PARSE_OK) {
+        eq_apply(&preset);
+        config_store_set_eq(name, &preset);
+    }
+    return rc;
+}
+
+bool pod_audio_get_eq_name(char *out, size_t len)
+{
+    return config_store_get_eq(out, len, NULL);
 }

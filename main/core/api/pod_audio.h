@@ -35,7 +35,7 @@ esp_err_t pod_audio_beep_ex(uint16_t hz, uint16_t ms, bool decay);
 
 esp_err_t pod_audio_stream_open(const pod_audio_stream_config_t *config, pod_audio_stream_t *stream);
 /* PCM is copied; partial writes are reported. Total timeout: 0 polls, UINT32_MAX is invalid. */
-esp_err_t pod_audio_stream_write(pod_audio_stream_t stream, const int16_t *pcm,
+esp_err_t pod_audio_stream_write(pod_audio_stream_t stream, const float *pcm,
                                   size_t frames, uint32_t timeout_ms, size_t *written);
 esp_err_t pod_audio_stream_pause(pod_audio_stream_t stream);
 uint32_t pod_audio_intent_epoch(void);
@@ -69,6 +69,19 @@ void pod_audio_stop(void);
 void pod_audio_next(void);
 void pod_audio_prev(void);
 void pod_audio_status(pod_audio_status_t *out);
+
+void pod_audio_set_volume_unlock(bool unlock);
+bool pod_audio_get_volume_unlock(void);
+
+esp_err_t pod_audio_set_dac_filter(uint8_t filter);
+uint8_t pod_audio_get_dac_filter(void);
+
+void pod_audio_set_replay_gain_enabled(bool on);
+bool pod_audio_get_replay_gain_enabled(void);
+
+int pod_audio_scan_eq(char (*names)[64], int max);
+int pod_audio_apply_eq(const char *name);
+bool pod_audio_get_eq_name(char *out, size_t len);
 
 #ifdef __cplusplus
 }

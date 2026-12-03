@@ -13,6 +13,10 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 
+#if CONFIG_AUDIO_ENABLE_AAC
+#include "core/audio_decoders/mp4_demux.h"
+#endif
+
 static const char *TAG = "cover_art";
 
 /* 单张封面上限：常见 1000x1000 JPEG 约 100~500KB，2MB 足够且不会让 PSRAM 峰值过高 */
@@ -366,6 +370,144 @@ static bool ca_skip_id3_prefix(FILE *f)
     size_t skip = 10u + (size_t)body + ((hdr[5] & 0x10) ? 10u : 0u);
     fseek(f, (long)skip, SEEK_SET);
     return true;
+}
+
+static esp_err_t ca_id3_parse(const uint8_t *tag, size_t total,
+                              uint8_t **out, uint32_t *out_len)
+{
+    if (total < 10 || memcmp(tag, "ID3", 3) != 0) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    uint8_t ver_major = tag[3];
+    uint8_t flags = tag[5];
+    uint32_t body = ca_synchsafe32(tag + 6);
+    if (body == 0 || (size_t)body > total - 10u) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    const uint8_t *p = tag + 10;
+    const uint8_t *end = tag + 10 + body;
+    if (flags & 0x40) {
+        if (end - p < 4) return ESP_ERR_INVALID_SIZE;
+        uint32_t ext = (ver_major >= 4) ? ca_synchsafe32(p) : ca_be32(p);
+        size_t skip = (ver_major >= 4) ? ext : (size_t)ext + 4u;
+        if (skip > (size_t)(end - p)) return ESP_ERR_INVALID_SIZE;
+        p += skip;
+    }
+
+    uint8_t *best = NULL;
+    uint32_t best_len = 0;
+    while (p < end) {
+        const uint8_t *id = p;
+        uint32_t size;
+        size_t hdr_len;
+        if (ver_major == 2) {
+            if (end - p < 6) break;
+            size = ((uint32_t)p[3] << 16) | ((uint32_t)p[4] << 8) | p[5];
+            hdr_len = 6;
+        } else {
+            if (end - p < 10) break;
+            size = (ver_major >= 4) ? ca_synchsafe32(p + 4) : ca_be32(p + 4);
+            hdr_len = 10;
+        }
+        if (id[0] == 0 || size == 0 || (size_t)size > (size_t)(end - (p + hdr_len))) break;
+
+        bool is_apic = (ver_major == 2) ? (memcmp(id, "PIC", 3) == 0)
+                                        : (memcmp(id, "APIC", 4) == 0);
+        if (is_apic) {
+            uint32_t jlen = 0;
+            bool front = false;
+            const uint8_t *jpg = ca_apic_payload(p + hdr_len, p + hdr_len + size,
+                                                 ver_major, &jlen, &front);
+            if (jpg != NULL) {
+                uint8_t *copy = ca_copy_jpeg(jpg, jlen);
+                if (copy != NULL && front) {
+                    free(best);
+                    *out = copy;
+                    *out_len = jlen;
+                    return ESP_OK;
+                }
+                if (copy != NULL && best == NULL) {
+                    best = copy;
+                    best_len = jlen;
+                } else {
+                    free(copy);
+                }
+            }
+        }
+        p += hdr_len + size;
+    }
+    if (best != NULL) {
+        *out = best;
+        *out_len = best_len;
+        return ESP_OK;
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+
+static esp_err_t ca_wav_find(const char *path, uint8_t **out, uint32_t *out_len)
+{
+    FILE *f = ca_open(path);
+    if (f == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    uint8_t hdr[12];
+    if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
+        (memcmp(hdr, "RIFF", 4) != 0 && memcmp(hdr, "RF64", 4) != 0) ||
+        memcmp(hdr + 8, "WAVE", 4) != 0) {
+        fclose(f);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    long fsize = ftell(f);
+    long pos = 12;
+    esp_err_t ret = ESP_ERR_NOT_FOUND;
+
+    while (fsize > 0 && pos + 8 <= fsize) {
+        uint8_t ch[8];
+        if (fseek(f, pos, SEEK_SET) != 0 ||
+            fread(ch, 1, sizeof(ch), f) != sizeof(ch)) {
+            break;
+        }
+        uint32_t sz = ca_le32(ch + 4);
+        long body = pos + 8;
+
+        if (memcmp(ch, "ID3 ", 4) == 0 || memcmp(ch, "id3 ", 4) == 0) {
+            if (sz == 0 || sz > CA_MAX_TAG || (long)sz > fsize - body) {
+                break;
+            }
+            uint8_t *tag = ca_alloc(sz);
+            if (tag == NULL) {
+                ret = ESP_ERR_NO_MEM;
+                break;
+            }
+            if (fread(tag, 1, sz, f) != sz) {
+                free(tag);
+                ret = ESP_ERR_INVALID_RESPONSE;
+                break;
+            }
+            ret = ca_id3_parse(tag, sz, out, out_len);
+            free(tag);
+            if (ret != ESP_OK) {
+                ESP_LOGI(TAG, "WAV ID3 chunk 里没有 JPEG 封面（回退目录封面）");
+            }
+            break;
+        }
+
+        long next = body + (long)sz + (long)(sz & 1u);
+        if (next <= pos) {
+            break;
+        }
+        pos = next;
+    }
+
+    fclose(f);
+    return ret;
 }
 
 static esp_err_t ca_flac_find(const char *path, uint8_t **out, uint32_t *out_len)
@@ -872,6 +1014,35 @@ static esp_err_t ca_folder_find(const char *song_path, uint8_t **out,
     return ESP_OK;
 }
 
+#if CONFIG_AUDIO_ENABLE_AAC
+static esp_err_t ca_mp4_find(const char *path, uint8_t **out, uint32_t *out_len)
+{
+    FILE *f = ca_open(path);
+    if (f == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    uint8_t *data = NULL;
+    uint32_t len = 0;
+    esp_err_t err = mp4_demux_find_cover(f, &data, &len);
+    fclose(f);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (!ca_is_jpeg(data, len)) {
+        ESP_LOGI(TAG, "m4a covr 不是 JPEG（PNG 等），走封面回退链");
+        free(data);
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (len > CA_MAX_JPEG) {
+        free(data);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    *out = data;
+    *out_len = len;
+    return ESP_OK;
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 /* 对外接口                                                            */
 /* ------------------------------------------------------------------ */
@@ -915,6 +1086,24 @@ esp_err_t cover_art_find(const char *song_path, uint8_t **jpeg_out,
                          (unsigned)*len_out);
                 return ESP_OK;
             }
+        } else if (strcasecmp(dot, ".wav") == 0) {
+            err = ca_wav_find(song_path, jpeg_out, len_out);
+            embed_err = err;
+            if (err == ESP_OK) {
+                ESP_LOGI(TAG, "embedded cover: WAV ID3 chunk (%u B)",
+                         (unsigned)*len_out);
+                return ESP_OK;
+            }
+#if CONFIG_AUDIO_ENABLE_AAC
+        } else if (strcasecmp(dot, ".m4a") == 0) {
+            err = ca_mp4_find(song_path, jpeg_out, len_out);
+            embed_err = err;
+            if (err == ESP_OK) {
+                ESP_LOGI(TAG, "embedded cover: MP4 covr JPEG (%u B)",
+                         (unsigned)*len_out);
+                return ESP_OK;
+            }
+#endif
         }
     }
 

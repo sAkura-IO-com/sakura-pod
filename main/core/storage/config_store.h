@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "core/hardware/audio/eq.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -200,6 +202,22 @@ void config_store_set_touch_test(bool on);
 
 /** 设置电池健康保护开关并持久化（设置菜单「电源选项」） */
 void config_store_set_batt_care(bool on);
+
+/** 回放增益开关（默认开） */
+bool config_store_get_replay_gain(void);
+void config_store_set_replay_gain(bool on);
+
+/** DAC 过采样滤波器（默认 0x02 = FAST_LL） */
+uint8_t config_store_get_dac_filter(void);
+void config_store_set_dac_filter(uint8_t filter);
+
+/** 解除音量限制（默认关） */
+bool config_store_get_volume_unlock(void);
+void config_store_set_volume_unlock(bool unlock);
+
+/** EQ 预设名称与参数（无 EQ 时返回 false，name_out 置空） */
+bool config_store_get_eq(char *name_out, size_t name_size, eq_preset_t *preset_out);
+void config_store_set_eq(const char *name, const eq_preset_t *preset);
 
 /** @brief 设置时间显示制式并持久化（true=24h，false=12h；状态栏/下拉栏立即刷新） */
 void config_store_set_time_24h(bool on);

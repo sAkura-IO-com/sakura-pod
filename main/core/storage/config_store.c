@@ -41,6 +41,11 @@ static const char *TAG = "config_store";
 #define KEY_PLAY_POS         "play_pos"     /* 上次播放秒数（新键，避免与旧项目废弃的 last_pos 冲突） */
 /* ⚠ 旧键 "last_pos"（播放秒数）已废弃：NightPlayer 机制只记"当前歌曲"，秒数位置恒为 0… */
 #define KEY_BATT_CARE        "battcare"     /* 电池健康保护：1=软件限充到约 4.1V，0=4.2V */
+#define KEY_REPLAY_GAIN      "rgain"        /* 回放增益：1=开（默认），0=关 */
+#define KEY_DAC_FILTER       "dacflt"       /* CS43131 过采样滤波器（默认 0x02） */
+#define KEY_VOLUME_UNLOCK    "volunlock"    /* 解除音量限制：1=开，0=关（默认） */
+#define KEY_EQ_NAME          "eq_name"      /* EQ 预设文件名 */
+#define KEY_EQ_DATA          "eq_data"      /* EQ 预设参数（eq_preset_t） */
 
 /* 变更回调容量（设置页 + 通知栏 + 应用列表等，够用） */
 #define CONFIG_STORE_MAX_CB  6
@@ -86,6 +91,12 @@ static bool     s_touch_test  = (CONFIG_STORE_TOUCH_TEST_DEFAULT != 0);
 static bool     s_was_playing = true;
 /* 电池健康保护（默认关）：true=软件限充到约 4.1V（约 85~90% 电量），CV 仍为 4.2V */
 static bool     s_batt_care = (CONFIG_STORE_BATT_CARE_DEFAULT != 0);
+static bool     s_replay_gain = true;
+static uint8_t  s_dac_filter = 0x02;
+static bool     s_volume_unlock = false;
+static char     s_eq_name[EQ_FILE_NAME_MAX];
+static eq_preset_t s_eq_data;
+static bool     s_eq_valid = false;
 
 /* 延迟落盘（NVS 写预算，见 ideas_and_exps/NVS_WRITE_BUDGET.md） */
 #define CONFIG_STORE_FLUSH_QUIET_US  (500 * 1000)   /* 静默 500ms 后保底落盘 */
@@ -376,6 +387,25 @@ void config_store_init(void)
         s_batt_care = (CONFIG_STORE_BATT_CARE_DEFAULT != 0);
     } else {
         s_batt_care = (batt_care != 0);
+    }
+    uint8_t rgain = 1;
+    s_replay_gain = (nvs_get_u8(s_nvs, KEY_REPLAY_GAIN, &rgain) != ESP_OK) ? true : (rgain != 0);
+    uint8_t dacflt = 0x02;
+    s_dac_filter = (nvs_get_u8(s_nvs, KEY_DAC_FILTER, &dacflt) == ESP_OK) ? dacflt : 0x02;
+    uint8_t vol_unlock = 0;
+    s_volume_unlock = (nvs_get_u8(s_nvs, KEY_VOLUME_UNLOCK, &vol_unlock) == ESP_OK) ? (vol_unlock != 0) : false;
+    size_t eq_name_len = sizeof(s_eq_name);
+    size_t eq_data_len = sizeof(s_eq_data);
+    if (nvs_get_str(s_nvs, KEY_EQ_NAME, s_eq_name, &eq_name_len) == ESP_OK &&
+        s_eq_name[0] != '\0' &&
+        nvs_get_blob(s_nvs, KEY_EQ_DATA, &s_eq_data, &eq_data_len) == ESP_OK &&
+        eq_data_len == sizeof(s_eq_data) && s_eq_data.band_count > 0 &&
+        s_eq_data.band_count <= EQ_MAX_BANDS) {
+        s_eq_valid = true;
+    } else {
+        s_eq_name[0] = '\0';
+        memset(&s_eq_data, 0, sizeof(s_eq_data));
+        s_eq_valid = false;
     }
     /* 关机前播放状态：无记录（首次烧录/升级）时保持默认 true（自动播放） */
     uint8_t was_play = 1;
@@ -1064,4 +1094,82 @@ void config_store_erase(const char *key)
         cfg_commit();
         config_notify();
     }
+}
+
+bool config_store_get_replay_gain(void) { return s_replay_gain; }
+
+void config_store_set_replay_gain(bool on)
+{
+    if (s_replay_gain == on) return;
+    s_replay_gain = on;
+    if (cfg_set_u8(KEY_REPLAY_GAIN, on ? 1 : 0) == ESP_OK) {
+        cfg_commit();
+    }
+    config_notify();
+}
+
+uint8_t config_store_get_dac_filter(void) { return s_dac_filter; }
+
+void config_store_set_dac_filter(uint8_t filter)
+{
+    if (s_dac_filter == filter) return;
+    s_dac_filter = filter;
+    if (cfg_set_u8(KEY_DAC_FILTER, filter) == ESP_OK) {
+        cfg_commit();
+    }
+    config_notify();
+}
+
+bool config_store_get_volume_unlock(void) { return s_volume_unlock; }
+
+void config_store_set_volume_unlock(bool unlock)
+{
+    if (s_volume_unlock == unlock) return;
+    s_volume_unlock = unlock;
+    if (cfg_set_u8(KEY_VOLUME_UNLOCK, unlock ? 1 : 0) == ESP_OK) {
+        cfg_commit();
+    }
+    config_notify();
+}
+
+bool config_store_get_eq(char *name_out, size_t name_size, eq_preset_t *preset_out)
+{
+    if (!s_eq_valid) {
+        if (name_out != NULL && name_size > 0) name_out[0] = '\0';
+        if (preset_out != NULL) memset(preset_out, 0, sizeof(*preset_out));
+        return false;
+    }
+    if (name_out != NULL && name_size > 0) {
+        snprintf(name_out, name_size, "%s", s_eq_name);
+    }
+    if (preset_out != NULL) {
+        *preset_out = s_eq_data;
+    }
+    return true;
+}
+
+void config_store_set_eq(const char *name, const eq_preset_t *preset)
+{
+    if (name == NULL || name[0] == '\0' || preset == NULL ||
+        preset->band_count == 0 || preset->band_count > EQ_MAX_BANDS) {
+        s_eq_valid = false;
+        s_eq_name[0] = '\0';
+        memset(&s_eq_data, 0, sizeof(s_eq_data));
+        if (s_nvs != 0) {
+            nvs_erase_key(s_nvs, KEY_EQ_NAME);
+            nvs_erase_key(s_nvs, KEY_EQ_DATA);
+            cfg_commit();
+        }
+        config_notify();
+        return;
+    }
+    snprintf(s_eq_name, sizeof(s_eq_name), "%s", name);
+    s_eq_data = *preset;
+    s_eq_valid = true;
+    if (s_nvs != 0 &&
+        nvs_set_str(s_nvs, KEY_EQ_NAME, s_eq_name) == ESP_OK &&
+        nvs_set_blob(s_nvs, KEY_EQ_DATA, &s_eq_data, sizeof(s_eq_data)) == ESP_OK) {
+        cfg_commit();
+    }
+    config_notify();
 }

@@ -18,7 +18,13 @@ bool fs_is_audio_name(const char *name)
     const char *ext = ext_of(name);
     return strcasecmp(ext, "mp3") == 0 ||
            strcasecmp(ext, "flac") == 0 ||
-           strcasecmp(ext, "ogg") == 0;
+           strcasecmp(ext, "ogg") == 0 ||
+           strcasecmp(ext, "wav") == 0
+#if CONFIG_AUDIO_ENABLE_AAC
+           || strcasecmp(ext, "m4a") == 0 ||
+           strcasecmp(ext, "aac") == 0
+#endif
+           ;
 }
 
 void fs_format_size(uint64_t size, char *buf, size_t len)

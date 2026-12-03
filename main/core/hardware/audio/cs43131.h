@@ -28,8 +28,26 @@ esp_err_t cs43131_set_volume(uint8_t vol);
 /** 设置 PCM 静音 */
 esp_err_t cs43131_set_mute(bool mute);
 
+/** PCM 内插滤波器档位（0x090000，数据手册 7.5.2） */
+typedef enum {
+    CS43131_FILTER_FAST_LL = 0x02,   /* 快速滚降 + 最小相位（默认） */
+    CS43131_FILTER_FAST_PC = 0x42,   /* 快速滚降 + 线性相位 */
+    CS43131_FILTER_SLOW_LL = 0x82,   /* 慢速滚降 + 最小相位 */
+    CS43131_FILTER_SLOW_PC = 0xC2,   /* 慢速滚降 + 线性相位 */
+    CS43131_FILTER_NOS     = 0x22,   /* 无过采样 NOS（实验性） */
+} cs43131_filter_t;
+
+/** 设置 PCM 过采样滤波器（运行时切换，内部含 150ms 软斜坡静音保护） */
+esp_err_t cs43131_set_pcm_filter(cs43131_filter_t f);
+
+/** 当前记录/生效的 PCM 过采样滤波器档位 */
+cs43131_filter_t cs43131_get_pcm_filter(void);
+
 /** 获取当前配置的采样率 */
 uint32_t cs43131_get_sample_rate(void);
+
+/** 优雅掉电（关机路径专用，避免耳机爆音；需在停 I2S 之前调用） */
+esp_err_t cs43131_power_off(void);
 
 /** 深度休眠前复位 CS43131（RESET# 拉低硬件复位，供 deepsleep 使用） */
 esp_err_t cs43131_reset_for_sleep(void);

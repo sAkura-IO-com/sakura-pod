@@ -40,4 +40,4 @@ bool audio_resampler_drained(const audio_resampler_t *rs);
 bool audio_resampler_pending(const audio_resampler_t *rs);
 /* Retain unconsumed input; zero input can still emit fractional samples or FIR tail. */
 audio_resampler_result_t audio_resampler_process(audio_resampler_t *rs,
-    const int16_t *input, size_t frames, float *output, size_t out_cap);
+    const float *input, size_t frames, float *output, size_t out_cap);

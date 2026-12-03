@@ -12,7 +12,11 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "core/api/pod_audio.h"
-#include "core/audio_decoders/audio_decoder.h"
+#include "core/audio_decoders/audio_codec_registry.h"
+#include "core/hardware/audio/audio.h"
+#include "core/hardware/audio/eq.h"
+#include "core/music/tag_reader.h"
+#include "core/storage/config_store.h"
 #include "core/utils/task_psram.h"
 
 #define PLAYER_PATH_MAX 512
@@ -39,7 +43,8 @@ static mp3_player_stopped_cb_t s_stopped_cb;
 static bool supported_rate(uint32_t rate)
 {
     return rate == 8000 || rate == 16000 || rate == 22050 || rate == 24000 ||
-           rate == 32000 || rate == 44100 || rate == 48000;
+           rate == 32000 || rate == 44100 || rate == 48000 ||
+           rate == 88200 || rate == 96000;
 }
 
 static const char *state_name(mp3_player_state_t state)
@@ -62,8 +67,8 @@ static void player_task(void *arg)
     (void)arg;
     const uint32_t generation = s_generation;
     mp3_player_stop_reason_t reason = MP3_STOP_NATURAL;
-    audio_decoder_t *dec = NULL;
-    int16_t *pcm = NULL;
+    audio_codec_t *dec = NULL;
+    float *pcm = NULL;
     pod_audio_stream_t stream = AUDIO_STREAM_INVALID;
     uint32_t sr = 0, channels = 0, seek_serial = 0;
     uint32_t position_base = s_start_position;
@@ -86,29 +91,34 @@ static void player_task(void *arg)
         goto cleanup;
     }
     fclose(probe);
-    dec = audio_decoder_open(s_path, err, sizeof(err));
+    dec = audio_codec_open(s_path, err, sizeof(err));
     if (!dec) {
         ESP_LOGE(TAG, "open decoder failed: %s (%s)", s_path, err);
         reason = MP3_STOP_DATA_CORRUPT;
         goto cleanup;
     }
-    sr = audio_decoder_sample_rate(dec);
-    channels = audio_decoder_channels(dec);
+    eq_reset_state();
+    uint32_t rg_q16 = config_store_get_replay_gain()
+                          ? tag_reader_read_replay_gain(s_path)
+                          : AUDIO_REPLAY_GAIN_UNITY;
+    audio_set_replay_gain(rg_q16);
+    sr = audio_codec_sample_rate(dec);
+    channels = audio_codec_channels(dec);
     if (!supported_rate(sr) || (channels != 1 && channels != 2)) {
-        ESP_LOGW(TAG, "unsupported format: type=%s %uHz %uch", audio_decoder_type_name(dec),
+        ESP_LOGW(TAG, "unsupported format: %uHz %uch",
                  (unsigned)sr, (unsigned)channels);
         reason = MP3_STOP_FORMAT_UNSUPPORTED;
         goto cleanup;
     }
-    atomic_store(&s_duration_s, (uint32_t)(audio_decoder_total_frames(dec) / sr));
+    atomic_store(&s_duration_s, (uint32_t)(audio_codec_total_frames(dec) / sr));
     if (atomic_load(&s_duration_s) && position_base > atomic_load(&s_duration_s))
         position_base = atomic_load(&s_duration_s);
-    ESP_LOGI(TAG, "decoder ready: type=%s %uHz %uch total=%llu frames duration=%us",
-             audio_decoder_type_name(dec), (unsigned)sr, (unsigned)channels,
-             (unsigned long long)audio_decoder_total_frames(dec),
+    ESP_LOGI(TAG, "decoder ready: %uHz %uch total=%llu frames duration=%us",
+             (unsigned)sr, (unsigned)channels,
+             (unsigned long long)audio_codec_total_frames(dec),
              (unsigned)atomic_load(&s_duration_s));
     if (position_base) {
-        esp_err_t seek_err = audio_decoder_seek(dec, position_base);
+        esp_err_t seek_err = audio_codec_seek(dec, position_base);
         ESP_LOGI(TAG, "restore seek: target=%us result=%s pos=%us",
                  (unsigned)position_base, esp_err_to_name(seek_err),
                  (unsigned)(seek_err == ESP_OK ? position_base : 0));
@@ -118,7 +128,7 @@ static void player_task(void *arg)
     atomic_store(&s_position_s, position_base);
     if (atomic_load(&s_stop)) goto cleanup;
 
-    const size_t pcm_bytes = sizeof(int16_t) * PLAYER_PCM_FRAMES * channels;
+    const size_t pcm_bytes = sizeof(float) * PLAYER_PCM_FRAMES * channels;
     const char *pcm_caps = "internal";
     pcm = heap_caps_malloc(pcm_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!pcm) {
@@ -226,7 +236,7 @@ static void player_task(void *arg)
             esp_err_t flush_err = pod_audio_stream_flush(stream); /* this stream only; never resume a safety gate */
             pending = offset = 0;
             eof = false;
-            esp_err_t seek_err = audio_decoder_seek(dec, target);
+            esp_err_t seek_err = audio_codec_seek(dec, target);
             if (seek_err == ESP_OK) {
                 position_base = target;
                 if (target) started = true;
@@ -267,7 +277,7 @@ static void player_task(void *arg)
             continue;
         }
         if (offset == pending) {
-            int frames = audio_decoder_read(dec, pcm, PLAYER_PCM_FRAMES);
+            int frames = audio_codec_read(dec, pcm, PLAYER_PCM_FRAMES);
             if (frames < 0) {
                 ESP_LOGW(TAG, "decoder read failed: pos=%us",
                          (unsigned)atomic_load(&s_position_s));
@@ -327,8 +337,8 @@ cleanup:
     free(pcm);
     /* A closed stream is the shutdown acknowledgement: release SD reads FIRST. */
     if (dec) {
-        ESP_LOGI(TAG, "decoder close begin: type=%s", audio_decoder_type_name(dec));
-        audio_decoder_close(dec);
+        ESP_LOGI(TAG, "decoder close begin");
+        audio_codec_close(dec);
         ESP_LOGI(TAG, "decoder close done");
     }
     atomic_store(&s_stream, AUDIO_STREAM_INVALID);

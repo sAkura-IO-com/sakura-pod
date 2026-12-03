@@ -17,7 +17,7 @@
 typedef struct {
     bool active, paused, eof;
     audio_usage_t usage;
-    int16_t *fifo;
+    float *fifo;
     size_t head, count;
     uint64_t accepted, rendered;
     audio_resampler_t resampler;
@@ -94,7 +94,7 @@ esp_err_t audio_mixer_open(audio_mixer_t *m, unsigned slot, const audio_stream_c
     }
     mixer_stream_t *s = &m->streams[slot];
     if (s->active) return ESP_ERR_INVALID_STATE;
-    s->fifo = heap_caps_malloc(FIFO_FRAMES * config->channels * sizeof(int16_t),
+    s->fifo = heap_caps_malloc(FIFO_FRAMES * config->channels * sizeof(float),
                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s->fifo) return ESP_ERR_NO_MEM;
     esp_err_t err = audio_resampler_init(&s->resampler, config->sample_rate,
@@ -120,7 +120,7 @@ void audio_mixer_close(audio_mixer_t *m, unsigned slot)
     memset(s, 0, sizeof(*s));
 }
 
-size_t audio_mixer_write(audio_mixer_t *m, unsigned slot, const int16_t *pcm, size_t frames)
+size_t audio_mixer_write(audio_mixer_t *m, unsigned slot, const float *pcm, size_t frames)
 {
     mixer_stream_t *s = stream_at(m, slot);
     if (!s || !pcm || s->eof) return 0;
@@ -129,9 +129,9 @@ size_t audio_mixer_write(audio_mixer_t *m, unsigned slot, const int16_t *pcm, si
     size_t first = FIFO_FRAMES - tail;
     if (first > frames) first = frames;
     unsigned channels = s->resampler.channels;
-    memcpy(s->fifo + tail * channels, pcm, first * channels * sizeof(int16_t));
+    memcpy(s->fifo + tail * channels, pcm, first * channels * sizeof(float));
     if (frames > first) {
-        memcpy(s->fifo, pcm + first * channels, (frames - first) * channels * sizeof(int16_t));
+        memcpy(s->fifo, pcm + first * channels, (frames - first) * channels * sizeof(float));
     }
     s->count += frames;
     s->accepted += frames;
@@ -222,7 +222,8 @@ uint32_t audio_mixer_preferred_rate(const audio_mixer_t *m)
             const mixer_stream_t *s = &m->streams[i];
             if (!s->active) continue;
             uint32_t rate = s->resampler.input_rate;
-            return rate == 32000 || rate == 44100 || rate == 48000 ? rate : 48000;
+            return (rate == 32000 || rate == 44100 || rate == 48000 ||
+                    rate == 88200 || rate == 96000) ? rate : 48000;
         }
     }
     return 48000;
@@ -281,17 +282,17 @@ static float beep_sample(audio_mixer_t *m, float *duck)
     int32_t sample = m->sine[b->phase >> 24];
     b->phase += b->increment;
     b->elapsed += AUDIO_RESAMPLER_CLOCK / m->rate;
-    return (float)((sample * BEEP_AMP_Q15 >> 15) * (int32_t)env >> 15);
+    return (float)((sample * BEEP_AMP_Q15 >> 15) * (int32_t)env >> 15) * (1.0f / 32768.0f);
 }
 
-static int16_t clamp_s16(float sample)
+static float clamp_f32(float sample)
 {
-    if (sample >= 32767.0f) return 32767;
-    if (sample <= -32768.0f) return -32768;
-    return (int16_t)lrintf(sample);
+    if (sample >= 1.0f) return 1.0f;
+    if (sample <= -1.0f) return -1.0f;
+    return sample;
 }
 
-bool audio_mixer_render(audio_mixer_t *m, int16_t *out, size_t frames,
+bool audio_mixer_render(audio_mixer_t *m, float *out, size_t frames,
                         uint64_t source_totals[AUDIO_STREAM_LIMIT])
 {
     if (source_totals) {
@@ -300,7 +301,7 @@ bool audio_mixer_render(audio_mixer_t *m, int16_t *out, size_t frames,
         }
     }
     if (!out || frames > AUDIO_RENDER_FRAMES) return false;
-    memset(out, 0, frames * 2 * sizeof(int16_t));
+    memset(out, 0, frames * 2 * sizeof(float));
     if (!m || !frames) return false;
     memset(m->media, 0, frames * 2 * sizeof(float));
     memset(m->system, 0, frames * 2 * sizeof(float));
@@ -339,7 +340,7 @@ bool audio_mixer_render(audio_mixer_t *m, int16_t *out, size_t frames,
         float beep = beep_sample(m, &duck);
         for (unsigned ch = 0; ch < 2; ++ch) {
             size_t p = 2 * j + ch;
-            out[p] = clamp_s16((m->media[p] * duck + m->system[p] + beep) * fade);
+            out[p] = clamp_f32((m->media[p] * duck + m->system[p] + beep) * fade);
         }
     }
     if (source_totals) {

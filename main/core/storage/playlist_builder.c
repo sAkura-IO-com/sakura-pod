@@ -170,9 +170,16 @@ static bool is_audio_file(const char *name)
         return false;
     }
     const char *ext = dot + 1;
-    return (strcasecmp(ext, "mp3") == 0) ||
-           (strcasecmp(ext, "flac") == 0) ||
-           (strcasecmp(ext, "ogg") == 0);
+    bool audio = (strcasecmp(ext, "mp3") == 0) ||
+                 (strcasecmp(ext, "flac") == 0) ||
+                 (strcasecmp(ext, "ogg") == 0) ||
+                 (strcasecmp(ext, "wav") == 0);
+#if CONFIG_AUDIO_ENABLE_AAC
+    if (strcasecmp(ext, "m4a") == 0 || strcasecmp(ext, "aac") == 0) {
+        audio = true;
+    }
+#endif
+    return audio;
 }
 
 /* ---------------- 播放列表（.pl）文件 ---------------- */

@@ -16,11 +16,16 @@ idf_component_register(
         "core/hardware/power/button_service.c"
         "core/hardware/audio/audio.c"
         "core/hardware/audio/cs43131.c"
+        "core/hardware/audio/eq.c"
         "core/hardware/audio/mp3_player.c"
         "core/audio/audio_service.c"
         "core/audio/audio_mixer.c"
         "core/audio/audio_resampler.c"
-        "core/audio_decoders/audio_decoder.c"
+        "core/audio_decoders/audio_codec_registry.c"
+        "core/audio_decoders/wav_decoder.c"
+        "core/audio_decoders/aac_decoder.c"
+        "core/audio_decoders/mp4_demux.c"
+        "core/audio_decoders/adts_parser.c"
         "core/audio_decoders/minimp3_impl.c"
         "core/audio_decoders/dr_flac_impl.c"
         "core/net/net_infra.c"
@@ -110,6 +115,7 @@ idf_component_register(
         esp_driver_sdmmc
         tremor
         esp_jpeg
+        libhelix-aac
 )
 
 # CUSTOM 分配器链接顺序修正（搬自上游）：链接顺序是 liblvgl → libmain → liblvgl，
@@ -179,7 +185,11 @@ set_source_files_properties(
 
 # 第三方解码库：单文件实现，关告警并固定 -O2
 set_source_files_properties(
-    "core/audio_decoders/audio_decoder.c"
+    "core/audio_decoders/audio_codec_registry.c"
+    "core/audio_decoders/wav_decoder.c"
+    "core/audio_decoders/aac_decoder.c"
+    "core/audio_decoders/mp4_demux.c"
+    "core/audio_decoders/adts_parser.c"
     "core/audio_decoders/minimp3_impl.c"
     "core/audio_decoders/dr_flac_impl.c"
     PROPERTIES COMPILE_OPTIONS "-O2;-fno-strict-aliasing;-w")

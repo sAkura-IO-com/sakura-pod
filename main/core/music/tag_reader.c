@@ -2,6 +2,7 @@
 #include "core/storage/fat_fast.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -438,4 +439,237 @@ void tag_reader_read(const char *path, char *title, size_t title_len,
         parse_ogg(f, title, title_len, artist, artist_len);
     }
     fclose(f);
+}
+
+#define RG_UNITY_Q16 65536u
+
+static uint32_t db_to_q16(float db)
+{
+    if (db < -36.0f) db = -36.0f;
+    if (db > 12.0f) db = 12.0f;
+    float lin = powf(10.0f, db / 20.0f) * (float)RG_UNITY_Q16;
+    if (lin < 1024.0f) return 1024u;
+    if (lin > (float)(RG_UNITY_Q16 * 4u)) return RG_UNITY_Q16 * 4u;
+    return (uint32_t)(lin + 0.5f);
+}
+
+static bool parse_db_str(const char *s, float *out_db)
+{
+    if (s == NULL) return false;
+    while (*s == ' ' || *s == '\t') s++;
+    char *end = NULL;
+    float v = strtof(s, &end);
+    if (end == s || isnan(v) || isinf(v)) return false;
+    *out_db = v;
+    return true;
+}
+
+static uint32_t rg_from_id3_txxx(const uint8_t *data, size_t len)
+{
+    if (len < 2) return 0;
+    uint8_t enc = data[0];
+    const uint8_t *p = data + 1;
+    size_t rem = len - 1;
+    const uint8_t *val = NULL;
+    size_t val_len = 0;
+
+    char desc[64];
+    if (enc == 1 || enc == 2) {
+        size_t i = 0;
+        while (i + 1 < rem) {
+            if (p[i] == 0 && p[i + 1] == 0) {
+                copy_encoded(desc, sizeof(desc), p, i, enc);
+                val = p + i + 2;
+                val_len = rem - i - 2;
+                break;
+            }
+            i += 2;
+        }
+    } else {
+        const uint8_t *z = memchr(p, 0, rem);
+        if (z != NULL) {
+            copy_encoded(desc, sizeof(desc), p, (size_t)(z - p), enc);
+            val = z + 1;
+            val_len = (size_t)((p + rem) - val);
+        }
+    }
+    if (val == NULL || val_len == 0) return 0;
+    trim_text(desc);
+    if (strcasecmp(desc, "REPLAYGAIN_TRACK_GAIN") != 0 &&
+        strcasecmp(desc, "replaygain_track_gain") != 0) {
+        return 0;
+    }
+    char vbuf[64];
+    copy_encoded(vbuf, sizeof(vbuf), val, val_len, enc);
+    float db = 0.0f;
+    return parse_db_str(vbuf, &db) ? db_to_q16(db) : 0;
+}
+
+static uint32_t rg_from_id3_rva2(const uint8_t *data, size_t len)
+{
+    const uint8_t *z = memchr(data, 0, len);
+    if (z == NULL) return 0;
+    const uint8_t *p = z + 1;
+    size_t rem = (size_t)((data + len) - p);
+    while (rem >= 4) {
+        uint8_t ch = p[0];
+        int16_t adj = (int16_t)(((uint16_t)p[1] << 8) | p[2]);
+        uint8_t peak_bits = p[3];
+        size_t step = 4u + (size_t)((peak_bits + 7u) / 8u);
+        if (ch == 1) {
+            return db_to_q16((float)adj / 512.0f);
+        }
+        if (step > rem) break;
+        p += step;
+        rem -= step;
+    }
+    return 0;
+}
+
+static uint32_t rg_parse_id3v2(FILE *f)
+{
+    uint8_t h[10];
+    if (fread(h, 1, sizeof(h), f) != sizeof(h) || memcmp(h, "ID3", 3) != 0) {
+        return 0;
+    }
+    uint8_t ver = h[3];
+    if (ver < 3 || ver > 4) return 0;
+    uint32_t size = syncsafe32(h + 6);
+    if (size == 0 || size > TAG_BUF_MAX) return 0;
+
+    size_t off = 0;
+    if ((h[5] & 0x40) != 0) {
+        uint8_t ext[4];
+        if (fread(ext, 1, 4, f) != 4) return 0;
+        uint32_t esz = (ver >= 4) ? syncsafe32(ext) : rd32be(ext);
+        if (esz > 4 && esz < size) {
+            fseek(f, (long)(esz - 4), SEEK_CUR);
+            off = esz;
+        }
+    }
+    uint8_t hb[10];
+    uint8_t fb[256];
+    int guard = 0;
+    while (off + 10 <= size && guard++ < 4096) {
+        if (fread(hb, 1, 10, f) != 10) break;
+        if (hb[0] == 0) break;
+        uint32_t fsz = (ver >= 4) ? syncsafe32(hb + 4) : rd32be(hb + 4);
+        if (fsz == 0 || fsz > size - off - 10) break;
+        if (memcmp(hb, "TXXX", 4) == 0 || memcmp(hb, "RVA2", 4) == 0) {
+            size_t rn = fsz < sizeof(fb) ? fsz : sizeof(fb);
+            if (fread(fb, 1, rn, f) != rn) break;
+            uint32_t q16 = (hb[0] == 'T') ? rg_from_id3_txxx(fb, rn)
+                                          : rg_from_id3_rva2(fb, rn);
+            if (q16 != 0) return q16;
+            if (fsz > rn && fseek(f, (long)(fsz - rn), SEEK_CUR) != 0) break;
+        } else if (fseek(f, (long)fsz, SEEK_CUR) != 0) {
+            break;
+        }
+        off += 10 + fsz;
+    }
+    return 0;
+}
+
+static uint32_t rg_from_vorbis(const uint8_t *buf, size_t len)
+{
+    if (len < 8) return 0;
+    uint32_t vlen = rd32le(buf);
+    if (4u + vlen + 4u > len) return 0;
+    size_t pos = 4u + vlen;
+    uint32_t count = rd32le(buf + pos);
+    pos += 4u;
+    if (count > 2048) count = 2048;
+    for (uint32_t i = 0; i < count && pos + 4u <= len; i++) {
+        uint32_t clen = rd32le(buf + pos);
+        pos += 4u;
+        if (clen > len - pos) break;
+        const char *s = (const char *)(buf + pos);
+        static const char k_key[] = "REPLAYGAIN_TRACK_GAIN=";
+        if (clen > sizeof(k_key) - 1 &&
+            strncasecmp(s, k_key, sizeof(k_key) - 1) == 0) {
+            char vbuf[64];
+            size_t n = clen - (sizeof(k_key) - 1);
+            if (n >= sizeof(vbuf)) n = sizeof(vbuf) - 1;
+            memcpy(vbuf, s + sizeof(k_key) - 1, n);
+            vbuf[n] = '\0';
+            float db = 0.0f;
+            if (parse_db_str(vbuf, &db)) return db_to_q16(db);
+        }
+        pos += clen;
+    }
+    return 0;
+}
+
+static uint32_t rg_parse_flac(FILE *f)
+{
+    (void)skip_id3_prefix(f);
+    uint8_t magic[4];
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "fLaC", 4) != 0) return 0;
+    for (int guard = 0; guard < 64; guard++) {
+        uint8_t h[4];
+        if (fread(h, 1, 4, f) != 4) return 0;
+        bool last = (h[0] & 0x80) != 0;
+        uint8_t type = h[0] & 0x7F;
+        uint32_t len = rd24be(h + 1);
+        if (type == 4) {
+            if (len > TAG_COMMENT_MAX) return 0;
+            uint8_t *buf = tag_alloc(len);
+            if (buf == NULL) return 0;
+            uint32_t q16 = 0;
+            if (fread(buf, 1, len, f) == len) q16 = rg_from_vorbis(buf, len);
+            free(buf);
+            return q16;
+        }
+        if (last || fseek(f, (long)len, SEEK_CUR) != 0) return 0;
+    }
+    return 0;
+}
+
+static uint32_t rg_parse_ogg(FILE *f)
+{
+    uint8_t *buf = tag_alloc(TAG_COMMENT_MAX);
+    if (buf == NULL) return 0;
+    fseek(f, 0, SEEK_SET);
+    size_t n = fread(buf, 1, TAG_OGG_INITIAL, f);
+    static const uint8_t sig[] = { 0x03, 'v', 'o', 'r', 'b', 'i', 's' };
+    uint32_t q16 = 0;
+    for (;;) {
+        for (size_t i = 0; i + sizeof(sig) <= n; i++) {
+            if (memcmp(buf + i, sig, sizeof(sig)) == 0) {
+                q16 = rg_from_vorbis(buf + i + sizeof(sig), n - i - sizeof(sig));
+                if (q16 != 0) {
+                    free(buf);
+                    return q16;
+                }
+                break;
+            }
+        }
+        if (n >= TAG_COMMENT_MAX) break;
+        size_t more = fread(buf + n, 1, TAG_COMMENT_MAX - n, f);
+        if (more == 0) break;
+        n += more;
+    }
+    free(buf);
+    return 0;
+}
+
+uint32_t tag_reader_read_replay_gain(const char *path)
+{
+    if (path == NULL) return RG_UNITY_Q16;
+    FILE *f = fat_fast_open(path);
+    if (f == NULL) f = fopen(path, "rb");
+    if (f == NULL) return RG_UNITY_Q16;
+
+    const char *dot = strrchr(path, '.');
+    const char *ext = (dot != NULL) ? dot + 1 : "";
+    uint32_t q16 = 0;
+    if (strcasecmp(ext, "mp3") == 0) {
+        q16 = rg_parse_id3v2(f);
+    } else if (strcasecmp(ext, "flac") == 0) {
+        q16 = rg_parse_flac(f);
+    } else if (strcasecmp(ext, "ogg") == 0) {
+        q16 = rg_parse_ogg(f);
+    }
+    fclose(f);
+    return q16 != 0 ? q16 : RG_UNITY_Q16;
 }

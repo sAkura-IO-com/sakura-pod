@@ -7,7 +7,7 @@
 
 #define RS_PI 3.14159265358979323846f
 
-static const uint32_t rates[] = {8000, 16000, 22050, 24000, 32000, 44100, 48000};
+static const uint32_t rates[] = {8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000};
 
 bool audio_resampler_valid_rate(uint32_t rate)
 {
@@ -167,7 +167,7 @@ static void push_frame(audio_resampler_t *rs, float left, float right)
 }
 
 audio_resampler_result_t audio_resampler_process(audio_resampler_t *rs,
-    const int16_t *input, size_t frames, float *output, size_t out_cap)
+    const float *input, size_t frames, float *output, size_t out_cap)
 {
     audio_resampler_result_t result = {0};
     if (!rs || !rs->coefficients || (!input && frames) || !output) return result;
@@ -176,7 +176,7 @@ audio_resampler_result_t audio_resampler_process(audio_resampler_t *rs,
             if (rs->eof && rs->consumed == rs->end) {
                 push_frame(rs, 0.0f, 0.0f);
             } else if (result.consumed < frames) {
-                const int16_t *p = input + result.consumed * rs->channels;
+                const float *p = input + result.consumed * rs->channels;
                 push_frame(rs, p[0], p[rs->channels - 1]);
                 ++rs->consumed;
                 ++result.consumed;

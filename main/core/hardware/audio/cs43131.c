@@ -45,6 +45,7 @@ static SemaphoreHandle_t s_reg_lock;
 #define REG_ASP_CH2_SIZE   0x05000B  /* ASP 通道 2 尺寸与使能 */
 #define REG_HP_OUT_CTL1    0x080000  /* 耳机输出控制 1（OUT_FS 满幅电压） */
 #define REG_HP_CTL         0x080032  /* 耳机控制（pop-free 配套） */
+#define REG_HP_PDN_CTL     0x080046  /* 耳机控制（掉电 pop-free 配套，手册 Example 5-6） */
 #define REG_PCM_FILTER     0x090000  /* PCM 滤波器选择 */
 #define REG_PCM_VOL_B      0x090001  /* PCM 音量 B */
 #define REG_PCM_VOL_A      0x090002  /* PCM 音量 A */
@@ -56,10 +57,18 @@ static SemaphoreHandle_t s_reg_lock;
 /* 0x010006 系统时钟源：Direct XTAL + 24.576MHz（MCLK_SRC_SEL=00, MCLK_INT=0） */
 #define MCLK_DIRECT_24576   0x00
 
+#define PCM_MUTE_BOTH       0x03
+#define CS43131_PDN_MUTE_WAIT_MS     150
+#define CS43131_PDN_HP_WAIT_MS        20
+#define CS43131_PDN_XTAL_WAIT_MS       2
+#define CS43131_FILTER_MUTE_WAIT_MS  150
+
 /* ASP 采样率编码（0x01000B，ASP_SPRATE） */
 #define ASP_RATE_32000      0x00
 #define ASP_RATE_44100      0x01
 #define ASP_RATE_48000      0x02
+#define ASP_RATE_88200      0x03   /* Double-Speed：88.2k（44.1k 家族） */
+#define ASP_RATE_96000      0x04   /* Double-Speed：96k（48k 家族） */
 
 /* 内部状态 */
 static uint8_t  s_i2c_addr      = 0x30;  /* 探测后锁定的设备地址（仅作日志/展示） */
@@ -67,6 +76,8 @@ static i2c_master_bus_handle_t s_i2c_bus = NULL; /* DAC 专用的 I2C1 总线句
 static i2c_master_dev_handle_t s_i2c_dev = NULL; /* 挂在该总线上的本设备句柄 */
 static bool     s_ready         = false; /* 设备是否可用 */
 static uint32_t s_cur_rate      = 48000; /* 当前采样率 */
+static cs43131_filter_t s_filter = CS43131_FILTER_FAST_LL;
+static volatile bool s_filter_switching = false;
 
 /* I2C 读写（帧格式：3 字节 MAP 地址 + 1 字节控制 + 数据） */
 
@@ -294,7 +305,7 @@ static esp_err_t cs43131_apply_full_config(void)
     cs43131_write_reg(REG_POP_FREE, 0x00);
 
     /* PCM 数据路径 */
-    cs43131_write_reg(REG_PCM_FILTER, 0x02);
+    cs43131_write_reg(REG_PCM_FILTER, (uint8_t)((s_filter & 0xE2) | 0x02));
     ret = cs43131_write_reg(REG_PCM_MUTE_CTL, 0xEC);    /* 软斜坡 + 音量A控双声道 + 未静音 */
     if (ret != ESP_OK) {
         return ret;
@@ -368,6 +379,10 @@ esp_err_t cs43131_set_sample_rate(uint32_t sample_rate)
         rate_reg = ASP_RATE_44100;
     } else if (sample_rate == 48000) {
         rate_reg = ASP_RATE_48000;
+    } else if (sample_rate == 88200) {
+        rate_reg = ASP_RATE_88200;
+    } else if (sample_rate == 96000) {
+        rate_reg = ASP_RATE_96000;
     } else {
         ESP_LOGE(TAG, "unsupported sample rate %lu", (unsigned long)sample_rate);
         return ESP_ERR_INVALID_ARG;
@@ -425,9 +440,126 @@ esp_err_t cs43131_set_mute(bool mute)
     return ret;
 }
 
+esp_err_t cs43131_set_pcm_filter(cs43131_filter_t f)
+{
+    switch (f) {
+    case CS43131_FILTER_FAST_LL:
+    case CS43131_FILTER_FAST_PC:
+    case CS43131_FILTER_SLOW_LL:
+    case CS43131_FILTER_SLOW_PC:
+    case CS43131_FILTER_NOS:
+        break;
+    default:
+        ESP_LOGE(TAG, "invalid pcm filter 0x%02x", (unsigned)f);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!s_ready) {
+        s_filter = f;
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (f == s_filter) {
+        return ESP_OK;
+    }
+    if (s_filter_switching) {
+        ESP_LOGW(TAG, "pcm filter switch already in progress");
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_filter_switching = true;
+
+    if (s_reg_lock) xSemaphoreTake(s_reg_lock, portMAX_DELAY);
+    uint8_t mute_ctl = 0;
+    esp_err_t ret = cs43131_read_reg(REG_PCM_MUTE_CTL, &mute_ctl);
+    if (ret != ESP_OK) {
+        if (s_reg_lock) xSemaphoreGive(s_reg_lock);
+        s_filter_switching = false;
+        return ret;
+    }
+    const uint8_t mute_bits = (uint8_t)(mute_ctl & PCM_MUTE_BOTH);
+    uint8_t ctl = (uint8_t)((mute_ctl & 0xEF) | 0x20);
+    ret = cs43131_write_reg(REG_PCM_MUTE_CTL, (uint8_t)(ctl | PCM_MUTE_BOTH));
+    if (ret == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(CS43131_FILTER_MUTE_WAIT_MS));
+        ret = cs43131_write_reg(REG_PCM_FILTER, (uint8_t)((f & 0xE2) | 0x02));
+        if (ret == ESP_OK) {
+            s_filter = f;
+        }
+    }
+
+    uint8_t restore = (uint8_t)((0xEC & ~PCM_MUTE_BOTH) | mute_bits);
+    esp_err_t restore_ret = cs43131_write_reg(REG_PCM_MUTE_CTL, restore);
+    if (ret == ESP_OK) {
+        ret = restore_ret;
+    }
+    if (s_reg_lock) xSemaphoreGive(s_reg_lock);
+    s_filter_switching = false;
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "pcm filter -> 0x%02x (mute_bits=%u)",
+                 (unsigned)f, (unsigned)mute_bits);
+    }
+    return ret;
+}
+
+cs43131_filter_t cs43131_get_pcm_filter(void)
+{
+    return s_filter;
+}
+
 uint32_t cs43131_get_sample_rate(void)
 {
     return s_cur_rate;
+}
+
+static esp_err_t cs43131_power_down_domain(uint8_t pdn_bits)
+{
+    uint8_t reg = 0;
+    esp_err_t ret = cs43131_read_reg(REG_PWR_CTL, &reg);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    reg = (uint8_t)(reg | pdn_bits);
+    return cs43131_write_reg(REG_PWR_CTL, reg);
+}
+
+esp_err_t cs43131_power_off(void)
+{
+    if (!s_ready) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    ESP_LOGI(TAG, "pop-free power down: mute -> HP -> ASP -> XTAL -> RESET");
+
+    if (s_reg_lock) xSemaphoreTake(s_reg_lock, portMAX_DELAY);
+    cs43131_write_reg(REG_POP_FREE, 0x99);
+    cs43131_write_reg(REG_HP_PDN_CTL, 0x21);
+
+    uint8_t mute_ctl = 0;
+    if (cs43131_read_reg(REG_PCM_MUTE_CTL, &mute_ctl) == ESP_OK) {
+        cs43131_write_reg(REG_PCM_MUTE_CTL, (uint8_t)(mute_ctl | PCM_MUTE_BOTH));
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(CS43131_PDN_MUTE_WAIT_MS));
+
+    cs43131_power_down_domain(CS43131_PWR_HP);
+    vTaskDelay(pdMS_TO_TICKS(CS43131_PDN_HP_WAIT_MS));
+
+    cs43131_power_down_domain(CS43131_PWR_ASP);
+
+    if (cs43131_read_reg(REG_PCM_MUTE_CTL, &mute_ctl) == ESP_OK) {
+        cs43131_write_reg(REG_PCM_MUTE_CTL, (uint8_t)(mute_ctl & ~PCM_MUTE_BOTH));
+    }
+    cs43131_write_reg(REG_HP_PDN_CTL, 0x20);
+    cs43131_write_reg(REG_POP_FREE, 0x00);
+
+    cs43131_power_down_domain(CS43131_PWR_XTAL);
+    vTaskDelay(pdMS_TO_TICKS(CS43131_PDN_XTAL_WAIT_MS));
+    gpio_reset_pin(CS43131_RST_PIN);
+    gpio_set_direction(CS43131_RST_PIN, GPIO_MODE_OUTPUT);
+    gpio_set_level(CS43131_RST_PIN, 0);
+
+    s_ready = false;
+    if (s_reg_lock) xSemaphoreGive(s_reg_lock);
+    ESP_LOGI(TAG, "CS43131 powered off (all power domains off, RESET held low)");
+    return ESP_OK;
 }
 
 /* 深度休眠复位（RESET# 硬件复位，供 deepsleep 使用） */

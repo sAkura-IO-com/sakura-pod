@@ -1,7 +1,9 @@
 #include "core/hardware/audio/audio.h"
 #include "core/hardware/audio/cs43131.h"
+#include "core/hardware/audio/eq.h"
 #include "core/hardware/board_pins.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 #include "driver/i2s_std.h"
@@ -29,7 +31,21 @@ static bool s_dac_initialized;
 static uint32_t s_sample_rate;
 static DRAM_ATTR int32_t s_pcm[AUDIO_BUF_FRAMES * 2u];
 static size_t s_partial_bytes;
-static int16_t s_partial_frame[2];
+static float s_partial_frame[2];
+static int32_t s_partial_s32[2];
+static atomic_bool s_volume_unlock;
+static atomic_uint s_replay_gain = AUDIO_REPLAY_GAIN_UNITY;
+static uint8_t s_last_volume = AUDIO_VOL_LEVEL_DEFAULT;
+static eq_runtime_t s_eq_rt;
+
+#define AUDIO_S32_SCALE 2147483648.0f
+
+static inline int32_t audio_f32_to_s32(float v)
+{
+    if (v >= 1.0f) return INT32_MAX;
+    if (v <= -1.0f) return INT32_MIN;
+    return (int32_t)(v * AUDIO_S32_SCALE);
+}
 
 /* ISR 水位放内部 RAM，用短临界区避免 64bit libatomic 调用。 */
 static DRAM_ATTR portMUX_TYPE s_progress_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -87,15 +103,17 @@ static void progress_submit(size_t frames)
     portEXIT_CRITICAL(&s_progress_lock);
 }
 
-/* 有线输出校准：1..30 -> 40..90%，较原映射整体提高约 6.5 dB；0x00 为 DAC 最大音量。 */
+/* 有线输出校准：1..30 -> 40..90%（解锁后延伸到 100% / 0dB）；0x00 为 DAC 最大音量。 */
 static uint8_t volume_reg(uint8_t volume)
 {
     if (volume == AUDIO_VOL_LEVEL_MUTE) return 0xFF;
     if (volume > AUDIO_VOL_LEVEL_MAX) volume = AUDIO_VOL_LEVEL_MAX;
+    uint32_t max_pct = atomic_load(&s_volume_unlock) ? 100u : AUDIO_VOL_PERCENT_MAX;
     uint32_t percent = AUDIO_VOL_PERCENT_MIN +
                        (uint32_t)(volume - AUDIO_VOL_LEVEL_MIN) *
-                       (AUDIO_VOL_PERCENT_MAX - AUDIO_VOL_PERCENT_MIN) /
+                       (max_pct - AUDIO_VOL_PERCENT_MIN) /
                        (AUDIO_VOL_LEVEL_MAX - AUDIO_VOL_LEVEL_MIN);
+    if (percent > 100u) percent = 100u;
     return (uint8_t)(255u - percent * 255u / 100u);
 }
 
@@ -126,6 +144,8 @@ static esp_err_t i2s_prepare(uint32_t sample_rate)
             },
         },
     };
+    std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_XTAL;
+    std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_128;
     std_cfg.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
     ret = i2s_channel_init_std_mode(s_tx, &std_cfg);
     if (ret != ESP_OK) return ret;
@@ -187,16 +207,30 @@ void audio_wired_stop(void)
     }
 }
 
+void audio_wired_power_off(void)
+{
+    if (s_dac_initialized) {
+        /* 软斜坡静音需要 I2S 时钟仍在运行，必须在 audio_wired_stop() 之前调用。 */
+        cs43131_power_off();
+        s_dac_initialized = false;
+    }
+    audio_wired_stop();
+}
+
 esp_err_t audio_wired_start(uint32_t sample_rate, uint8_t volume)
 {
-    if (sample_rate != 32000 && sample_rate != 44100 && sample_rate != 48000) {
+    if (sample_rate != 32000 && sample_rate != 44100 && sample_rate != 48000 &&
+        sample_rate != 88200 && sample_rate != 96000) {
         return ESP_ERR_INVALID_ARG;
     }
+    s_last_volume = volume;
     if (audio_wired_ready() && s_sample_rate == sample_rate) {
         return audio_wired_volume(volume);
     }
     audio_wired_stop();
     if (s_tx) return ESP_ERR_INVALID_STATE;
+
+    eq_notify_sample_rate(sample_rate);
 
     esp_err_t ret;
     if (!s_dac_initialized) {
@@ -234,7 +268,7 @@ fail:
     return ret;
 }
 
-esp_err_t audio_wired_write(const int16_t *pcm, size_t frames,
+esp_err_t audio_wired_write(const float *pcm, size_t frames,
                             uint32_t timeout_ms, size_t *written_frames)
 {
     if (!written_frames) return ESP_ERR_INVALID_ARG;
@@ -250,9 +284,28 @@ esp_err_t audio_wired_write(const int16_t *pcm, size_t frames,
     }
 
     int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
-    for (size_t i = 0; i < frames * 2u; ++i) {
-        /* 乘法而不是对负数左移，避免 C 的未定义行为。 */
-        s_pcm[i] = (int32_t)pcm[i] * 65536;
+    eq_snapshot(&s_eq_rt);
+    uint32_t gain_q16 = atomic_load(&s_replay_gain);
+    float gain_f = (float)gain_q16 * (1.0f / 65536.0f);
+    bool bypass = (s_eq_rt.band_count == 0) && (gain_q16 == AUDIO_REPLAY_GAIN_UNITY);
+
+    size_t start_frame = 0;
+    if (s_partial_bytes) {
+        s_pcm[0] = s_partial_s32[0];
+        s_pcm[1] = s_partial_s32[1];
+        start_frame = 1;
+    }
+    if (bypass) {
+        for (size_t i = start_frame * 2u; i < frames * 2u; ++i) {
+            s_pcm[i] = audio_f32_to_s32(pcm[i]);
+        }
+    } else {
+        for (size_t f = start_frame; f < frames; ++f) {
+            float l = eq_process_sample(&s_eq_rt, 0, pcm[2u * f]) * gain_f;
+            float r = eq_process_sample(&s_eq_rt, 1, pcm[2u * f + 1u]) * gain_f;
+            s_pcm[2u * f] = audio_f32_to_s32(l);
+            s_pcm[2u * f + 1u] = audio_f32_to_s32(r);
+        }
     }
     size_t total = frames * AUDIO_FRAME_BYTES;
     size_t offset = s_partial_bytes;
@@ -269,6 +322,8 @@ esp_err_t audio_wired_write(const int16_t *pcm, size_t frames,
         if (s_partial_bytes) {
             s_partial_frame[0] = pcm[whole_frames * 2u];
             s_partial_frame[1] = pcm[whole_frames * 2u + 1u];
+            s_partial_s32[0] = s_pcm[whole_frames * 2u];
+            s_partial_s32[1] = s_pcm[whole_frames * 2u + 1u];
         }
         if (ret != ESP_OK && ret != ESP_ERR_TIMEOUT) return ret;
         if (offset == total) return ESP_OK;
@@ -280,6 +335,7 @@ esp_err_t audio_wired_write(const int16_t *pcm, size_t frames,
 
 esp_err_t audio_wired_volume(uint8_t volume)
 {
+    s_last_volume = volume;
     if (!audio_wired_ready()) return ESP_ERR_INVALID_STATE;
     esp_err_t ret = cs43131_set_volume(volume_reg(volume));
     if (ret == ESP_OK) {
@@ -290,6 +346,26 @@ esp_err_t audio_wired_volume(uint8_t volume)
         audio_wired_stop();
     }
     return ret;
+}
+
+void audio_set_volume_unlock(bool unlock)
+{
+    if (atomic_exchange(&s_volume_unlock, unlock) != unlock && audio_wired_ready()) {
+        cs43131_set_volume(volume_reg(s_last_volume));
+    }
+}
+
+bool audio_get_volume_unlock(void)
+{
+    return atomic_load(&s_volume_unlock);
+}
+
+void audio_set_replay_gain(uint32_t gain_q16)
+{
+    if (gain_q16 == 0 || gain_q16 > (AUDIO_REPLAY_GAIN_UNITY * 16u)) {
+        gain_q16 = AUDIO_REPLAY_GAIN_UNITY;
+    }
+    atomic_store(&s_replay_gain, gain_q16);
 }
 
 uint64_t audio_wired_completed_frames(void)

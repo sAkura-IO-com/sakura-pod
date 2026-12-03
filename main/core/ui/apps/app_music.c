@@ -28,6 +28,7 @@
 #include "core/ui/ui_gesture.h"
 #include "core/ui/ui_status_bar.h"
 #include "core/ui/ui_header.h"
+#include "core/ui/ui_page.h"
 #include "core/ui/ui_theme.h"
 #include "core/ui/ui_toast.h"
 #include "core/ui/ui_vlist.h"
@@ -184,6 +185,12 @@ static void update_current_display(void);
 static lv_obj_t *s_loop_row;
 static lv_obj_t *s_shuffle_row;
 static lv_obj_t *s_vol_slider;
+static lv_obj_t *s_vol_unlock_row;
+static lv_obj_t *s_vol_unlock_sw;
+static lv_obj_t *s_rg_row;
+static lv_obj_t *s_rg_sw;
+static lv_obj_t *s_dac_flt_row;
+static lv_obj_t *s_eq_row;
 static lv_timer_t *s_set_tick;
 
 static music_state_t s_last_state = M_IDLE;
@@ -1666,6 +1673,132 @@ static void rescan_row_cb(lv_event_t *e)
     music_rescan();
 }
 
+static const uint8_t k_dac_filters[] = { 0x02, 0x42, 0x82, 0xC2, 0x22 };
+static const char *dac_filter_name(uint8_t f)
+{
+    switch (f) {
+    case 0x42: return "快速滚降 线性相位";
+    case 0x82: return "慢速滚降 最小相位";
+    case 0xC2: return "慢速滚降 线性相位";
+    case 0x22: return "无过采样 (NOS)";
+    default:   return "快速滚降 最小相位";
+    }
+}
+
+static void eq_row_refresh(void)
+{
+    if (s_eq_row == NULL) return;
+    char name[64] = "";
+    if (pod_audio_get_eq_name(name, sizeof(name)) && name[0] != '\0') {
+        ui_config_row_set_value(s_eq_row, name);
+    } else {
+        ui_config_row_set_value(s_eq_row, "关闭");
+    }
+}
+
+static void eq_item_cb(lv_event_t *e)
+{
+    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
+    const char *name = (const char *)lv_obj_get_user_data(row);
+    int rc = pod_audio_apply_eq(name);
+    if (rc == 0) {
+        eq_row_refresh();
+        ui_toast_show((name && name[0]) ? "EQ 已应用" : "已关闭 EQ");
+        ui_page_close();
+    } else {
+        ui_toast_show("EQ 文件无效或超 10 段");
+    }
+}
+
+static void eq_page_build(ui_page_t *page, void *arg)
+{
+    (void)arg;
+    lv_obj_t *parent = ui_page_content(page);
+    lv_obj_t *list = lv_obj_create(parent);
+    lv_obj_set_size(list, UI_SCREEN_W, UI_SCREEN_H - UI_HEADER_H);
+    lv_obj_set_pos(list, 0, 0);
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_style_radius(list, 0, 0);
+    lv_obj_set_style_pad_left(list, UI_PAGE_PAD_X, 0);
+    lv_obj_set_style_pad_right(list, UI_PAGE_PAD_X, 0);
+    lv_obj_set_style_pad_top(list, 4, 0);
+    lv_obj_set_style_pad_row(list, UI_ROW_GAP, 0);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+
+    char cur[64] = "";
+    bool has_cur = pod_audio_get_eq_name(cur, sizeof(cur));
+
+    lv_obj_t *off_row = ui_config_row(list, "关闭", has_cur ? "" : "当前", eq_item_cb);
+    lv_obj_set_user_data(off_row, NULL);
+
+    static char s_eq_names[24][64];
+    int count = pod_audio_scan_eq(s_eq_names, 24);
+    for (int i = 0; i < count; i++) {
+        bool active = has_cur && strcmp(cur, s_eq_names[i]) == 0;
+        lv_obj_t *r = ui_config_row(list, s_eq_names[i], active ? "当前" : "", eq_item_cb);
+        lv_obj_set_user_data(r, s_eq_names[i]);
+    }
+    if (count == 0) {
+        ui_section_label(list, "将 .eq 文件放到 /sdcard/.musicfx");
+    }
+}
+
+static const ui_page_desc_t s_eq_page_desc = {
+    .id = "eq",
+    .title = "均衡器 (EQ)",
+    .build = eq_page_build,
+};
+
+static void eq_row_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_page_open(&s_eq_page_desc, NULL);
+}
+
+static void vol_unlock_cb(lv_event_t *e)
+{
+    (void)e;
+    bool on = !pod_audio_get_volume_unlock();
+    pod_audio_set_volume_unlock(on);
+    if (s_vol_unlock_sw != NULL) ui_toggle_row_set(s_vol_unlock_sw, on);
+    if (s_vol_unlock_row != NULL) {
+        ui_config_row_set_value(s_vol_unlock_row, on ? "最大 100%" : "默认 90%");
+    }
+}
+
+static void rg_row_cb(lv_event_t *e)
+{
+    (void)e;
+    bool on = !pod_audio_get_replay_gain_enabled();
+    pod_audio_set_replay_gain_enabled(on);
+    if (s_rg_sw != NULL) ui_toggle_row_set(s_rg_sw, on);
+    if (s_rg_row != NULL) {
+        ui_config_row_set_value(s_rg_row, on ? "自动均衡响度" : "关闭");
+    }
+}
+
+static void dac_flt_row_cb(lv_event_t *e)
+{
+    (void)e;
+    uint8_t cur = pod_audio_get_dac_filter();
+    uint8_t next = k_dac_filters[0];
+    for (size_t i = 0; i < sizeof(k_dac_filters); i++) {
+        if (k_dac_filters[i] == cur) {
+            next = k_dac_filters[(i + 1) % sizeof(k_dac_filters)];
+            break;
+        }
+    }
+    if (pod_audio_set_dac_filter(next) == ESP_OK) {
+        if (s_dac_flt_row != NULL) {
+            ui_config_row_set_value(s_dac_flt_row, dac_filter_name(next));
+        }
+    } else {
+        ui_toast_show("滤波器切换忙，请稍后");
+    }
+}
+
 static void set_tick_cb(lv_timer_t *t)
 {
     (void)t;
@@ -1721,6 +1854,22 @@ static void build_settings_page(void)
     s_vol_slider = ui_slider(list, UI_SCREEN_W - 2 * UI_PAGE_PAD_X,
                              POD_AUDIO_VOLUME_MIN, POD_AUDIO_VOLUME_MAX,
                              pod_audio_volume(), settings_volume_cb);
+
+    bool vol_unlock = pod_audio_get_volume_unlock();
+    s_vol_unlock_row = ui_toggle_row(list, "解除音量限制",
+                                     vol_unlock ? "最大 100%" : "默认 90%",
+                                     vol_unlock, vol_unlock_cb, &s_vol_unlock_sw);
+
+    ui_section_label(list, "音质与音效");
+    bool rg_on = pod_audio_get_replay_gain_enabled();
+    s_rg_row = ui_toggle_row(list, "回放增益",
+                             rg_on ? "自动均衡响度" : "关闭",
+                             rg_on, rg_row_cb, &s_rg_sw);
+    s_dac_flt_row = ui_config_row(list, "DAC 滤波器",
+                                  dac_filter_name(pod_audio_get_dac_filter()),
+                                  dac_flt_row_cb);
+    s_eq_row = ui_config_row(list, "均衡器 (EQ)", "关闭", eq_row_cb);
+    eq_row_refresh();
 
     ui_menu_row(list, LV_SYMBOL_REFRESH, 0xF59E0B, 0xEF4444, "重新扫描曲库",
                 rescan_row_cb);

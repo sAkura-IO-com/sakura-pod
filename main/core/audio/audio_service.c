@@ -101,7 +101,7 @@ static atomic_uint s_active_session;
 static atomic_uint s_shutdown_request;
 static atomic_uint s_shutdown_ack;
 static atomic_uint s_gate_waiters;
-static int16_t *s_chunk;
+static float *s_chunk;
 
 static void wake_renderer(void)
 {
@@ -280,7 +280,11 @@ static void renderer_task(void *arg)
         uint32_t epoch = atomic_load(&s_epoch);
         uint32_t request = atomic_load(&s_shutdown_request);
         if (epoch != output_epoch || request != stopped_request) {
-            audio_wired_stop();
+            if (request != stopped_request) {
+                audio_wired_power_off();
+            } else {
+                audio_wired_stop();
+            }
             pending = offset = 0;
             if (gate_held) { xSemaphoreGive(s_render_gate); gate_held = false; }
             output_epoch = epoch;
@@ -486,7 +490,7 @@ static void renderer_task(void *arg)
         if (pending) {
             size_t written = 0;
             esp_err_t err;
-            if (volume.value == 0) memset(s_chunk + offset * 2, 0, pending * 2 * sizeof(int16_t));
+            if (volume.value == 0) memset(s_chunk + offset * 2, 0, pending * 2 * sizeof(float));
             err = audio_wired_write(s_chunk + offset * 2, pending, 20, &written);
             if (written > pending) {
                 ESP_LOGE(TAG, "sink overrun: pending=%u written=%u", (unsigned)pending,
@@ -605,7 +609,7 @@ esp_err_t audio_service_init(uint8_t volume)
     s_render_gate = xSemaphoreCreateMutex();
     s_commands = xQueueCreate(COMMAND_COUNT, sizeof(command_t));
     s_mixer = audio_mixer_create();
-    s_chunk = heap_caps_malloc(AUDIO_RENDER_FRAMES * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_chunk = heap_caps_malloc(AUDIO_RENDER_FRAMES * 2 * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     bool allocated = s_lock && s_render_gate && s_commands && s_mixer && s_chunk;
     for (unsigned i = 0; i < AUDIO_STREAM_LIMIT; ++i) {
         s_streams[i].space = xSemaphoreCreateBinary();
@@ -720,12 +724,12 @@ esp_err_t audio_service_open(const audio_stream_config_t *config, audio_stream_t
     return err;
 }
 
-esp_err_t audio_service_write(audio_stream_t stream, const int16_t *pcm,
+esp_err_t audio_service_write(audio_stream_t stream, const float *pcm,
                               size_t frames, uint32_t timeout_ms, size_t *written)
 {
     if (!written) return ESP_ERR_INVALID_ARG;
     *written = 0;
-    if ((!pcm && frames) || frames > SIZE_MAX / (2 * sizeof(int16_t)) ||
+    if ((!pcm && frames) || frames > SIZE_MAX / (2 * sizeof(float)) ||
         timeout_ms == UINT32_MAX) return ESP_ERR_INVALID_ARG;
     if (!atomic_load(&s_inited)) return ESP_ERR_INVALID_STATE;
     int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
