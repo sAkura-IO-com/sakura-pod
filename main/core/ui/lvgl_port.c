@@ -363,7 +363,7 @@ void lvgl_port_start(esp_lcd_panel_handle_t panel_handle)
     s_panel_handle = panel_handle;
     /* 栈 12KB（上游值）：LVGL 9 绘制管线深，8KB 在重页面渲染时有溢出风险；
        固定 Core 1：WiFi 任务 prio 23 在 Core 0（beacon 每 102ms 抢占），
-       LVGL 躲到 Core 1。 */
+       LVGL 与音频解码/渲染都躲在 Core 1。 */
     xTaskCreatePinnedToCore(lvgl_port_task, "lvgl_task", 12 * 1024, NULL, 5,
                             &s_lvgl_task, 1);
 }

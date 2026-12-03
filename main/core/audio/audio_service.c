@@ -622,7 +622,9 @@ esp_err_t audio_service_init(uint8_t volume)
     portEXIT_CRITICAL(&s_guard);
     s_status.sample_rate = 48000;
     if (xTaskCreatePinnedToCore(control_task, "audio_ctrl", 7168, NULL, 5, &s_control, 0) != pdPASS) goto fail;
-    if (xTaskCreatePinnedToCore(renderer_task, "audio_out", 7168, NULL, 10, &s_renderer, 0) != pdPASS) goto fail;
+    /* renderer 必须避开 Core 0：WiFi 驱动任务 prio 23 在那里按 beacon/扫描
+       突发抢占，I2S DMA 只有约 48ms 余量，欠载就会卡顿。 */
+    if (xTaskCreatePinnedToCore(renderer_task, "audio_out", 7168, NULL, 10, &s_renderer, 1) != pdPASS) goto fail;
     atomic_store(&s_inited, true);
     xSemaphoreGive(s_init_lock);
     wake_renderer();

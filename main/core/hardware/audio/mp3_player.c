@@ -24,7 +24,9 @@
 #define PLAYER_PCM_FRAMES 512
 #define PLAYER_TASK_STACK (64 * 1024)
 #define PLAYER_TASK_PRIO 9
-#define PLAYER_TASK_CORE 0
+/* Core 1：WiFi 驱动任务（prio 23）固定在 Core 0，连接/扫描时会把解码和
+   I2S 喂数据任务饿到超过 48ms 的 DMA 余量，Wireless 一开就卡顿。 */
+#define PLAYER_TASK_CORE 1
 #define PLAYER_IO_MS 30
 #define SILENCE_THRESH      0.002f
 #define SILENCE_LEAD_MAX_S  15u

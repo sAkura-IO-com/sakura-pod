@@ -231,7 +231,9 @@ const ui_page_desc_t foo_page_desc = {
 - 扫描过程中**不清空列表**，完成后再整体替换；退出页面停止扫描。
 - WiFi 开启时内存策略：LVGL 对象全吃 PSRAM、绘制缓冲按 /10 → /12 → /16 回退，
   为 WiFi 和 I2S 保留足够内部连续 DMA。
-- LVGL 任务固定 Core1；WiFi、音频解码与渲染统一 Core0，避免无线任务抢占刷屏。
+- LVGL 与音频解码/渲染固定 Core1；WiFi 协议栈固定 Core0。不要把音频任务放回
+  Core0：WiFi 驱动任务 prio 23 的连接/扫描突发会饿死 I2S 喂数据（DMA 仅约
+  48ms 余量），表现为开 WiFi 播放卡顿。
 - 上电恢复 WiFi 开关在 `net_infra_restore_saved()`，必须发生在 UI 首帧之后。
 
 ## 定制输入键盘
