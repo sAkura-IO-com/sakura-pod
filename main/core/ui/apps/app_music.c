@@ -1719,14 +1719,27 @@ static void eq_editor_sync_bar(int idx)
 {
     if (idx < 0 || idx >= EQ_MAX_BANDS || s_eq_edit.bars[idx] == NULL) return;
     float db = s_eq_edit.preset.bands[idx].gain_db;
-    int32_t h = (int32_t)lroundf(((db + 15.0f) / 30.0f) * 52.0f) + 4;
+    int32_t h = (int32_t)lroundf(((db + 15.0f) / 30.0f) * 40.0f) + 4;
     if (h < 4) h = 4;
-    if (h > 56) h = 56;
+    if (h > 44) h = 44;
     lv_obj_set_height(s_eq_edit.bars[idx], h);
     lv_obj_set_style_bg_color(s_eq_edit.bars[idx],
                               fabsf(db) > 0.1f ? lv_color_hex(UI_COLOR_ACCENT)
                                                : lv_color_hex(0x444444),
                               0);
+}
+
+static void eq_format_db_short(char *buf, size_t len, int tenths)
+{
+    int whole = tenths / 10;
+    int frac = abs(tenths % 10);
+    if (tenths > 0) {
+        snprintf(buf, len, "+%d.%d", whole, frac);
+    } else if (tenths < 0 && whole == 0) {
+        snprintf(buf, len, "-0.%d", frac);
+    } else {
+        snprintf(buf, len, "%d.%d", whole, frac);
+    }
 }
 
 static void eq_editor_sync_all_ui(void)
@@ -1743,16 +1756,13 @@ static void eq_editor_sync_all_ui(void)
         float db = s_eq_edit.preset.bands[i].gain_db;
         int v = (int)lroundf(db * 2.0f);
         if (s_eq_edit.band_vals[i] != NULL) {
-            int tenths = (int)lroundf(db * 10.0f);
-            int whole = tenths / 10;
-            int frac = abs(tenths % 10);
-            if (tenths > 0) {
-                lv_label_set_text_fmt(s_eq_edit.band_vals[i], "+%d.%d dB", whole, frac);
-            } else if (tenths < 0 && whole == 0) {
-                lv_label_set_text_fmt(s_eq_edit.band_vals[i], "-0.%d dB", frac);
-            } else {
-                lv_label_set_text_fmt(s_eq_edit.band_vals[i], "%d.%d dB", whole, frac);
-            }
+            char txt[16];
+            eq_format_db_short(txt, sizeof(txt), (int)lroundf(db * 10.0f));
+            lv_label_set_text(s_eq_edit.band_vals[i], txt);
+            lv_obj_set_style_text_color(s_eq_edit.band_vals[i],
+                                        fabsf(db) > 0.1f ? lv_color_hex(UI_COLOR_ACCENT)
+                                                         : lv_color_hex(UI_COLOR_TEXT_2),
+                                        0);
         }
         if (s_eq_edit.band_sliders[i] != NULL) {
             lv_slider_set_value(s_eq_edit.band_sliders[i], v, LV_ANIM_OFF);
@@ -1780,19 +1790,40 @@ static void eq_band_slider_cb(lv_event_t *e)
     float db = (float)v * 0.5f;
     s_eq_edit.preset.bands[idx].gain_db = db;
     if (s_eq_edit.band_vals[idx] != NULL) {
-        int tenths = (int)(v * 5);
-        int whole = tenths / 10;
-        int frac = abs(tenths % 10);
-        if (tenths > 0) {
-            lv_label_set_text_fmt(s_eq_edit.band_vals[idx], "+%d.%d dB", whole, frac);
-        } else if (tenths < 0 && whole == 0) {
-            lv_label_set_text_fmt(s_eq_edit.band_vals[idx], "-0.%d dB", frac);
-        } else {
-            lv_label_set_text_fmt(s_eq_edit.band_vals[idx], "%d.%d dB", whole, frac);
-        }
+        char txt[16];
+        eq_format_db_short(txt, sizeof(txt), (int)(v * 5));
+        lv_label_set_text(s_eq_edit.band_vals[idx], txt);
+        lv_obj_set_style_text_color(s_eq_edit.band_vals[idx],
+                                    v != 0 ? lv_color_hex(UI_COLOR_ACCENT)
+                                           : lv_color_hex(UI_COLOR_TEXT_2),
+                                    0);
     }
     eq_editor_sync_bar(idx);
     pod_audio_preview_eq(&s_eq_edit.preset);
+}
+
+static lv_obj_t *eq_vslider_create(lv_obj_t *parent, int32_t min, int32_t max,
+                                   int32_t value, bool symmetrical,
+                                   lv_event_cb_t cb)
+{
+    lv_obj_t *sl = lv_slider_create(parent);
+    lv_obj_set_size(sl, 10, 166);
+    lv_obj_set_style_radius(sl, 5, LV_PART_MAIN);
+    lv_obj_set_style_radius(sl, 5, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(0x282828), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(UI_COLOR_ACCENT), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(UI_COLOR_TEXT), LV_PART_KNOB);
+    lv_obj_set_style_pad_all(sl, 6, LV_PART_KNOB);
+    lv_obj_set_ext_click_area(sl, 14);
+    lv_slider_set_range(sl, min, max);
+    if (symmetrical) {
+        lv_slider_set_mode(sl, LV_SLIDER_MODE_SYMMETRICAL);
+    }
+    lv_slider_set_value(sl, value, LV_ANIM_OFF);
+    if (cb != NULL) {
+        lv_obj_add_event_cb(sl, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    }
+    return sl;
 }
 
 static void eq_save_slot_cb(lv_event_t *e)
@@ -1870,7 +1901,7 @@ static void eq_editor_page_build(ui_page_t *page, void *arg)
 
     /* 顶部 10 段频响预览条 */
     lv_obj_t *viz = lv_obj_create(parent);
-    lv_obj_set_size(viz, content_w, 72);
+    lv_obj_set_size(viz, content_w, 60);
     lv_obj_set_pos(viz, UI_PAGE_PAD_X, 4);
     lv_obj_set_style_bg_color(viz, lv_color_hex(UI_COLOR_SURFACE), 0);
     lv_obj_set_style_bg_opa(viz, LV_OPA_COVER, 0);
@@ -1881,7 +1912,7 @@ static void eq_editor_page_build(ui_page_t *page, void *arg)
 
     for (int i = 0; i < EQ_MAX_BANDS; i++) {
         lv_obj_t *bar = lv_obj_create(viz);
-        lv_obj_set_size(bar, 24, 28);
+        lv_obj_set_size(bar, 24, 22);
         lv_obj_align(bar, LV_ALIGN_BOTTOM_LEFT, 12 + i * 39, 0);
         lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(bar, 0, 0);
@@ -1890,9 +1921,9 @@ static void eq_editor_page_build(ui_page_t *page, void *arg)
         s_eq_edit.bars[i] = bar;
     }
 
-    /* 中部可滚动滑杆列表 */
-    const int32_t list_y = 82;
-    const int32_t bar_h = 76;
+    /* 中部横向滚动垂直滑杆组 */
+    const int32_t list_y = 68;
+    const int32_t bar_h = 72;
     lv_obj_t *list = lv_obj_create(parent);
     lv_obj_set_size(list, UI_SCREEN_W, body_h - list_y - bar_h);
     lv_obj_set_pos(list, 0, list_y);
@@ -1903,63 +1934,74 @@ static void eq_editor_page_build(ui_page_t *page, void *arg)
     lv_obj_set_style_pad_right(list, UI_PAGE_PAD_X, 0);
     lv_obj_set_style_pad_top(list, 4, 0);
     lv_obj_set_style_pad_bottom(list, 8, 0);
-    lv_obj_set_style_pad_row(list, 10, 0);
-    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_style_pad_column(list, 10, 0);
+    lv_obj_set_scroll_dir(list, LV_DIR_HOR);
     lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
     lv_obj_set_style_bg_color(list, lv_color_hex(0x333333), LV_PART_SCROLLBAR);
     lv_obj_set_style_radius(list, 2, LV_PART_SCROLLBAR);
-    lv_obj_set_style_width(list, 4, LV_PART_SCROLLBAR);
-    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_height(list, 4, LV_PART_SCROLLBAR);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_ROW);
 
-    /* Preamp 行 */
+    const int32_t col_w = 76;
+    const int32_t col_h = body_h - list_y - bar_h - 14;
+
+    /* Preamp 列 */
     {
-        lv_obj_t *card = lv_obj_create(list);
-        lv_obj_set_size(card, content_w, 108);
-        lv_obj_add_style(card, ui_style_card(), 0);
-        lv_obj_set_style_pad_all(card, 12, 0);
-        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t *col = lv_obj_create(list);
+        lv_obj_set_size(col, col_w, col_h);
+        lv_obj_add_style(col, ui_style_card(), 0);
+        lv_obj_set_style_radius(col, 18, 0);
+        lv_obj_set_style_pad_top(col, 8, 0);
+        lv_obj_set_style_pad_bottom(col, 8, 0);
+        lv_obj_set_style_pad_left(col, 0, 0);
+        lv_obj_set_style_pad_right(col, 0, 0);
+        lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
 
-        lv_obj_t *lbl = lv_label_create(card);
-        lv_label_set_text(lbl, "前级增益");
-        lv_obj_set_style_text_font(lbl, ui_font_body(), 0);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COLOR_TEXT), 0);
-        lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 4, 0);
-
-        s_eq_edit.preamp_val = lv_label_create(card);
-        lv_obj_set_style_text_font(s_eq_edit.preamp_val, ui_font_body(), 0);
+        s_eq_edit.preamp_val = lv_label_create(col);
+        lv_obj_set_style_text_font(s_eq_edit.preamp_val, ui_font_caption(), 0);
         lv_obj_set_style_text_color(s_eq_edit.preamp_val, lv_color_hex(UI_COLOR_ACCENT), 0);
-        lv_obj_align(s_eq_edit.preamp_val, LV_ALIGN_TOP_RIGHT, -4, 0);
+        lv_obj_align(s_eq_edit.preamp_val, LV_ALIGN_TOP_MID, 0, 0);
 
-        s_eq_edit.preamp_slider = ui_slider(card, content_w - 24, 0, 20,
-                                            (int32_t)lroundf(s_eq_edit.preset.preamp * 20.0f),
-                                            eq_preamp_slider_cb);
-        lv_obj_align(s_eq_edit.preamp_slider, LV_ALIGN_BOTTOM_MID, 0, 0);
+        s_eq_edit.preamp_slider = eq_vslider_create(col, 0, 20,
+                                                    (int32_t)lroundf(s_eq_edit.preset.preamp * 20.0f),
+                                                    false, eq_preamp_slider_cb);
+        lv_obj_align(s_eq_edit.preamp_slider, LV_ALIGN_CENTER, 0, 0);
+
+        lv_obj_t *lbl = lv_label_create(col);
+        lv_label_set_text(lbl, "增益");
+        lv_obj_set_style_text_font(lbl, ui_font_caption(), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COLOR_TEXT_2), 0);
+        lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, 0);
     }
 
-    /* 10 段频段滑杆 */
+    /* 10 段垂直滑杆列 */
     for (int i = 0; i < EQ_MAX_BANDS; i++) {
-        lv_obj_t *card = lv_obj_create(list);
-        lv_obj_set_size(card, content_w, 108);
-        lv_obj_add_style(card, ui_style_card(), 0);
-        lv_obj_set_style_pad_all(card, 12, 0);
-        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t *col = lv_obj_create(list);
+        lv_obj_set_size(col, col_w, col_h);
+        lv_obj_add_style(col, ui_style_card(), 0);
+        lv_obj_set_style_radius(col, 18, 0);
+        lv_obj_set_style_pad_top(col, 8, 0);
+        lv_obj_set_style_pad_bottom(col, 8, 0);
+        lv_obj_set_style_pad_left(col, 0, 0);
+        lv_obj_set_style_pad_right(col, 0, 0);
+        lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
 
-        lv_obj_t *lbl = lv_label_create(card);
-        lv_label_set_text(lbl, eq_band_label(i));
-        lv_obj_set_style_text_font(lbl, ui_font_body(), 0);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COLOR_TEXT), 0);
-        lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 4, 0);
+        s_eq_edit.band_vals[i] = lv_label_create(col);
+        lv_obj_set_style_text_font(s_eq_edit.band_vals[i], ui_font_caption(), 0);
+        lv_obj_set_style_text_color(s_eq_edit.band_vals[i], lv_color_hex(UI_COLOR_TEXT_2), 0);
+        lv_obj_align(s_eq_edit.band_vals[i], LV_ALIGN_TOP_MID, 0, 0);
 
-        s_eq_edit.band_vals[i] = lv_label_create(card);
-        lv_obj_set_style_text_font(s_eq_edit.band_vals[i], ui_font_body(), 0);
-        lv_obj_set_style_text_color(s_eq_edit.band_vals[i], lv_color_hex(UI_COLOR_ACCENT), 0);
-        lv_obj_align(s_eq_edit.band_vals[i], LV_ALIGN_TOP_RIGHT, -4, 0);
-
-        s_eq_edit.band_sliders[i] = ui_slider(card, content_w - 24, -30, 30,
-                                              (int32_t)lroundf(s_eq_edit.preset.bands[i].gain_db * 2.0f),
-                                              eq_band_slider_cb);
+        s_eq_edit.band_sliders[i] = eq_vslider_create(col, -30, 30,
+                                                      (int32_t)lroundf(s_eq_edit.preset.bands[i].gain_db * 2.0f),
+                                                      true, eq_band_slider_cb);
         lv_obj_set_user_data(s_eq_edit.band_sliders[i], (void *)(intptr_t)i);
-        lv_obj_align(s_eq_edit.band_sliders[i], LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_obj_align(s_eq_edit.band_sliders[i], LV_ALIGN_CENTER, 0, 0);
+
+        lv_obj_t *lbl = lv_label_create(col);
+        lv_label_set_text(lbl, eq_band_label(i));
+        lv_obj_set_style_text_font(lbl, ui_font_caption(), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COLOR_TEXT_2), 0);
+        lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, 0);
     }
 
     eq_editor_sync_all_ui();
@@ -1974,11 +2016,11 @@ static void eq_editor_page_build(ui_page_t *page, void *arg)
     lv_obj_remove_flag(bot, LV_OBJ_FLAG_SCROLLABLE);
 
     const int32_t btn_w = (content_w - 12) / 2;
-    lv_obj_t *reset_btn = ui_button(bot, "重置", btn_w, 60, eq_reset_btn_cb);
+    lv_obj_t *reset_btn = ui_button(bot, "重置", btn_w, 56, eq_reset_btn_cb);
     lv_obj_set_pos(reset_btn, UI_PAGE_PAD_X, 8);
     lv_obj_set_style_bg_color(reset_btn, lv_color_hex(UI_COLOR_SURFACE_2), 0);
 
-    lv_obj_t *save_btn = ui_button(bot, "保存", btn_w, 60, eq_save_btn_cb);
+    lv_obj_t *save_btn = ui_button(bot, "保存", btn_w, 56, eq_save_btn_cb);
     lv_obj_set_pos(save_btn, UI_PAGE_PAD_X + btn_w + 12, 8);
 }
 
