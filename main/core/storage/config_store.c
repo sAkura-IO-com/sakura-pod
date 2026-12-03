@@ -46,6 +46,7 @@ static const char *TAG = "config_store";
 #define KEY_VOLUME_UNLOCK    "volunlock"    /* 解除音量限制：1=开，0=关（默认） */
 #define KEY_EQ_NAME          "eq_name"      /* EQ 预设文件名 */
 #define KEY_EQ_DATA          "eq_data"      /* EQ 预设参数（eq_preset_t） */
+#define KEY_SKIP_SILENCE     "skipsil"      /* 无缝播放：跳过首尾静音，1=开（默认） */
 
 /* 变更回调容量（设置页 + 通知栏 + 应用列表等，够用） */
 #define CONFIG_STORE_MAX_CB  6
@@ -99,6 +100,7 @@ static eq_preset_t s_eq_data;
 static bool     s_eq_valid = false;
 static eq_preset_t s_eq_custom[CONFIG_STORE_EQ_CUSTOM_SLOTS];
 static bool     s_eq_custom_valid[CONFIG_STORE_EQ_CUSTOM_SLOTS];
+static bool     s_skip_silence = true;
 
 /* 延迟落盘（NVS 写预算，见 ideas_and_exps/NVS_WRITE_BUDGET.md） */
 #define CONFIG_STORE_FLUSH_QUIET_US  (500 * 1000)   /* 静默 500ms 后保底落盘 */
@@ -423,6 +425,8 @@ void config_store_init(void)
             s_eq_custom_valid[i] = false;
         }
     }
+    uint8_t skipsil = 1;
+    s_skip_silence = (nvs_get_u8(s_nvs, KEY_SKIP_SILENCE, &skipsil) != ESP_OK) ? true : (skipsil != 0);
     /* 关机前播放状态：无记录（首次烧录/升级）时保持默认 true（自动播放） */
     uint8_t was_play = 1;
     if (nvs_get_u8(s_nvs, KEY_WAS_PLAYING, &was_play) != ESP_OK) {
@@ -1218,6 +1222,18 @@ void config_store_set_custom_eq(int slot, const eq_preset_t *preset)
     s_eq_custom[slot] = *preset;
     s_eq_custom_valid[slot] = true;
     if (s_nvs != 0 && nvs_set_blob(s_nvs, k, &s_eq_custom[slot], sizeof(eq_preset_t)) == ESP_OK) {
+        cfg_commit();
+    }
+    config_notify();
+}
+
+bool config_store_get_skip_silence(void) { return s_skip_silence; }
+
+void config_store_set_skip_silence(bool on)
+{
+    if (s_skip_silence == on) return;
+    s_skip_silence = on;
+    if (cfg_set_u8(KEY_SKIP_SILENCE, on ? 1 : 0) == ESP_OK) {
         cfg_commit();
     }
     config_notify();

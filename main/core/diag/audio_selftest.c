@@ -7,6 +7,7 @@
 #include "core/hardware/audio/audio.h"
 #include "core/hardware/audio/cs43131.h"
 #include "core/hardware/audio/eq.h"
+#include "core/hardware/audio/mp3_player.h"
 #include "core/music/tag_reader.h"
 #include "core/utils/task_psram.h"
 
@@ -325,6 +326,48 @@ static void run_feature_verification(void)
     audio_wired_stop();
     ESP_LOGI(TAG, "[TEST] Pop-free power-off & reinit: %s (%s)", pwr_ok ? "PASS" : "FAIL", esp_err_to_name(re_err));
     if (pwr_ok) pass++; else fail++;
+
+    /* 8. Gapless silence skip: 1.5s lead silence + 0.3s tone + 0.3s mid silence + 0.3s tone + 1.5s trail silence = 3.9s file */
+    const char *gapp = "/sdcard/_test_gapless.wav";
+    FILE *gf = fopen(gapp, "wb");
+    if (gf) {
+        const uint32_t sr = 48000, frames = 39 * (sr / 10);
+        const uint16_t ch = 2, bps = 16, align = 4;
+        const uint32_t data_sz = frames * align, riff_sz = 36 + data_sz, byte_rate = sr * align;
+        uint8_t hdr[44] = {
+            'R','I','F','F', riff_sz&0xff,(riff_sz>>8)&0xff,(riff_sz>>16)&0xff,(riff_sz>>24)&0xff,
+            'W','A','V','E','f','m','t',' ', 16,0,0,0, 1,0, ch,0,
+            sr&0xff,(sr>>8)&0xff,(sr>>16)&0xff,(sr>>24)&0xff,
+            byte_rate&0xff,(byte_rate>>8)&0xff,(byte_rate>>16)&0xff,(byte_rate>>24)&0xff,
+            align,0, bps,0, 'd','a','t','a',
+            data_sz&0xff,(data_sz>>8)&0xff,(data_sz>>16)&0xff,(data_sz>>24)&0xff
+        };
+        fwrite(hdr, 1, 44, gf);
+        int16_t z[2] = {0, 0};
+        for (uint32_t i = 0; i < 15 * (sr / 10); i++) fwrite(z, 2, 2, gf);
+        for (uint32_t i = 0; i < 3 * (sr / 10); i++) {
+            int16_t s[2] = { (int16_t)(4000.0f * sinf(0.1f * i)), (int16_t)(4000.0f * sinf(0.1f * i)) };
+            fwrite(s, 2, 2, gf);
+        }
+        for (uint32_t i = 0; i < 3 * (sr / 10); i++) fwrite(z, 2, 2, gf);
+        for (uint32_t i = 0; i < 3 * (sr / 10); i++) {
+            int16_t s[2] = { (int16_t)(4000.0f * sinf(0.1f * i)), (int16_t)(4000.0f * sinf(0.1f * i)) };
+            fwrite(s, 2, 2, gf);
+        }
+        for (uint32_t i = 0; i < 15 * (sr / 10); i++) fwrite(z, 2, 2, gf);
+        fclose(gf);
+
+        int64_t t0 = esp_timer_get_time();
+        esp_err_t pe = mp3_player_play(gapp);
+        mp3_player_wait_stopped(5000);
+        int64_t elapsed_ms = (esp_timer_get_time() - t0) / 1000;
+        remove(gapp);
+        /* 3.9s file with 3.0s silence should finish in ~0.8s..1.6s */
+        bool gap_ok = (pe == ESP_OK && elapsed_ms >= 700 && elapsed_ms <= 2000);
+        ESP_LOGI(TAG, "[TEST] Gapless silence skip: %s (elapsed=%lld ms for 3900ms file)",
+                 gap_ok ? "PASS" : "FAIL", (long long)elapsed_ms);
+        if (gap_ok) pass++; else fail++;
+    } else { fail++; }
 
     free(buf);
     ESP_LOGW(TAG, "=== FEATURE VERIFICATION SUMMARY: PASS=%d FAIL=%d ===", pass, fail);

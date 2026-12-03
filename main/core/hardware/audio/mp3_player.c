@@ -1,5 +1,6 @@
 #include "core/hardware/audio/mp3_player.h"
 
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,9 @@
 #define PLAYER_TASK_PRIO 9
 #define PLAYER_TASK_CORE 0
 #define PLAYER_IO_MS 30
+#define SILENCE_THRESH      0.002f
+#define SILENCE_LEAD_MAX_S  15u
+#define SILENCE_TRAIL_MAX_S 6u
 
 static const char *TAG = "mp3_player";
 static atomic_int s_state = MP3_STATE_IDLE;
@@ -45,6 +49,52 @@ static bool supported_rate(uint32_t rate)
     return rate == 8000 || rate == 16000 || rate == 22050 || rate == 24000 ||
            rate == 32000 || rate == 44100 || rate == 48000 ||
            rate == 88200 || rate == 96000;
+}
+
+static int first_active_frame(const float *buf, int frames, uint32_t ch)
+{
+    for (int f = 0; f < frames; f++) {
+        for (uint32_t c = 0; c < ch; c++) {
+            if (fabsf(buf[(size_t)f * ch + c]) > SILENCE_THRESH) {
+                return f;
+            }
+        }
+    }
+    return frames;
+}
+
+static bool chunk_is_silent(const float *buf, int frames, uint32_t ch)
+{
+    return first_active_frame(buf, frames, ch) == frames;
+}
+
+static void hold_push(float *hold, size_t cap, size_t *head, size_t *count,
+                      const float *src, size_t frames, uint32_t ch)
+{
+    size_t tail = (*head + *count) % cap;
+    size_t first = cap - tail;
+    if (first > frames) first = frames;
+    memcpy(hold + tail * ch, src, first * ch * sizeof(float));
+    if (frames > first) {
+        memcpy(hold, src + first * ch, (frames - first) * ch * sizeof(float));
+    }
+    *count += frames;
+}
+
+static size_t hold_pop(float *hold, size_t cap, size_t *head, size_t *count,
+                       float *dst, size_t max_frames, uint32_t ch)
+{
+    size_t n = (*count < max_frames) ? *count : max_frames;
+    if (n == 0) return 0;
+    size_t first = cap - *head;
+    if (first > n) first = n;
+    memcpy(dst, hold + (*head) * ch, first * ch * sizeof(float));
+    if (n > first) {
+        memcpy(dst + first * ch, hold, (n - first) * ch * sizeof(float));
+    }
+    *head = (*head + n) % cap;
+    *count -= n;
+    return n;
 }
 
 static const char *state_name(mp3_player_state_t state)
@@ -69,6 +119,13 @@ static void player_task(void *arg)
     mp3_player_stop_reason_t reason = MP3_STOP_NATURAL;
     audio_codec_t *dec = NULL;
     float *pcm = NULL;
+    float *pcm_stage = NULL;
+    float *hold_buf = NULL;
+    size_t hold_cap = 0, hold_head = 0, hold_count = 0;
+    size_t staged_frames = 0, lead_skipped = 0;
+    bool staged_active = false, flushing_hold = false;
+    bool skip_silence = config_store_get_skip_silence();
+    bool leading_skip = false;
     pod_audio_stream_t stream = AUDIO_STREAM_INVALID;
     uint32_t sr = 0, channels = 0, seek_serial = 0;
     uint32_t position_base = s_start_position;
@@ -125,6 +182,7 @@ static void player_task(void *arg)
         if (seek_err != ESP_OK) position_base = 0;
     }
     started = position_base > 0; /* restoring/seeking exactly to EOF is not a bad track */
+    leading_skip = skip_silence && (position_base == 0);
     atomic_store(&s_position_s, position_base);
     if (atomic_load(&s_stop)) goto cleanup;
 
@@ -147,6 +205,20 @@ static void player_task(void *arg)
              (unsigned)pcm_bytes, pcm, pcm_caps,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    if (skip_silence) {
+        hold_cap = (size_t)sr * SILENCE_TRAIL_MAX_S;
+        if (hold_cap < PLAYER_PCM_FRAMES * 2u) hold_cap = PLAYER_PCM_FRAMES * 2u;
+        hold_buf = heap_caps_malloc(hold_cap * channels * sizeof(float),
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        pcm_stage = heap_caps_malloc(pcm_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!hold_buf || !pcm_stage) {
+            heap_caps_free(hold_buf);
+            heap_caps_free(pcm_stage);
+            hold_buf = NULL;
+            pcm_stage = NULL;
+            hold_cap = 0;
+        }
+    }
     const pod_audio_stream_config_t config = {
         .sample_rate = sr, .channels = channels, .usage = AUDIO_USAGE_MEDIA,
         .session = s_session,
@@ -235,6 +307,10 @@ static void player_task(void *arg)
             if (duration && target > duration) target = duration;
             esp_err_t flush_err = pod_audio_stream_flush(stream); /* this stream only; never resume a safety gate */
             pending = offset = 0;
+            hold_head = hold_count = 0;
+            flushing_hold = false;
+            staged_active = false;
+            leading_skip = false;
             eof = false;
             esp_err_t seek_err = audio_codec_seek(dec, target);
             if (seek_err == ESP_OK) {
@@ -277,6 +353,21 @@ static void player_task(void *arg)
             continue;
         }
         if (offset == pending) {
+            if (hold_count > 0 &&
+                (flushing_hold || hold_count > hold_cap - PLAYER_PCM_FRAMES)) {
+                pending = hold_pop(hold_buf, hold_cap, &hold_head, &hold_count,
+                                   pcm, PLAYER_PCM_FRAMES, channels);
+                offset = 0;
+                if (hold_count == 0) flushing_hold = false;
+                continue;
+            }
+            if (staged_active) {
+                memcpy(pcm, pcm_stage, staged_frames * channels * sizeof(float));
+                pending = staged_frames;
+                offset = 0;
+                staged_active = false;
+                continue;
+            }
             int frames = audio_codec_read(dec, pcm, PLAYER_PCM_FRAMES);
             if (frames < 0) {
                 ESP_LOGW(TAG, "decoder read failed: pos=%us",
@@ -285,15 +376,56 @@ static void player_task(void *arg)
                 break;
             }
             if (!frames) {
+                if (hold_count > 0) {
+                    ESP_LOGI(TAG, "gapless: trimmed %u trailing silent frames (%u ms)",
+                             (unsigned)hold_count,
+                             (unsigned)(hold_count * 1000u / sr));
+                    hold_count = 0;
+                }
                 eof = true;
                 ESP_LOGI(TAG, "decoder EOF: pos=%us submitted=%llu",
                          (unsigned)atomic_load(&s_position_s),
                          (unsigned long long)status.submitted_frames);
                 continue;
             }
-            started = true;
-            pending = (size_t)frames;
-            offset = 0;
+            if (leading_skip) {
+                int first = first_active_frame(pcm, frames, channels);
+                if (first < frames) {
+                    leading_skip = false;
+                    lead_skipped += (size_t)first;
+                    if (lead_skipped > 0) {
+                        ESP_LOGI(TAG, "gapless: skipped %u leading silent frames (%u ms)",
+                                 (unsigned)lead_skipped,
+                                 (unsigned)(lead_skipped * 1000u / sr));
+                    }
+                    started = true;
+                    pending = (size_t)frames;
+                    offset = (size_t)first;
+                } else if (lead_skipped + (size_t)frames >= (size_t)sr * SILENCE_LEAD_MAX_S) {
+                    leading_skip = false;
+                    started = true;
+                    pending = (size_t)frames;
+                    offset = 0;
+                } else {
+                    lead_skipped += (size_t)frames;
+                    continue;
+                }
+            } else if (hold_buf != NULL && chunk_is_silent(pcm, frames, channels)) {
+                hold_push(hold_buf, hold_cap, &hold_head, &hold_count,
+                          pcm, (size_t)frames, channels);
+                continue;
+            } else if (hold_count > 0) {
+                memcpy(pcm_stage, pcm, (size_t)frames * channels * sizeof(float));
+                staged_frames = (size_t)frames;
+                staged_active = true;
+                flushing_hold = true;
+                started = true;
+                continue;
+            } else {
+                started = true;
+                pending = (size_t)frames;
+                offset = 0;
+            }
         }
         if (atomic_load(&s_stop) || atomic_load(&s_paused) ||
             atomic_load(&s_seek_serial) != seek_serial) continue;
@@ -335,6 +467,8 @@ cleanup:
         }
     }
     free(pcm);
+    heap_caps_free(pcm_stage);
+    heap_caps_free(hold_buf);
     /* A closed stream is the shutdown acknowledgement: release SD reads FIRST. */
     if (dec) {
         ESP_LOGI(TAG, "decoder close begin");

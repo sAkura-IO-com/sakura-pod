@@ -273,3 +273,13 @@ void pod_audio_save_custom_eq(int slot, const eq_preset_t *preset)
     eq_apply_live(preset);
     config_store_set_eq(name, preset);
 }
+
+void pod_audio_set_skip_silence(bool on)
+{
+    config_store_set_skip_silence(on);
+}
+
+bool pod_audio_get_skip_silence(void)
+{
+    return config_store_get_skip_silence();
+}

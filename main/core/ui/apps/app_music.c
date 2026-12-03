@@ -191,6 +191,8 @@ static lv_obj_t *s_rg_row;
 static lv_obj_t *s_rg_sw;
 static lv_obj_t *s_dac_flt_row;
 static lv_obj_t *s_eq_row;
+static lv_obj_t *s_gapless_row;
+static lv_obj_t *s_gapless_sw;
 static lv_timer_t *s_set_tick;
 
 static music_state_t s_last_state = M_IDLE;
@@ -2167,6 +2169,17 @@ static void vol_unlock_cb(lv_event_t *e)
     }
 }
 
+static void gapless_row_cb(lv_event_t *e)
+{
+    (void)e;
+    bool on = !pod_audio_get_skip_silence();
+    pod_audio_set_skip_silence(on);
+    if (s_gapless_sw != NULL) ui_toggle_row_set(s_gapless_sw, on);
+    if (s_gapless_row != NULL) {
+        ui_config_row_set_value(s_gapless_row, on ? "跳过首尾静音" : "关闭");
+    }
+}
+
 static void rg_row_cb(lv_event_t *e)
 {
     (void)e;
@@ -2248,6 +2261,10 @@ static void build_settings_page(void)
                                       ? "开启"
                                       : "关闭",
                                   set_shuffle_row_cb);
+    bool gap_on = pod_audio_get_skip_silence();
+    s_gapless_row = ui_toggle_row(list, "无缝播放",
+                                  gap_on ? "跳过首尾静音" : "关闭",
+                                  gap_on, gapless_row_cb, &s_gapless_sw);
 
     ui_section_label(list, "音量");
     s_vol_slider = ui_slider(list, UI_SCREEN_W - 2 * UI_PAGE_PAD_X,

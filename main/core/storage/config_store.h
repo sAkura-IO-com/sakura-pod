@@ -224,6 +224,10 @@ void config_store_set_eq(const char *name, const eq_preset_t *preset);
 bool config_store_get_custom_eq(int slot, eq_preset_t *preset_out);
 void config_store_set_custom_eq(int slot, const eq_preset_t *preset);
 
+/** 无缝播放：跳过歌曲首尾静音片段（默认开） */
+bool config_store_get_skip_silence(void);
+void config_store_set_skip_silence(bool on);
+
 /** @brief 设置时间显示制式并持久化（true=24h，false=12h；状态栏/下拉栏立即刷新） */
 void config_store_set_time_24h(bool on);
 

@@ -96,6 +96,9 @@ bool pod_audio_get_custom_eq(int slot, eq_preset_t *out);
 void pod_audio_apply_custom_eq(int slot);
 void pod_audio_save_custom_eq(int slot, const eq_preset_t *preset);
 
+void pod_audio_set_skip_silence(bool on);
+bool pod_audio_get_skip_silence(void);
+
 #ifdef __cplusplus
 }
 #endif
