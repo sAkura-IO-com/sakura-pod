@@ -19,7 +19,7 @@ base = ("设置关于小说音乐密钥文件控制中心勿扰省电亮度音�
         "显示与自动无线连接本机二选一°×·中日韩语小时项")
 chars = set(base)
 files = (glob.glob('main/core/ui/**/*.c', recursive=True) + glob.glob('main/core/api/*.c')
-         + ['main/core/utils/fake_shutdown.c'])
+         + ['main/core/utils/fake_shutdown.c', 'main/core/hardware/audio/eq.c'])
 for f in files:
     if '/fonts/' in f:
         continue
