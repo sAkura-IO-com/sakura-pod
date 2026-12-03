@@ -190,7 +190,7 @@ const ui_page_desc_t foo_page_desc = {
 |---|---|---|
 | 按键采集 | `core/hardware/power/button_service.c` | 上键=PMU PWRON，下键=GPIO61；5ms 轮询、去抖、长按/双键 |
 | 按键映射 | `core/utils/key_handler.c` | 亮屏：上/下短按调音量，下键长按 -10，上键长按关机，双键息屏；息屏：上=播放/暂停，下=下一曲，下长按=上一曲，双键亮屏 |
-| 电源服务 | `core/utils/power_service.c` | 320MHz/80MHz 固定调频、触摸活动统计、自动息屏、亮/息屏重活 |
+| 电源服务 | `core/utils/power_service.c` | 亮屏 320MHz / 息屏 80MHz（播放中 160MHz）固定调频、触摸活动统计、自动息屏、亮/息屏重活 |
 | 盲操 | `core/utils/blind_op.c` | 息屏后独立触摸轮询（不经过 LVGL）：双击播放/暂停、左右切歌、上下调音量、中心圆防误触 |
 | 睡眠定时 | `core/utils/sleep_timer.c` | 到点暂停播放 + 息屏；最后 30 秒音量渐降；清醒感知加时 |
 | 关机 | `core/utils/fake_shutdown.c` | 显示“正在关机…”→保存播放位置/配置→停播→挂起 LVGL→卸载 SD→AXP2101 软关机 |
@@ -199,7 +199,7 @@ const ui_page_desc_t foo_page_desc = {
 
 - 息屏/亮屏的重活必须走 `deep_worker_call()`（内部 12KB 栈）；**`deep_worker_init()` 必须在
   app_main 早期调用**，否则会回退到小栈执行全屏重刷并爆栈卡死。
-- 息屏顺序：`display_sleep_enter()` → `lvgl_port_suspend()` → 固定 80MHz → 按需 `blind_op_start()`。
+- 息屏顺序：`display_sleep_enter()` → `lvgl_port_suspend()` → 80MHz（播放中 160MHz）→ 按需 `blind_op_start()`。
 - 亮屏顺序：`blind_op_stop()` → 320MHz → `ui_gesture_force_finish()` + `display_sleep_exit()` +
   `lv_obj_invalidate` + `lv_refr_now` + 恢复亮度 → `lvgl_port_resume()`。
 - 息屏期间禁止在 PSRAM 栈任务里写 Flash（会触发 cache freeze 断言）；需要写 NVS 时用

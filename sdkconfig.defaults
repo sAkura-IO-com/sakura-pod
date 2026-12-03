@@ -143,7 +143,7 @@ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_320=y
 
 
 
-# 息屏时固定 80MHz / 亮屏 320MHz（power_service 的 esp_pm_configure）
+# 亮屏 320MHz / 息屏 80MHz / 息屏播放 160MHz（power_service 的 esp_pm_configure）
 CONFIG_PM_ENABLE=y
 
 # AMOLED QSPI 时钟：临时上 80MHz 复测撕裂/黑竖线（默认 60MHz）

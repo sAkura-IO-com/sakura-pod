@@ -34,9 +34,11 @@ static const char *TAG = "power_service";
 #define POWER_SVC_TASK_PRIO  1
 #define POWER_SVC_TASK_CORE  1
 
-/* 音频活动时保留 SBC 编码和多路 FIR 的执行预算。 */
-#define PM_CPU_FREQ_ON_MHZ  320
-#define PM_CPU_FREQ_OFF_MHZ 80
+/* 亮屏 320MHz；息屏闲置 80MHz；息屏播放 160MHz（解码/混音需要
+   一倍余量，80MHz 下 FLAC 48kHz 会欠载卡顿）。 */
+#define PM_CPU_FREQ_ON_MHZ    320
+#define PM_CPU_FREQ_OFF_MHZ   80
+#define PM_CPU_FREQ_AUDIO_MHZ 160
 
 /* 低电自动关机：电量 < 5% 且未充电持续 60s → PMU 真断电。 */
 #define LOW_BAT_SHUTDOWN_PERCENT  5
@@ -69,7 +71,7 @@ static volatile bool s_hold_awake = false;
 
 static int screen_off_frequency(void)
 {
-    return atomic_load(&s_audio_active) ? PM_CPU_FREQ_ON_MHZ : PM_CPU_FREQ_OFF_MHZ;
+    return atomic_load(&s_audio_active) ? PM_CPU_FREQ_AUDIO_MHZ : PM_CPU_FREQ_OFF_MHZ;
 }
 
 static esp_err_t power_service_set_cpu_freq(int mhz)
