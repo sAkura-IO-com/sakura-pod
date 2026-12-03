@@ -134,19 +134,26 @@ typedef struct {
 typedef struct {
     uint8_t band_count;                  /* 有效段数（0 = 关闭） */
     float preamp;                        /* 预增益（线性） */
-    uint32_t ver;                        /* 参数版本（见上） */
+    uint32_t ver;                        /* 状态重置版本（切歌/开关/重算） */
+    uint32_t coeff_ver;                  /* 系数热更新版本（调音时保持滤波状态） */
     eq_biquad_t bands[2][EQ_MAX_BANDS];  /* [声道 0=左 / 1=右][段] 级联链 */
 } eq_runtime_t;
 
-/**
- * @brief 应用 EQ 预设（任意线程可调，播放中切换也安全）
- *
- * 内部临界区整体替换运行时（系数在锁外按当前采样率预计算，锁内仅 memcpy）
- * 并清零滤波器状态（参数变了状态必须清，否则旧状态混入新系数产生瞬态）。
- *
- * @param preset 预设指针；NULL 或 band_count=0 表示关闭 EQ（直通）
- */
 void eq_apply(const eq_preset_t *preset);
+
+/** 播放中实时更新 EQ 系数（尽量保留滤波器历史状态，避免拖动滑杆爆音） */
+void eq_apply_live(const eq_preset_t *preset);
+
+/** 获取当前激活的 EQ 预设参数（未启用时 band_count=0） */
+void eq_get_active(eq_preset_t *out);
+
+/** 初始化标准 10 段平坦预设（31Hz~16kHz, Q=1.41, preamp=1.0） */
+void eq_init_flat_preset(eq_preset_t *out);
+
+/** 内置 EQ 预设查询 */
+int eq_builtin_count(void);
+const char *eq_builtin_name(int idx);
+bool eq_builtin_get(int idx, eq_preset_t *out);
 
 /**
  * @brief 采样率变化通知（audio_configure_fs 内调用）

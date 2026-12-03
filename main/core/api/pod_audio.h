@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/audio/audio_types.h"
+#include "core/hardware/audio/eq.h"
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -82,6 +83,18 @@ bool pod_audio_get_replay_gain_enabled(void);
 int pod_audio_scan_eq(char (*names)[64], int max);
 int pod_audio_apply_eq(const char *name);
 bool pod_audio_get_eq_name(char *out, size_t len);
+void pod_audio_get_eq_preset(eq_preset_t *out);
+void pod_audio_preview_eq(const eq_preset_t *preset);
+void pod_audio_restore_saved_eq(void);
+
+int pod_audio_builtin_eq_count(void);
+const char *pod_audio_builtin_eq_name(int idx);
+void pod_audio_apply_builtin_eq(int idx);
+
+int pod_audio_custom_eq_count(void);
+bool pod_audio_get_custom_eq(int slot, eq_preset_t *out);
+void pod_audio_apply_custom_eq(int slot);
+void pod_audio_save_custom_eq(int slot, const eq_preset_t *preset);
 
 #ifdef __cplusplus
 }

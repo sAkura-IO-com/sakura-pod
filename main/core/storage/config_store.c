@@ -97,6 +97,8 @@ static bool     s_volume_unlock = false;
 static char     s_eq_name[EQ_FILE_NAME_MAX];
 static eq_preset_t s_eq_data;
 static bool     s_eq_valid = false;
+static eq_preset_t s_eq_custom[CONFIG_STORE_EQ_CUSTOM_SLOTS];
+static bool     s_eq_custom_valid[CONFIG_STORE_EQ_CUSTOM_SLOTS];
 
 /* 延迟落盘（NVS 写预算，见 ideas_and_exps/NVS_WRITE_BUDGET.md） */
 #define CONFIG_STORE_FLUSH_QUIET_US  (500 * 1000)   /* 静默 500ms 后保底落盘 */
@@ -406,6 +408,20 @@ void config_store_init(void)
         s_eq_name[0] = '\0';
         memset(&s_eq_data, 0, sizeof(s_eq_data));
         s_eq_valid = false;
+    }
+    for (int i = 0; i < CONFIG_STORE_EQ_CUSTOM_SLOTS; i++) {
+        char k[8];
+        snprintf(k, sizeof(k), "eq_c%d", i);
+        size_t clen = sizeof(eq_preset_t);
+        if (nvs_get_blob(s_nvs, k, &s_eq_custom[i], &clen) == ESP_OK &&
+            clen == sizeof(eq_preset_t) &&
+            s_eq_custom[i].band_count > 0 &&
+            s_eq_custom[i].band_count <= EQ_MAX_BANDS) {
+            s_eq_custom_valid[i] = true;
+        } else {
+            memset(&s_eq_custom[i], 0, sizeof(eq_preset_t));
+            s_eq_custom_valid[i] = false;
+        }
     }
     /* 关机前播放状态：无记录（首次烧录/升级）时保持默认 true（自动播放） */
     uint8_t was_play = 1;
@@ -1169,6 +1185,39 @@ void config_store_set_eq(const char *name, const eq_preset_t *preset)
     if (s_nvs != 0 &&
         nvs_set_str(s_nvs, KEY_EQ_NAME, s_eq_name) == ESP_OK &&
         nvs_set_blob(s_nvs, KEY_EQ_DATA, &s_eq_data, sizeof(s_eq_data)) == ESP_OK) {
+        cfg_commit();
+    }
+    config_notify();
+}
+
+bool config_store_get_custom_eq(int slot, eq_preset_t *preset_out)
+{
+    if (slot < 0 || slot >= CONFIG_STORE_EQ_CUSTOM_SLOTS || !s_eq_custom_valid[slot]) {
+        if (preset_out != NULL) memset(preset_out, 0, sizeof(*preset_out));
+        return false;
+    }
+    if (preset_out != NULL) *preset_out = s_eq_custom[slot];
+    return true;
+}
+
+void config_store_set_custom_eq(int slot, const eq_preset_t *preset)
+{
+    if (slot < 0 || slot >= CONFIG_STORE_EQ_CUSTOM_SLOTS) return;
+    char k[8];
+    snprintf(k, sizeof(k), "eq_c%d", slot);
+    if (preset == NULL || preset->band_count == 0 || preset->band_count > EQ_MAX_BANDS) {
+        s_eq_custom_valid[slot] = false;
+        memset(&s_eq_custom[slot], 0, sizeof(eq_preset_t));
+        if (s_nvs != 0) {
+            nvs_erase_key(s_nvs, k);
+            cfg_commit();
+        }
+        config_notify();
+        return;
+    }
+    s_eq_custom[slot] = *preset;
+    s_eq_custom_valid[slot] = true;
+    if (s_nvs != 0 && nvs_set_blob(s_nvs, k, &s_eq_custom[slot], sizeof(eq_preset_t)) == ESP_OK) {
         cfg_commit();
     }
     config_notify();

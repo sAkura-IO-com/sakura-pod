@@ -204,3 +204,72 @@ bool pod_audio_get_eq_name(char *out, size_t len)
 {
     return config_store_get_eq(out, len, NULL);
 }
+
+void pod_audio_get_eq_preset(eq_preset_t *out)
+{
+    if (out == NULL) return;
+    eq_preset_t cur = {0};
+    eq_get_active(&cur);
+    if (cur.band_count == EQ_MAX_BANDS) {
+        *out = cur;
+    } else if (config_store_get_eq(NULL, 0, &cur) && cur.band_count == EQ_MAX_BANDS) {
+        *out = cur;
+    } else {
+        eq_init_flat_preset(out);
+    }
+}
+
+void pod_audio_preview_eq(const eq_preset_t *preset)
+{
+    eq_apply_live(preset);
+}
+
+void pod_audio_restore_saved_eq(void)
+{
+    eq_preset_t preset;
+    if (config_store_get_eq(NULL, 0, &preset)) {
+        eq_apply_live(&preset);
+    } else {
+        eq_apply_live(NULL);
+    }
+}
+
+int pod_audio_builtin_eq_count(void) { return eq_builtin_count(); }
+const char *pod_audio_builtin_eq_name(int idx) { return eq_builtin_name(idx); }
+
+void pod_audio_apply_builtin_eq(int idx)
+{
+    eq_preset_t preset;
+    if (eq_builtin_get(idx, &preset)) {
+        eq_apply(&preset);
+        config_store_set_eq(eq_builtin_name(idx), &preset);
+    }
+}
+
+int pod_audio_custom_eq_count(void) { return CONFIG_STORE_EQ_CUSTOM_SLOTS; }
+
+bool pod_audio_get_custom_eq(int slot, eq_preset_t *out)
+{
+    return config_store_get_custom_eq(slot, out);
+}
+
+void pod_audio_apply_custom_eq(int slot)
+{
+    eq_preset_t preset;
+    if (config_store_get_custom_eq(slot, &preset)) {
+        char name[32];
+        snprintf(name, sizeof(name), "自定义 %d", slot + 1);
+        eq_apply(&preset);
+        config_store_set_eq(name, &preset);
+    }
+}
+
+void pod_audio_save_custom_eq(int slot, const eq_preset_t *preset)
+{
+    if (slot < 0 || slot >= CONFIG_STORE_EQ_CUSTOM_SLOTS || preset == NULL) return;
+    char name[32];
+    snprintf(name, sizeof(name), "自定义 %d", slot + 1);
+    config_store_set_custom_eq(slot, preset);
+    eq_apply_live(preset);
+    config_store_set_eq(name, preset);
+}

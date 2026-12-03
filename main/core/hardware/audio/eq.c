@@ -345,6 +345,7 @@ void eq_apply(const eq_preset_t *preset)
         memset(&s_preset, 0, sizeof(s_preset));
     }
     cand.ver = s_rt.ver + 1;   /* 版本递增：consumer 下个块整体重载并清状态 */
+    cand.coeff_ver = s_rt.coeff_ver + 1;
     s_rt = cand;
     taskEXIT_CRITICAL(&s_mux);
 
@@ -352,6 +353,92 @@ void eq_apply(const eq_preset_t *preset)
              ? "enabled" : "disabled",
              preset ? (unsigned)preset->band_count : 0u,
              fs ? "": ", 系数待采样率配置");
+}
+
+void eq_apply_live(const eq_preset_t *preset)
+{
+    uint32_t fs;
+    taskENTER_CRITICAL(&s_mux);
+    fs = s_fs;
+    taskEXIT_CRITICAL(&s_mux);
+
+    eq_runtime_t cand;
+    eq_runtime_build(&cand, preset, fs);
+
+    taskENTER_CRITICAL(&s_mux);
+    if (preset != NULL && preset->band_count > 0) {
+        s_preset = *preset;
+    } else {
+        memset(&s_preset, 0, sizeof(s_preset));
+    }
+    cand.ver = s_rt.ver;
+    cand.coeff_ver = s_rt.coeff_ver + 1;
+    s_rt = cand;
+    taskEXIT_CRITICAL(&s_mux);
+}
+
+void eq_get_active(eq_preset_t *out)
+{
+    if (out == NULL) return;
+    taskENTER_CRITICAL(&s_mux);
+    *out = s_preset;
+    taskEXIT_CRITICAL(&s_mux);
+}
+
+static const float k_std_centers[EQ_MAX_BANDS] = {
+    31.0f, 62.0f, 125.0f, 250.0f, 500.0f,
+    1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f
+};
+
+void eq_init_flat_preset(eq_preset_t *out)
+{
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    out->band_count = EQ_MAX_BANDS;
+    out->preamp = 1.0f;
+    for (int i = 0; i < EQ_MAX_BANDS; i++) {
+        out->bands[i].center = k_std_centers[i];
+        out->bands[i].inv_q = 0.707f;
+        out->bands[i].gain_db = 0.0f;
+    }
+}
+
+typedef struct {
+    const char *name;
+    float preamp;
+    float gains[EQ_MAX_BANDS];
+} eq_builtin_desc_t;
+
+static const eq_builtin_desc_t k_builtins[] = {
+    { "平坦",     1.0f, {  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f } },
+    { "流行",     0.8f, { -1.5f,  1.5f,  4.0f,  4.5f,  3.0f, -1.0f, -1.5f,  1.0f,  3.0f,  3.5f } },
+    { "摇滚",     0.7f, {  4.5f,  3.0f, -2.5f, -3.5f, -1.5f,  2.0f,  4.5f,  5.5f,  5.5f,  5.0f } },
+    { "人声",     0.8f, { -2.5f, -2.0f, -0.5f,  1.5f,  4.0f,  4.5f,  3.5f,  1.5f, -0.5f, -1.5f } },
+    { "低音增强", 0.7f, {  6.0f,  5.0f,  3.5f,  1.5f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f } },
+    { "爵士",     0.85f,{  3.5f,  2.5f,  1.0f,  2.0f, -1.5f, -1.5f,  0.0f,  1.5f,  3.0f,  3.5f } },
+    { "古典",     0.8f, {  4.0f,  3.0f,  2.0f,  0.5f, -1.5f, -1.5f,  0.0f,  2.0f,  3.5f,  4.0f } },
+};
+
+int eq_builtin_count(void)
+{
+    return (int)(sizeof(k_builtins) / sizeof(k_builtins[0]));
+}
+
+const char *eq_builtin_name(int idx)
+{
+    if (idx < 0 || idx >= eq_builtin_count()) return "";
+    return k_builtins[idx].name;
+}
+
+bool eq_builtin_get(int idx, eq_preset_t *out)
+{
+    if (idx < 0 || idx >= eq_builtin_count() || out == NULL) return false;
+    eq_init_flat_preset(out);
+    out->preamp = k_builtins[idx].preamp;
+    for (int i = 0; i < EQ_MAX_BANDS; i++) {
+        out->bands[i].gain_db = k_builtins[idx].gains[i];
+    }
+    return true;
 }
 
 void eq_notify_sample_rate(uint32_t fs)
@@ -381,6 +468,7 @@ void eq_notify_sample_rate(uint32_t fs)
         eq_runtime_build(&cand, &s_preset, fs);
     }
     cand.ver = s_rt.ver + 1;
+    cand.coeff_ver = s_rt.coeff_ver + 1;
     s_rt = cand;
     s_fs = fs;
     taskEXIT_CRITICAL(&s_mux);
@@ -408,11 +496,20 @@ void eq_reset_state(void)
 void eq_snapshot(eq_runtime_t *out)
 {
     taskENTER_CRITICAL(&s_mux);
-    /* 版本一致 → 什么都不做：consumer 的状态（滤波器记忆）在块间延续，
-       每块只多一次 4B 比较，零拷贝；
-       版本落后（参数/系数/清状态请求）→ 整体重载模板：新参数/系数 + 状态清零 */
-    if (out->ver != s_rt.ver) {
+    if (out->ver != s_rt.ver || out->band_count != s_rt.band_count) {
         *out = s_rt;
+    } else if (out->coeff_ver != s_rt.coeff_ver) {
+        out->preamp = s_rt.preamp;
+        out->coeff_ver = s_rt.coeff_ver;
+        for (int ch = 0; ch < 2; ch++) {
+            for (int i = 0; i < out->band_count; i++) {
+                out->bands[ch][i].b0 = s_rt.bands[ch][i].b0;
+                out->bands[ch][i].b1 = s_rt.bands[ch][i].b1;
+                out->bands[ch][i].b2 = s_rt.bands[ch][i].b2;
+                out->bands[ch][i].a1 = s_rt.bands[ch][i].a1;
+                out->bands[ch][i].a2 = s_rt.bands[ch][i].a2;
+            }
+        }
     }
     taskEXIT_CRITICAL(&s_mux);
 }

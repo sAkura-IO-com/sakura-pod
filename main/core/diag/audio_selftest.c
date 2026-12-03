@@ -252,8 +252,16 @@ static void run_feature_verification(void)
             eq_notify_sample_rate(96000);
             eq_runtime_t rt = {0};
             eq_snapshot(&rt);
-            float out = eq_process_sample(&rt, 0, 0.5f);
-            ok = (rt.band_count == 10 && isfinite(out));
+            float out1 = eq_process_sample(&rt, 0, 0.5f);
+            float saved_x1 = rt.bands[0][0].x1;
+            preset.bands[0].gain_db = 6.0f;
+            eq_apply_live(&preset);
+            eq_snapshot(&rt);
+            bool live_kept = (rt.bands[0][0].x1 == saved_x1 && fabsf(saved_x1 - 0.5f * preset.preamp) < 1e-5f);
+            float out2 = eq_process_sample(&rt, 0, 0.25f);
+            eq_preset_t bi = {0};
+            bool bi_ok = (eq_builtin_count() >= 7 && eq_builtin_get(1, &bi) && bi.band_count == 10);
+            ok = (rt.band_count == 10 && isfinite(out1) && isfinite(out2) && live_kept && bi_ok);
             eq_apply(NULL);
         }
         remove(eqp);

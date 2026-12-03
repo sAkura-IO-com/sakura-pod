@@ -1696,6 +1696,338 @@ static void eq_row_refresh(void)
     }
 }
 
+static struct {
+    eq_preset_t preset;
+    bool saved;
+    lv_obj_t *bars[EQ_MAX_BANDS];
+    lv_obj_t *band_sliders[EQ_MAX_BANDS];
+    lv_obj_t *band_vals[EQ_MAX_BANDS];
+    lv_obj_t *preamp_slider;
+    lv_obj_t *preamp_val;
+} s_eq_edit;
+
+static const char *eq_band_label(int idx)
+{
+    static const char *const k_labels[EQ_MAX_BANDS] = {
+        "31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz",
+        "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"
+    };
+    return (idx >= 0 && idx < EQ_MAX_BANDS) ? k_labels[idx] : "";
+}
+
+static void eq_editor_sync_bar(int idx)
+{
+    if (idx < 0 || idx >= EQ_MAX_BANDS || s_eq_edit.bars[idx] == NULL) return;
+    float db = s_eq_edit.preset.bands[idx].gain_db;
+    int32_t h = (int32_t)lroundf(((db + 15.0f) / 30.0f) * 52.0f) + 4;
+    if (h < 4) h = 4;
+    if (h > 56) h = 56;
+    lv_obj_set_height(s_eq_edit.bars[idx], h);
+    lv_obj_set_style_bg_color(s_eq_edit.bars[idx],
+                              fabsf(db) > 0.1f ? lv_color_hex(UI_COLOR_ACCENT)
+                                               : lv_color_hex(0x444444),
+                              0);
+}
+
+static void eq_editor_sync_all_ui(void)
+{
+    if (s_eq_edit.preamp_val != NULL) {
+        int pct = (int)lroundf(s_eq_edit.preset.preamp * 100.0f);
+        lv_label_set_text_fmt(s_eq_edit.preamp_val, "%d%%", pct);
+    }
+    if (s_eq_edit.preamp_slider != NULL) {
+        int v = (int)lroundf(s_eq_edit.preset.preamp * 20.0f);
+        lv_slider_set_value(s_eq_edit.preamp_slider, v, LV_ANIM_OFF);
+    }
+    for (int i = 0; i < EQ_MAX_BANDS; i++) {
+        float db = s_eq_edit.preset.bands[i].gain_db;
+        int v = (int)lroundf(db * 2.0f);
+        if (s_eq_edit.band_vals[i] != NULL) {
+            int tenths = (int)lroundf(db * 10.0f);
+            int whole = tenths / 10;
+            int frac = abs(tenths % 10);
+            if (tenths > 0) {
+                lv_label_set_text_fmt(s_eq_edit.band_vals[i], "+%d.%d dB", whole, frac);
+            } else if (tenths < 0 && whole == 0) {
+                lv_label_set_text_fmt(s_eq_edit.band_vals[i], "-0.%d dB", frac);
+            } else {
+                lv_label_set_text_fmt(s_eq_edit.band_vals[i], "%d.%d dB", whole, frac);
+            }
+        }
+        if (s_eq_edit.band_sliders[i] != NULL) {
+            lv_slider_set_value(s_eq_edit.band_sliders[i], v, LV_ANIM_OFF);
+        }
+        eq_editor_sync_bar(i);
+    }
+}
+
+static void eq_preamp_slider_cb(lv_event_t *e)
+{
+    int32_t v = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    s_eq_edit.preset.preamp = (float)v * 0.05f;
+    if (s_eq_edit.preamp_val != NULL) {
+        lv_label_set_text_fmt(s_eq_edit.preamp_val, "%d%%", (int)(v * 5));
+    }
+    pod_audio_preview_eq(&s_eq_edit.preset);
+}
+
+static void eq_band_slider_cb(lv_event_t *e)
+{
+    lv_obj_t *sl = (lv_obj_t *)lv_event_get_target(e);
+    int idx = (int)(intptr_t)lv_obj_get_user_data(sl);
+    if (idx < 0 || idx >= EQ_MAX_BANDS) return;
+    int32_t v = lv_slider_get_value(sl);
+    float db = (float)v * 0.5f;
+    s_eq_edit.preset.bands[idx].gain_db = db;
+    if (s_eq_edit.band_vals[idx] != NULL) {
+        int tenths = (int)(v * 5);
+        int whole = tenths / 10;
+        int frac = abs(tenths % 10);
+        if (tenths > 0) {
+            lv_label_set_text_fmt(s_eq_edit.band_vals[idx], "+%d.%d dB", whole, frac);
+        } else if (tenths < 0 && whole == 0) {
+            lv_label_set_text_fmt(s_eq_edit.band_vals[idx], "-0.%d dB", frac);
+        } else {
+            lv_label_set_text_fmt(s_eq_edit.band_vals[idx], "%d.%d dB", whole, frac);
+        }
+    }
+    eq_editor_sync_bar(idx);
+    pod_audio_preview_eq(&s_eq_edit.preset);
+}
+
+static void eq_save_slot_cb(lv_event_t *e)
+{
+    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
+    int slot = (int)(intptr_t)lv_obj_get_user_data(row);
+    pod_audio_save_custom_eq(slot, &s_eq_edit.preset);
+    s_eq_edit.saved = true;
+    eq_row_refresh();
+    ui_toast_show("EQ 已保存");
+    ui_page_close();
+    ui_page_close();
+    ui_page_close();
+}
+
+static void eq_save_page_build(ui_page_t *page, void *arg)
+{
+    (void)arg;
+    lv_obj_t *parent = ui_page_content(page);
+    lv_obj_t *list = lv_obj_create(parent);
+    lv_obj_set_size(list, UI_SCREEN_W, UI_SCREEN_H - UI_HEADER_H);
+    lv_obj_set_pos(list, 0, 0);
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_style_radius(list, 0, 0);
+    lv_obj_set_style_pad_left(list, UI_PAGE_PAD_X, 0);
+    lv_obj_set_style_pad_right(list, UI_PAGE_PAD_X, 0);
+    lv_obj_set_style_pad_top(list, 4, 0);
+    lv_obj_set_style_pad_row(list, UI_ROW_GAP, 0);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+
+    ui_section_label(list, "选择保存位置");
+    int count = pod_audio_custom_eq_count();
+    for (int i = 0; i < count; i++) {
+        char title[24];
+        snprintf(title, sizeof(title), "自定义 %d", i + 1);
+        bool has = pod_audio_get_custom_eq(i, NULL);
+        lv_obj_t *r = ui_config_row(list, title, has ? "覆盖" : "空", eq_save_slot_cb);
+        lv_obj_set_user_data(r, (void *)(intptr_t)i);
+    }
+}
+
+static const ui_page_desc_t s_eq_save_page_desc = {
+    .id = "eq_save",
+    .title = "保存 EQ",
+    .build = eq_save_page_build,
+};
+
+static void eq_reset_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    eq_init_flat_preset(&s_eq_edit.preset);
+    eq_editor_sync_all_ui();
+    pod_audio_preview_eq(&s_eq_edit.preset);
+    ui_toast_show("已重置为平坦");
+}
+
+static void eq_save_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_page_open(&s_eq_save_page_desc, NULL);
+}
+
+static void eq_editor_page_build(ui_page_t *page, void *arg)
+{
+    (void)arg;
+    memset(&s_eq_edit, 0, sizeof(s_eq_edit));
+    pod_audio_get_eq_preset(&s_eq_edit.preset);
+    pod_audio_preview_eq(&s_eq_edit.preset);
+
+    lv_obj_t *parent = ui_page_content(page);
+    const int32_t content_w = UI_SCREEN_W - 2 * UI_PAGE_PAD_X;
+    const int32_t body_h = UI_SCREEN_H - UI_HEADER_H;
+
+    /* 顶部 10 段频响预览条 */
+    lv_obj_t *viz = lv_obj_create(parent);
+    lv_obj_set_size(viz, content_w, 72);
+    lv_obj_set_pos(viz, UI_PAGE_PAD_X, 4);
+    lv_obj_set_style_bg_color(viz, lv_color_hex(UI_COLOR_SURFACE), 0);
+    lv_obj_set_style_bg_opa(viz, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(viz, 0, 0);
+    lv_obj_set_style_radius(viz, 20, 0);
+    lv_obj_set_style_pad_all(viz, 8, 0);
+    lv_obj_remove_flag(viz, LV_OBJ_FLAG_SCROLLABLE);
+
+    for (int i = 0; i < EQ_MAX_BANDS; i++) {
+        lv_obj_t *bar = lv_obj_create(viz);
+        lv_obj_set_size(bar, 24, 28);
+        lv_obj_align(bar, LV_ALIGN_BOTTOM_LEFT, 12 + i * 39, 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bar, 0, 0);
+        lv_obj_set_style_radius(bar, 6, 0);
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        s_eq_edit.bars[i] = bar;
+    }
+
+    /* 中部可滚动滑杆列表 */
+    const int32_t list_y = 82;
+    const int32_t bar_h = 76;
+    lv_obj_t *list = lv_obj_create(parent);
+    lv_obj_set_size(list, UI_SCREEN_W, body_h - list_y - bar_h);
+    lv_obj_set_pos(list, 0, list_y);
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_style_radius(list, 0, 0);
+    lv_obj_set_style_pad_left(list, UI_PAGE_PAD_X, 0);
+    lv_obj_set_style_pad_right(list, UI_PAGE_PAD_X, 0);
+    lv_obj_set_style_pad_top(list, 4, 0);
+    lv_obj_set_style_pad_bottom(list, 8, 0);
+    lv_obj_set_style_pad_row(list, 10, 0);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_bg_color(list, lv_color_hex(0x333333), LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(list, 2, LV_PART_SCROLLBAR);
+    lv_obj_set_style_width(list, 4, LV_PART_SCROLLBAR);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+
+    /* Preamp 行 */
+    {
+        lv_obj_t *card = lv_obj_create(list);
+        lv_obj_set_size(card, content_w, 108);
+        lv_obj_add_style(card, ui_style_card(), 0);
+        lv_obj_set_style_pad_all(card, 12, 0);
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *lbl = lv_label_create(card);
+        lv_label_set_text(lbl, "前级增益");
+        lv_obj_set_style_text_font(lbl, ui_font_body(), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COLOR_TEXT), 0);
+        lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 4, 0);
+
+        s_eq_edit.preamp_val = lv_label_create(card);
+        lv_obj_set_style_text_font(s_eq_edit.preamp_val, ui_font_body(), 0);
+        lv_obj_set_style_text_color(s_eq_edit.preamp_val, lv_color_hex(UI_COLOR_ACCENT), 0);
+        lv_obj_align(s_eq_edit.preamp_val, LV_ALIGN_TOP_RIGHT, -4, 0);
+
+        s_eq_edit.preamp_slider = ui_slider(card, content_w - 24, 0, 20,
+                                            (int32_t)lroundf(s_eq_edit.preset.preamp * 20.0f),
+                                            eq_preamp_slider_cb);
+        lv_obj_align(s_eq_edit.preamp_slider, LV_ALIGN_BOTTOM_MID, 0, 0);
+    }
+
+    /* 10 段频段滑杆 */
+    for (int i = 0; i < EQ_MAX_BANDS; i++) {
+        lv_obj_t *card = lv_obj_create(list);
+        lv_obj_set_size(card, content_w, 108);
+        lv_obj_add_style(card, ui_style_card(), 0);
+        lv_obj_set_style_pad_all(card, 12, 0);
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *lbl = lv_label_create(card);
+        lv_label_set_text(lbl, eq_band_label(i));
+        lv_obj_set_style_text_font(lbl, ui_font_body(), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(UI_COLOR_TEXT), 0);
+        lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 4, 0);
+
+        s_eq_edit.band_vals[i] = lv_label_create(card);
+        lv_obj_set_style_text_font(s_eq_edit.band_vals[i], ui_font_body(), 0);
+        lv_obj_set_style_text_color(s_eq_edit.band_vals[i], lv_color_hex(UI_COLOR_ACCENT), 0);
+        lv_obj_align(s_eq_edit.band_vals[i], LV_ALIGN_TOP_RIGHT, -4, 0);
+
+        s_eq_edit.band_sliders[i] = ui_slider(card, content_w - 24, -30, 30,
+                                              (int32_t)lroundf(s_eq_edit.preset.bands[i].gain_db * 2.0f),
+                                              eq_band_slider_cb);
+        lv_obj_set_user_data(s_eq_edit.band_sliders[i], (void *)(intptr_t)i);
+        lv_obj_align(s_eq_edit.band_sliders[i], LV_ALIGN_BOTTOM_MID, 0, 0);
+    }
+
+    eq_editor_sync_all_ui();
+
+    /* 底部操作栏：重置 + 保存 */
+    lv_obj_t *bot = lv_obj_create(parent);
+    lv_obj_set_size(bot, UI_SCREEN_W, bar_h);
+    lv_obj_set_pos(bot, 0, body_h - bar_h);
+    lv_obj_set_style_bg_opa(bot, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(bot, 0, 0);
+    lv_obj_set_style_pad_all(bot, 0, 0);
+    lv_obj_remove_flag(bot, LV_OBJ_FLAG_SCROLLABLE);
+
+    const int32_t btn_w = (content_w - 12) / 2;
+    lv_obj_t *reset_btn = ui_button(bot, "重置", btn_w, 60, eq_reset_btn_cb);
+    lv_obj_set_pos(reset_btn, UI_PAGE_PAD_X, 8);
+    lv_obj_set_style_bg_color(reset_btn, lv_color_hex(UI_COLOR_SURFACE_2), 0);
+
+    lv_obj_t *save_btn = ui_button(bot, "保存", btn_w, 60, eq_save_btn_cb);
+    lv_obj_set_pos(save_btn, UI_PAGE_PAD_X + btn_w + 12, 8);
+}
+
+static void eq_editor_on_destroy(void *arg)
+{
+    (void)arg;
+    if (!s_eq_edit.saved) {
+        pod_audio_restore_saved_eq();
+    }
+    memset(&s_eq_edit, 0, sizeof(s_eq_edit));
+}
+
+static const ui_page_desc_t s_eq_editor_page_desc = {
+    .id = "eq_editor",
+    .title = "自定义调音",
+    .build = eq_editor_page_build,
+    .on_destroy = eq_editor_on_destroy,
+};
+
+static void eq_open_editor_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_page_open(&s_eq_editor_page_desc, NULL);
+}
+
+static void eq_custom_item_cb(lv_event_t *e)
+{
+    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
+    int slot = (int)(intptr_t)lv_obj_get_user_data(row);
+    if (pod_audio_get_custom_eq(slot, NULL)) {
+        pod_audio_apply_custom_eq(slot);
+        eq_row_refresh();
+        ui_toast_show("EQ 已应用");
+        ui_page_close();
+    } else {
+        ui_page_open(&s_eq_editor_page_desc, NULL);
+    }
+}
+
+static void eq_builtin_item_cb(lv_event_t *e)
+{
+    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
+    int idx = (int)(intptr_t)lv_obj_get_user_data(row);
+    pod_audio_apply_builtin_eq(idx);
+    eq_row_refresh();
+    ui_toast_show("EQ 已应用");
+    ui_page_close();
+}
+
 static void eq_item_cb(lv_event_t *e)
 {
     lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
@@ -1723,9 +2055,13 @@ static void eq_page_build(ui_page_t *page, void *arg)
     lv_obj_set_style_pad_left(list, UI_PAGE_PAD_X, 0);
     lv_obj_set_style_pad_right(list, UI_PAGE_PAD_X, 0);
     lv_obj_set_style_pad_top(list, 4, 0);
+    lv_obj_set_style_pad_bottom(list, 16, 0);
     lv_obj_set_style_pad_row(list, UI_ROW_GAP, 0);
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+
+    ui_menu_row(list, LV_SYMBOL_EDIT, 0x3B82F6, 0x06D4E0, "自定义调音",
+                eq_open_editor_cb);
 
     char cur[64] = "";
     bool has_cur = pod_audio_get_eq_name(cur, sizeof(cur));
@@ -1733,15 +2069,36 @@ static void eq_page_build(ui_page_t *page, void *arg)
     lv_obj_t *off_row = ui_config_row(list, "关闭", has_cur ? "" : "当前", eq_item_cb);
     lv_obj_set_user_data(off_row, NULL);
 
+    ui_section_label(list, "我的预设");
+    int c_count = pod_audio_custom_eq_count();
+    for (int i = 0; i < c_count; i++) {
+        char title[24];
+        snprintf(title, sizeof(title), "自定义 %d", i + 1);
+        bool has = pod_audio_get_custom_eq(i, NULL);
+        bool active = has_cur && strcmp(cur, title) == 0;
+        const char *val = active ? "当前" : (has ? "已保存" : "空");
+        lv_obj_t *r = ui_config_row(list, title, val, eq_custom_item_cb);
+        lv_obj_set_user_data(r, (void *)(intptr_t)i);
+    }
+
+    ui_section_label(list, "内置预设");
+    int b_count = pod_audio_builtin_eq_count();
+    for (int i = 0; i < b_count; i++) {
+        const char *bname = pod_audio_builtin_eq_name(i);
+        bool active = has_cur && strcmp(cur, bname) == 0;
+        lv_obj_t *r = ui_config_row(list, bname, active ? "当前" : "", eq_builtin_item_cb);
+        lv_obj_set_user_data(r, (void *)(intptr_t)i);
+    }
+
     static char s_eq_names[24][64];
     int count = pod_audio_scan_eq(s_eq_names, 24);
-    for (int i = 0; i < count; i++) {
-        bool active = has_cur && strcmp(cur, s_eq_names[i]) == 0;
-        lv_obj_t *r = ui_config_row(list, s_eq_names[i], active ? "当前" : "", eq_item_cb);
-        lv_obj_set_user_data(r, s_eq_names[i]);
-    }
-    if (count == 0) {
-        ui_section_label(list, "将 .eq 文件放到 /sdcard/.musicfx");
+    if (count > 0) {
+        ui_section_label(list, "SD 卡预设");
+        for (int i = 0; i < count; i++) {
+            bool active = has_cur && strcmp(cur, s_eq_names[i]) == 0;
+            lv_obj_t *r = ui_config_row(list, s_eq_names[i], active ? "当前" : "", eq_item_cb);
+            lv_obj_set_user_data(r, s_eq_names[i]);
+        }
     }
 }
 

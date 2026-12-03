@@ -219,6 +219,11 @@ void config_store_set_volume_unlock(bool unlock);
 bool config_store_get_eq(char *name_out, size_t name_size, eq_preset_t *preset_out);
 void config_store_set_eq(const char *name, const eq_preset_t *preset);
 
+/** 机内自定义 EQ 槽位（0..2） */
+#define CONFIG_STORE_EQ_CUSTOM_SLOTS 3
+bool config_store_get_custom_eq(int slot, eq_preset_t *preset_out);
+void config_store_set_custom_eq(int slot, const eq_preset_t *preset);
+
 /** @brief 设置时间显示制式并持久化（true=24h，false=12h；状态栏/下拉栏立即刷新） */
 void config_store_set_time_24h(bool on);
 
