@@ -146,6 +146,12 @@ menu "SakuraPod 应用配置"
             开机 8 秒后自动执行：固定 80MHz 息屏 → 启动盲操任务 →
             亮屏恢复 320MHz。用于无人值守验证电源服务，正式固件关闭。
 
+    config POD_NOVEL_SELFTEST
+        bool "开机自测：小说书源分片搜索 + SD 缓存 + UI 页面（调试用）"
+        default n
+        help
+            开机联网后自动测试 legado 书源分片搜索、SD 卡缓存/预缓存及小说页面切换。
+
     choice DISPLAY_QSPI_CLK
         prompt "AMOLED QSPI 时钟（帧率/撕裂 与 黑线取舍）"
         default DISPLAY_QSPI_60M

@@ -26,6 +26,8 @@ ui_vlist_t *ui_vlist_create(lv_obj_t *parent, int32_t w, int32_t h,
                             ui_vlist_click_cb_t click, void *ctx);
 
 void ui_vlist_set_count(ui_vlist_t *v, uint32_t count);
+/* 更新条目数量但尽量保留当前滚动位置（适用于流式搜索增量结果） */
+void ui_vlist_update_count(ui_vlist_t *v, uint32_t count);
 void ui_vlist_refresh(ui_vlist_t *v);
 void ui_vlist_scroll_to(ui_vlist_t *v, uint32_t index, bool anim);
 
@@ -42,6 +44,9 @@ void ui_vlist_row_set_highlight(lv_obj_t *row, bool on);
 /* 设置所有行的文本字体（例如动态内容字体 ui_font_content()）。
  * 传 NULL 恢复默认的 body/caption 字体。 */
 void ui_vlist_set_text_font(ui_vlist_t *v, const lv_font_t *font);
+
+/* 设置行间距（每行显示高度 = row_h - gap，默认 0） */
+void ui_vlist_set_row_gap(ui_vlist_t *v, int32_t gap);
 
 /* 供索引栏/圆环/定位胶囊使用 */
 int32_t ui_vlist_row_height(const ui_vlist_t *v);

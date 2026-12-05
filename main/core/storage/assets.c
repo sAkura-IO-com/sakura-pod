@@ -25,6 +25,38 @@ static size_t s_font_size = 0;
 static esp_partition_mmap_handle_t s_map_handle = 0;
 static bool s_inited = false;
 
+static uint32_t rd_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* 解析 FPK1 字体包总长度；非 FPK1 格式返回 0。 */
+static uint32_t fpk_length(const uint8_t *p, size_t avail)
+{
+    if (avail < 8 || p[0] != 'F' || p[1] != 'P' || p[2] != 'K' || p[3] != '1') {
+        return 0;
+    }
+    const uint32_t cnt = rd_le32(p + 4);
+    if (cnt == 0 || cnt > 32) {
+        return 0;
+    }
+    const size_t hdr_size = 8 + (size_t)cnt * 12;
+    if (avail < hdr_size) {
+        return 0;
+    }
+    uint64_t end = hdr_size;
+    for (uint32_t i = 0; i < cnt; i++) {
+        const uint8_t *rec = p + 8 + (size_t)i * 12;
+        const uint64_t off = rd_le32(rec + 4);
+        const uint64_t len = rd_le32(rec + 8);
+        if (off + len > end) {
+            end = off + len;
+        }
+    }
+    return (end > hdr_size && end <= UINT32_MAX) ? (uint32_t)end : 0;
+}
+
 static uint32_t rd_be32(const uint8_t *p)
 {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -71,6 +103,34 @@ const void *assets_font_get(size_t *out_size)
     return s_font;
 }
 
+const void *assets_binfont_get(uint32_t size_px, size_t *out_size)
+{
+    if (s_font == NULL || s_font_size < 8) {
+        return NULL;
+    }
+    if (s_font[0] != 'F' || s_font[1] != 'P' || s_font[2] != 'K' ||
+        s_font[3] != '1') {
+        return NULL;
+    }
+    const uint32_t cnt = rd_le32(s_font + 4);
+    if (cnt == 0 || cnt > 32 || s_font_size < 8 + (size_t)cnt * 12) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < cnt; i++) {
+        const uint8_t *rec = s_font + 8 + (size_t)i * 12;
+        const uint32_t px = rd_le32(rec);
+        const uint32_t off = rd_le32(rec + 4);
+        const uint32_t len = rd_le32(rec + 8);
+        if (px == size_px && (uint64_t)off + len <= s_font_size) {
+            if (out_size != NULL) {
+                *out_size = len;
+            }
+            return s_font + off;
+        }
+    }
+    return NULL;
+}
+
 esp_err_t assets_init(void)
 {
     if (s_inited) {
@@ -90,11 +150,14 @@ esp_err_t assets_init(void)
                                        ESP_PARTITION_MMAP_DATA, &ptr,
                                        &s_map_handle);
     if (err == ESP_OK) {
-        const uint32_t len = sfnt_length((const uint8_t *)ptr, part->size);
+        uint32_t len = fpk_length((const uint8_t *)ptr, part->size);
+        if (len == 0) {
+            len = sfnt_length((const uint8_t *)ptr, part->size);
+        }
         if (len >= 1024 && len <= part->size) {
             s_font = (const uint8_t *)ptr;
             s_font_size = len;
-            ESP_LOGI(TAG, "font mmap ok: %u B @%p", (unsigned)len, ptr);
+            ESP_LOGI(TAG, "assets mmap ok: %u B @%p", (unsigned)len, ptr);
             return ESP_OK;
         }
         ESP_LOGW(TAG, "assets 分区内容不是有效字体（mmap）");
@@ -112,7 +175,10 @@ esp_err_t assets_init(void)
         ESP_LOGE(TAG, "读取字体头失败: %s", esp_err_to_name(err));
         return err;
     }
-    const uint32_t len = sfnt_length(hdr, hdr_len);
+    uint32_t len = fpk_length(hdr, hdr_len);
+    if (len == 0) {
+        len = sfnt_length(hdr, hdr_len);
+    }
     if (len < 1024 || len > part->size) {
         ESP_LOGW(TAG, "assets 分区内容不是有效字体（read）");
         return ESP_ERR_INVALID_SIZE;

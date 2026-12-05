@@ -27,17 +27,23 @@ lv_font_t *ui_font_row_title(void);
 lv_font_t *ui_font_body(void);      /* 24px：正文/列表/设置项 */
 lv_font_t *ui_font_caption(void);   /* 20px：次要信息（最小字号） */
 
-/* 动态内容字体（歌曲名/小说等）：assets 分区 Noto CJK 的 TinyTTF。
- * ⚠ 只给确实可能缺字的动态文本用；不要设置成系统字体的全局 fallback，
- *   否则 LV_SYMBOL 图标也会走运行时栅格化，帧率会明显下降。
- * assets 不可用时返回 NULL。 */
+/* 动态内容字体（歌曲名/小说等）：assets 分区预烘焙位图字体，无 TinyTTF。
+ * 缺字回退同字号 Montserrat（保留 LV_SYMBOL_* 图标）。 */
 lv_font_t *ui_font_content(void);
 
-/* 32px 动态内容标题（TinyTTF，缺字回退 Montserrat 32）：音乐首页歌名 */
+/* 32px 动态内容标题：音乐首页歌名 */
 lv_font_t *ui_font_content_title(void);
 
-/* 20px 动态内容小字（作者/次要信息，TinyTTF 缺字回退） */
+/* 20px 动态内容小字（作者/次要信息） */
 lv_font_t *ui_font_content_small(void);
+
+/* 小说专用语义字号（均使用 assets 分区大范围 2bpp 烘焙位图字体）：
+ * 14px 标签/进度、16px 简介、18px 章节标题、20px 列表书名/详情正文、24px 阅读正文 */
+lv_font_t *ui_font_novel_tag(void);
+lv_font_t *ui_font_novel_sub(void);
+lv_font_t *ui_font_novel_chapter(void);
+lv_font_t *ui_font_novel_title(void);
+lv_font_t *ui_font_novel_body(void);
 
 #ifdef __cplusplus
 }

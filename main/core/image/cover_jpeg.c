@@ -7,8 +7,24 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "jpeg_decoder.h"          /* 软件解码（espressif/esp_jpeg，tjpgd） */
 #include "sdkconfig.h"
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STBI_MALLOC(sz)       heap_caps_malloc((sz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define STBI_REALLOC(p, sz)   heap_caps_realloc((p), (sz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define STBI_FREE(p)          heap_caps_free(p)
+#include "../../managed_components/lvgl__lvgl/src/libs/gltf/stb_image/stb_image.h"
+#pragma GCC diagnostic pop
 
 /* 硬件 JPEG 解码器（ESP32-S31 内置 codec，esp_driver_jpeg）… */
 #if CONFIG_UI_COVER_HW_JPEG && SOC_JPEG_DECODE_SUPPORTED
@@ -19,6 +35,34 @@
 #endif
 
 static const char *TAG = "cover_jpeg";
+static SemaphoreHandle_t s_decode_lock = NULL;
+static portMUX_TYPE s_decode_lock_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void cover_decode_lock(void)
+{
+    if (s_decode_lock == NULL) {
+        SemaphoreHandle_t m = xSemaphoreCreateMutex();
+        portENTER_CRITICAL(&s_decode_lock_mux);
+        if (s_decode_lock == NULL) {
+            s_decode_lock = m;
+            m = NULL;
+        }
+        portEXIT_CRITICAL(&s_decode_lock_mux);
+        if (m != NULL) {
+            vSemaphoreDelete(m);
+        }
+    }
+    if (s_decode_lock != NULL) {
+        xSemaphoreTake(s_decode_lock, portMAX_DELAY);
+    }
+}
+
+static void cover_decode_unlock(void)
+{
+    if (s_decode_lock != NULL) {
+        xSemaphoreGive(s_decode_lock);
+    }
+}
 
 /* 像素缓冲分配：优先 PSRAM（8MB 充足，避免挤占内部 RAM），内部 RAM 兜底 */
 #define COVER_PIXEL_ALIGN  64
@@ -369,6 +413,32 @@ static esp_err_t cover_decode_hw(const uint8_t *jpeg, uint32_t len,
 /* 对外接口                                                            */
 /* ------------------------------------------------------------------ */
 
+static esp_err_t cover_decode_stbi(const uint8_t *jpeg, uint32_t len, lv_image_dsc_t *out)
+{
+    int w = 0, h = 0, comp = 0;
+    uint8_t *rgb = stbi_load_from_memory(jpeg, (int)len, &w, &h, &comp, 3);
+    if (rgb == NULL || w <= 0 || h <= 0) {
+        if (rgb) stbi_image_free(rgb);
+        return ESP_FAIL;
+    }
+    const size_t px_cnt = (size_t)w * (size_t)h;
+    uint8_t *buf = cover_alloc(px_cnt * 2);
+    if (buf == NULL) {
+        stbi_image_free(rgb);
+        return ESP_ERR_NO_MEM;
+    }
+    uint16_t *dst = (uint16_t *)buf;
+    for (size_t i = 0; i < px_cnt; i++) {
+        uint8_t r = rgb[i * 3 + 0];
+        uint8_t g = rgb[i * 3 + 1];
+        uint8_t b = rgb[i * 3 + 2];
+        dst[i] = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+    }
+    stbi_image_free(rgb);
+    cover_fill_image(out, buf, (uint32_t)w, (uint32_t)h);
+    return ESP_OK;
+}
+
 esp_err_t cover_jpeg_decode(const uint8_t *jpeg, uint32_t len, lv_image_dsc_t *out)
 {
     if (jpeg == NULL || len == 0 || out == NULL) {
@@ -380,6 +450,7 @@ esp_err_t cover_jpeg_decode(const uint8_t *jpeg, uint32_t len, lv_image_dsc_t *o
     esp_err_t r = ESP_ERR_NOT_SUPPORTED;
     const char *how = "sw";
 
+    cover_decode_lock();
 #if COVER_JPEG_HW_ENABLED
     /* 硬件优先；任何失败都退回软件解码（封面不能因为硬件路径出问题而消失） */
     r = cover_decode_hw(jpeg, len, out);
@@ -392,6 +463,14 @@ esp_err_t cover_jpeg_decode(const uint8_t *jpeg, uint32_t len, lv_image_dsc_t *o
 #else
     r = cover_decode_sw(jpeg, len, out);
 #endif
+    if (r != ESP_OK) {
+        memset(out, 0, sizeof(*out));
+        r = cover_decode_stbi(jpeg, len, out);
+        if (r == ESP_OK) {
+            how = "stbi";
+        }
+    }
+    cover_decode_unlock();
 
     if (r == ESP_OK) {
         int32_t ms = (int32_t)((esp_timer_get_time() - t0) / 1000);
@@ -412,7 +491,7 @@ void cover_jpeg_free(lv_image_dsc_t *img)
         return;
     }
     if (img->data != NULL) {
-        free((void *)img->data);
+        heap_caps_free((void *)img->data);
     }
     memset(img, 0, sizeof(*img));
 }

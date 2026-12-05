@@ -26,9 +26,10 @@ LV_FONT_DECLARE(font_ui_20);
 LV_FONT_DECLARE(font_ui_content_24);
 LV_FONT_DECLARE(font_ui_content_20);
 
-static lv_font_t *s_content_ttf;
-static lv_font_t *s_content_ttf_32;
-static lv_font_t *s_content_ttf_20;
+static lv_font_t *s_bin_14;
+static lv_font_t *s_bin_16;
+static lv_font_t *s_bin_20;
+static lv_font_t *s_bin_24;
 static lv_font_t s_content_baked;
 static lv_font_t s_content_baked_20;
 static bool s_has_baked;
@@ -47,6 +48,20 @@ void ui_font_init(void)
     ESP_LOGI(TAG, "bitmap fonts ready: 160/32/24/20px + content 24/20px");
 }
 
+static lv_font_t *load_bin_font(uint32_t size_px, const lv_font_t *fallback)
+{
+    size_t len = 0;
+    const void *data = assets_binfont_get(size_px, &len);
+    if (data == NULL || len == 0) {
+        return NULL;
+    }
+    lv_font_t *f = lv_binfont_create_from_buffer((void *)data, (uint32_t)len);
+    if (f != NULL && fallback != NULL) {
+        f->fallback = (lv_font_t *)fallback;
+    }
+    return f;
+}
+
 void ui_font_init_fallback(void)
 {
     if (s_fallback_inited) {
@@ -54,46 +69,24 @@ void ui_font_init_fallback(void)
     }
     s_fallback_inited = true;
     if (assets_init() != ESP_OK) {
-        ESP_LOGW(TAG, "assets partition unavailable, rare-glyph fallback off");
+        ESP_LOGW(TAG, "assets partition unavailable, baked novel fonts off");
     } else {
-        size_t len = 0;
-        const void *data = assets_font_get(&len);
-        if (data != NULL && len > 0) {
-            /* 只作为烘焙内容字体的缺字回退：常见歌名字符走位图，生僻字才走
-               TinyTTF，避免整页运行时栅格化拖慢滚动。 */
-            s_content_ttf = lv_tiny_ttf_create_data_ex(
-                data, len, 24, LV_FONT_KERNING_NONE, 256);
-            if (s_content_ttf != NULL) {
-                s_content_ttf->fallback = (lv_font_t *)&lv_font_montserrat_24;
-                s_content_ttf_32 = lv_tiny_ttf_create_data_ex(
-                    data, len, 32, LV_FONT_KERNING_NONE, 256);
-                if (s_content_ttf_32 != NULL) {
-                    s_content_ttf_32->fallback =
-                        (lv_font_t *)&lv_font_montserrat_32;
-                }
-                s_content_ttf_20 = lv_tiny_ttf_create_data_ex(
-                    data, len, 20, LV_FONT_KERNING_NONE, 256);
-                if (s_content_ttf_20 != NULL) {
-                    s_content_ttf_20->fallback =
-                        (lv_font_t *)&lv_font_montserrat_20;
-                }
-                ESP_LOGI(TAG, "rare-glyph fallback ready (TinyTTF %u B)",
-                         (unsigned)len);
-            } else {
-                ESP_LOGW(TAG, "TinyTTF create failed (assets %u B)",
-                         (unsigned)len);
-            }
-        }
+        /* 只加载 14/16/20/24px（约 3.4MB），省去 18/32px 释放 ~3.7MB PSRAM */
+        s_bin_14 = load_bin_font(14, &lv_font_montserrat_14);
+        s_bin_16 = load_bin_font(16, &lv_font_montserrat_16);
+        s_bin_20 = load_bin_font(20, &lv_font_montserrat_20);
+        s_bin_24 = load_bin_font(24, &lv_font_montserrat_24);
+        ESP_LOGI(TAG, "baked binfonts loaded: 14=%d 16=%d 20=%d 24=%d",
+                 s_bin_14 != NULL, s_bin_16 != NULL,
+                 s_bin_20 != NULL, s_bin_24 != NULL);
     }
 
-    s_content_baked.fallback = (s_content_ttf != NULL)
-                                   ? s_content_ttf
+    s_content_baked.fallback = (s_bin_24 != NULL)
+                                   ? s_bin_24
                                    : (lv_font_t *)&lv_font_montserrat_24;
-    s_content_baked_20.fallback = (s_content_ttf_20 != NULL)
-                                      ? s_content_ttf_20
+    s_content_baked_20.fallback = (s_bin_20 != NULL)
+                                      ? s_bin_20
                                       : (lv_font_t *)&lv_font_montserrat_20;
-    ESP_LOGI(TAG, "rare-glyph fallback ready=%s",
-             s_content_ttf != NULL ? "yes" : "no");
 }
 
 lv_font_t *ui_font_display(void)
@@ -123,30 +116,49 @@ lv_font_t *ui_font_caption(void)
 
 lv_font_t *ui_font_content(void)
 {
-    if (s_has_baked) {
-        return &s_content_baked;
+    if (s_bin_24 != NULL) {
+        return s_bin_24;
     }
-    return s_content_ttf;
+    return s_has_baked ? &s_content_baked : ui_font_body();
 }
 
 lv_font_t *ui_font_content_small(void)
 {
-    if (s_has_baked) {
-        return &s_content_baked_20;
+    if (s_bin_20 != NULL) {
+        return s_bin_20;
     }
-    if (s_content_ttf_20 != NULL) {
-        return s_content_ttf_20;
-    }
-    return ui_font_caption();
+    return s_has_baked ? &s_content_baked_20 : ui_font_caption();
 }
 
 lv_font_t *ui_font_content_title(void)
 {
-    if (s_content_ttf_32 != NULL) {
-        return s_content_ttf_32;
-    }
-    if (s_has_baked) {
-        return &s_content_baked;
+    if (s_bin_24 != NULL) {
+        return s_bin_24;
     }
     return ui_font_title();
+}
+
+lv_font_t *ui_font_novel_tag(void)
+{
+    return s_bin_14 != NULL ? s_bin_14 : ui_font_caption();
+}
+
+lv_font_t *ui_font_novel_sub(void)
+{
+    return s_bin_16 != NULL ? s_bin_16 : ui_font_caption();
+}
+
+lv_font_t *ui_font_novel_chapter(void)
+{
+    return s_bin_16 != NULL ? s_bin_16 : ui_font_caption();
+}
+
+lv_font_t *ui_font_novel_title(void)
+{
+    return s_bin_20 != NULL ? s_bin_20 : ui_font_caption();
+}
+
+lv_font_t *ui_font_novel_body(void)
+{
+    return s_bin_24 != NULL ? s_bin_24 : ui_font_body();
 }

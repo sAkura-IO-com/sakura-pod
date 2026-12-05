@@ -6,13 +6,15 @@
 
 #include "core/ui/ui_gesture.h"
 #include "core/ui/ui_header.h"
+#include "core/ui/ui_shell.h"
 #include "core/ui/ui_theme.h"
+#include "core/ui/ui_top_bar.h"
 
 #include "esp_log.h"
 
 static const char *TAG = "ui_page";
 
-#define PAGE_MAX     4
+#define PAGE_MAX     8
 #define PAGE_ANIM_MS 120
 
 typedef struct ui_page {
@@ -62,13 +64,13 @@ ui_page_t *ui_page_open(const ui_page_desc_t *desc, void *arg)
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(scr, UI_SCREEN_W, UI_SCREEN_H);
 
-    /* 统一标题栏：左上页面名，右上时间 */
-    ui_header_create(scr, desc->title);
+    /* 新版全局顶部栏（时间 + 灵动岛占位 + WiFi/电量），ui_header 保留备用 */
+    ui_top_bar_create(scr);
 
     lv_obj_t *content = lv_obj_create(scr);
     lv_obj_remove_flag(content, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(content, UI_SCREEN_W, UI_SCREEN_H - UI_HEADER_H);
-    lv_obj_set_pos(content, 0, UI_HEADER_H);
+    lv_obj_set_size(content, UI_SCREEN_W, UI_SCREEN_H - UI_TOP_BAR_TOTAL_H);
+    lv_obj_set_pos(content, 0, UI_TOP_BAR_TOTAL_H);
     lv_obj_set_style_bg_opa(content, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(content, 0, 0);
     lv_obj_set_style_radius(content, 0, 0);

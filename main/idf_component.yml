@@ -19,3 +19,4 @@ dependencies:
   espressif/esp-dsp: "1.8.2"
   # 锁定 LVGL：避免构建时自动升级（9.6 改了默认刷新周期/主题，会连带改 sdkconfig）
   lvgl/lvgl: "9.5.0"
+  espressif/cjson: "^1.7.18"

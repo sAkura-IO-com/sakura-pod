@@ -16,12 +16,16 @@
 #include "core/hardware/rtc.h"
 #include "core/hardware/touch.h"
 #include "core/net/net_infra.h"
+#include <stdio.h>
+#include <sys/stat.h>
 #include "core/storage/config_store.h"
+#include "core/storage/assets.h"
 #include "core/ui/charge_ui.h"
 #include "core/ui/lvgl_mem.h"
 #include "core/ui/lvgl_port.h"
 #include "core/ui/ui.h"
 #include "core/ui/apps/app_music.h"
+#include "core/ui/apps/app_novel.h"
 #include "core/utils/deep_worker.h"
 #include "core/utils/key_handler.h"
 #include "core/utils/power_service.h"
@@ -162,6 +166,21 @@ extern "C" void app_main(void)
 
     pod_fs_init();
     mem_log_mark("pod_fs");
+    {
+        struct stat st;
+        if (stat("/sdcard/dict_pinyin.dat", &st) != 0) {
+            size_t dlen = 0;
+            const void *ddata = assets_binfont_get(0x44494354u, &dlen);
+            if (ddata != NULL && dlen > 0) {
+                FILE *dfp = fopen("/sdcard/dict_pinyin.dat", "wb");
+                if (dfp != NULL) {
+                    fwrite(ddata, 1, dlen, dfp);
+                    fclose(dfp);
+                    ESP_LOGI("main", "provisioned /sdcard/dict_pinyin.dat (%u B)", (unsigned)dlen);
+                }
+            }
+        }
+    }
 
     music_library_start();
     mem_log_mark("music_boot");
@@ -178,6 +197,9 @@ extern "C" void app_main(void)
     net_infra_restore_saved();
 #if CONFIG_POD_AUDIO_SELFTEST
     audio_selftest_start();
+#endif
+#if CONFIG_POD_NOVEL_SELFTEST
+    novel_selftest_start();
 #endif
 
 #if CONFIG_POD_UI_SELFTEST

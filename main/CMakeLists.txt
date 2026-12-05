@@ -78,6 +78,7 @@ idf_component_register(
         "core/ui/ui_status_bar.c"
         "core/ui/charge_ui.c"
         "core/ui/ui_header.c"
+        "core/ui/ui_top_bar.c"
         "core/ui/ui_vlist.c"
         "core/ui/ui_shell.c"
         "core/ui/ui_core.c"
@@ -87,12 +88,17 @@ idf_component_register(
         "core/ui/apps/app_about.c"
         "core/ui/apps/app_music.c"
         "core/ui/apps/app_wifi.c"
+        "core/ui/apps/app_novel.c"
+        "core/ui/apps/app_novel_reader.c"
+        "core/net/legado_client.c"
+        "core/storage/novel_cache.c"
     INCLUDE_DIRS 
         "."
     REQUIRES 
         esp_psram
         esp_timer
         esp_lcd
+        lvgl_pinyin_ime
         esp_driver_gpio
         esp_driver_i2c
         esp_driver_i2s
@@ -116,6 +122,9 @@ idf_component_register(
         tremor
         esp_jpeg
         libhelix-aac
+        esp_http_client
+        mbedtls
+        cjson
 )
 
 # CUSTOM 分配器链接顺序修正（搬自上游）：链接顺序是 liblvgl → libmain → liblvgl，
@@ -207,3 +216,20 @@ set_source_files_properties(
     "core/hardware/audio/mp3_player.c"
     "core/api/pod_fs.c"
     PROPERTIES COMPILE_OPTIONS "-Wno-error=format-truncation;-Wno-error=stringop-truncation")
+
+# 从 ~/legado-js-web/.my-token 读取默认服务器与 Token（不写入源码）
+set(_legado_token_file "/home/sakura/legado-js-web/.my-token")
+if(EXISTS "${_legado_token_file}")
+    file(STRINGS "${_legado_token_file}" _legado_lines)
+    foreach(_line IN LISTS _legado_lines)
+        if(_line MATCHES "^BASE=(.+)$")
+            string(STRIP "${CMAKE_MATCH_1}" _val)
+            string(REGEX REPLACE "^['\"]|['\"]$" "" _val "${_val}")
+            target_compile_definitions(${COMPONENT_LIB} PRIVATE "LEGADO_DEFAULT_BASE=\"${_val}\"")
+        elseif(_line MATCHES "^TOKEN=(.+)$")
+            string(STRIP "${CMAKE_MATCH_1}" _val)
+            string(REGEX REPLACE "^['\"]|['\"]$" "" _val "${_val}")
+            target_compile_definitions(${COMPONENT_LIB} PRIVATE "LEGADO_DEFAULT_TOKEN=\"${_val}\"")
+        endif()
+    endforeach()
+endif()

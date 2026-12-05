@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PORT="${PORT:-/dev/ttyACM0}"
-FONT="${FONT:-assets/fonts/ui-cjk.otf}"
+FONT="${FONT:-assets/fonts/novel-fonts.fpk}"
 OFFSET="${OFFSET:-0x410000}"
 IDF_ACTIVATE="${IDF_ACTIVATE:-/home/sakura/.espressif/tools/activate_idf_v6.1.sh}"
 

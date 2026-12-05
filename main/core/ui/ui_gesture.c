@@ -29,8 +29,8 @@ static const char *TAG = "ui_gesture";
 #define G_CLICK_DEAD_ZONE_PX 10
 #define G_CLICK_SUPPRESS_MS  400
 #define G_DRAWER_MAX     2
-#define G_EDGE_MAX       6
-#define G_OPEN_TRIGGERS  3
+#define G_EDGE_MAX       12
+#define G_OPEN_TRIGGERS  12
 
 typedef enum {
     PH_IDLE = 0,
@@ -53,6 +53,7 @@ struct ui_drawer {
     bool valid;
     lv_obj_t *screen;
     lv_obj_t *panel;
+    lv_obj_t *host_screen;
     lv_obj_t *open_obj[G_OPEN_TRIGGERS];
     uint8_t open_obj_count;
     int32_t closed_y;
@@ -289,6 +290,43 @@ static void drawer_anim_exec(void *var, int32_t value)
     lv_obj_set_y((lv_obj_t *)var, value);
 }
 
+static void host_screen_delete_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = (lv_obj_t *)lv_event_get_target(e);
+    for (uint8_t i = 0; i < G_DRAWER_MAX; i++) {
+        ui_drawer_t *d = &s_drawers[i];
+        if (!d->valid) continue;
+        if (d->host_screen == obj) {
+            d->host_screen = s_main_screen;
+        }
+        if (d->panel != NULL && lv_obj_get_parent(d->panel) == obj) {
+            lv_anim_del(d->panel, drawer_anim_exec);
+            lv_obj_set_parent(d->panel, d->screen);
+        }
+    }
+}
+
+static void drawer_set_host(ui_drawer_t *d, lv_obj_t *host)
+{
+    if (d == NULL) return;
+    if (host == NULL || !lv_obj_is_valid(host)) {
+        host = s_main_screen;
+    }
+    if (host != NULL && host != s_main_screen) {
+        lv_obj_remove_event_cb(host, host_screen_delete_cb);
+        lv_obj_add_event_cb(host, host_screen_delete_cb, LV_EVENT_DELETE, NULL);
+    }
+    d->host_screen = host;
+}
+
+static lv_obj_t *drawer_ret_screen(const ui_drawer_t *d)
+{
+    if (d != NULL && d->host_screen != NULL && lv_obj_is_valid(d->host_screen)) {
+        return d->host_screen;
+    }
+    return s_main_screen;
+}
+
 static void drawer_finalize(ui_drawer_t *d, bool open)
 {
     if (d == NULL) {
@@ -298,6 +336,8 @@ static void drawer_finalize(ui_drawer_t *d, bool open)
     lv_obj_set_pos(d->panel, 0, 0);
     if (open) {
         lv_screen_load(d->screen);
+    } else {
+        d->host_screen = NULL;
     }
     s_phase = PH_IDLE;
     s_anim_drawer = NULL;
@@ -385,14 +425,18 @@ static bool establish_v(ui_drawer_t *d, bool opening, const lv_point_t *p)
     s_press_y = p->y;
     vel_reset();
 
+    lv_obj_t *host = lv_screen_active();
+    if (host == NULL) host = s_main_screen;
     lv_anim_del(d->panel, drawer_anim_exec);
     if (opening) {
-        lv_obj_set_parent(d->panel, s_main_screen);
+        drawer_set_host(d, host);
+        lv_obj_set_parent(d->panel, host);
         lv_obj_set_pos(d->panel, 0, d->closed_y);
         s_start_y = d->closed_y;
     } else {
-        lv_screen_load(s_main_screen);
-        lv_obj_set_parent(d->panel, s_main_screen);
+        lv_obj_t *ret = drawer_ret_screen(d);
+        lv_screen_load(ret);
+        lv_obj_set_parent(d->panel, ret);
         lv_obj_set_pos(d->panel, 0, 0);
         s_start_y = 0;
     }
@@ -915,6 +959,22 @@ void ui_gesture_drawer_set_ensure(ui_drawer_t *d, void (*ensure)(void *ctx),
     d->ensure_ctx = ctx;
 }
 
+static void open_obj_delete_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = (lv_obj_t *)lv_event_get_target(e);
+    ui_drawer_t *d = (ui_drawer_t *)lv_event_get_user_data(e);
+    if (d == NULL || !d->valid) return;
+    for (uint8_t i = 0; i < d->open_obj_count; i++) {
+        if (d->open_obj[i] == obj) {
+            for (uint8_t j = i; j + 1 < d->open_obj_count; j++) {
+                d->open_obj[j] = d->open_obj[j + 1];
+            }
+            d->open_obj[--d->open_obj_count] = NULL;
+            break;
+        }
+    }
+}
+
 void ui_gesture_drawer_bind_open(ui_drawer_t *d, lv_obj_t *obj)
 {
     if (d == NULL || obj == NULL || !d->valid) return;
@@ -927,6 +987,7 @@ void ui_gesture_drawer_bind_open(ui_drawer_t *d, lv_obj_t *obj)
     }
     d->open_obj[d->open_obj_count++] = obj;
     attach_handlers(obj);
+    lv_obj_add_event_cb(obj, open_obj_delete_cb, LV_EVENT_DELETE, d);
 }
 
 void ui_gesture_drawer_bind_close(ui_drawer_t *d, lv_obj_t *obj)
@@ -939,14 +1000,17 @@ void ui_gesture_drawer_bind_close(ui_drawer_t *d, lv_obj_t *obj)
 void ui_gesture_drawer_show(ui_drawer_t *d)
 {
     if (d == NULL || !d->valid || s_phase != PH_IDLE) return;
-    if (lv_screen_active() != s_main_screen) return;
+    lv_obj_t *host = lv_screen_active();
+    if (host == NULL) host = s_main_screen;
+    if (host == d->screen) return;
     if (d->ensure != NULL) {
         d->ensure(d->ensure_ctx);
         d->ensure = NULL;
     }
 
+    drawer_set_host(d, host);
     lv_anim_del(d->panel, drawer_anim_exec);
-    lv_obj_set_parent(d->panel, s_main_screen);
+    lv_obj_set_parent(d->panel, host);
     lv_obj_set_pos(d->panel, 0, d->closed_y);
     lv_obj_move_foreground(d->panel);
     drawer_anim_start(d, true);
@@ -957,10 +1021,11 @@ void ui_gesture_drawer_hide(ui_drawer_t *d)
     if (d == NULL || !d->valid || s_phase != PH_IDLE) return;
     if (lv_screen_active() != d->screen) return;
 
+    lv_obj_t *ret = drawer_ret_screen(d);
     lv_anim_del(d->panel, drawer_anim_exec);
-    /* 先切主屏再 reparent：同一调用序列内完成，渲染下帧生效，无黑帧 */
-    lv_screen_load(s_main_screen);
-    lv_obj_set_parent(d->panel, s_main_screen);
+    /* 先切回来源 screen 再 reparent：同一调用序列内完成，渲染下帧生效，无黑帧 */
+    lv_screen_load(ret);
+    lv_obj_set_parent(d->panel, ret);
     lv_obj_set_pos(d->panel, 0, 0);
     lv_obj_move_foreground(d->panel);
     drawer_anim_start(d, false);

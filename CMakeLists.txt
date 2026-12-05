@@ -2,5 +2,10 @@
 # CMakeLists in this exact order for cmake to work correctly
 cmake_minimum_required(VERSION 3.22)
 
+set(EXTRA_COMPONENT_DIRS
+    "/home/sakura/lvgl_pinyin_ime"
+    "/home/sakura/lvgl_pinyin_ime/src/third_party/libgooglepinyin"
+)
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(sakura-pod)

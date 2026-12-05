@@ -24,6 +24,10 @@ esp_err_t assets_init(void);
  * 未初始化或失败时返回 NULL / 0。指针在进程生命周期内有效，勿 free。 */
 const void *assets_font_get(size_t *out_size);
 
+/* 从 FPK1 烘焙字体包中按字号（14/16/18/20/24/32）查找对应的 LVGL bin 字体切片。
+ * 未找到或分区不是 FPK1 格式时返回 NULL / 0。 */
+const void *assets_binfont_get(uint32_t size_px, size_t *out_size);
+
 #ifdef __cplusplus
 }
 #endif

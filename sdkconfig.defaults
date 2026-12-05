@@ -73,6 +73,9 @@ CONFIG_LV_USE_CUSTOM_MALLOC=y
 CONFIG_LV_LOG_LEVEL_ERROR=y
 # ③ 补齐 demo 用的 Montserrat 字体（上游同款清单）：缺 20 号时 demo 回退
 #    默认 14 号并打警告，字小了渲染布局也变。XIP 下字体进 PSRAM，不占内部 RAM。
+CONFIG_LV_FONT_MONTSERRAT_14=y
+CONFIG_LV_FONT_MONTSERRAT_16=y
+CONFIG_LV_FONT_MONTSERRAT_18=y
 CONFIG_LV_FONT_MONTSERRAT_20=y
 CONFIG_LV_FONT_MONTSERRAT_24=y
 CONFIG_LV_FONT_MONTSERRAT_28=y
@@ -119,11 +122,12 @@ CONFIG_LV_USE_DEMO_WIDGETS=n
 # 运行时从 assets 分区 mmap 的 Noto Sans CJK 子集（约 5.9MB，常用汉字 + 全部
 # 假名 + 全部韩文音节）渲染任意文本；字形缓存走 PSRAM。LVGL 9.5 的 TinyTTF
 # 自带 CFF 解析，不需要外挂 FreeType 库。
-CONFIG_LV_USE_TINY_TTF=y
-# 每字号字形缓存条数上限；ui_font.c 用 _ex 按字号覆盖（16/64/96/64）
-CONFIG_LV_TINY_TTF_CACHE_GLYPH_CNT=96
-# 不做字距调整：省缓存与 CPU，中文排版无影响
-CONFIG_LV_TINY_TTF_CACHE_KERNING_CNT=0
+CONFIG_LV_USE_FS_MEMFS=y
+CONFIG_LV_FS_MEMFS_LETTER=77
+CONFIG_LV_FONT_FMT_TXT_LARGE=y
+CONFIG_LV_USE_TINY_TTF=n
+CONFIG_LV_PINYIN_IME_FONT_SRC_PARTITION=y
+CONFIG_LV_PINYIN_IME_DICT_SRC_SDCARD=y
 # 安全网：assets 分区缺失/损坏时仍能显示 1433 个常用汉字（16px，仅兜底）
 CONFIG_LV_FONT_SOURCE_HAN_SANS_SC_16_CJK=y
 # 系统 UI 改用 lv_font_conv 预烘焙的 2bpp 位图字体（见 tools/gen_ui_fonts.sh）；
