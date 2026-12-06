@@ -180,12 +180,17 @@ static void button_scan(void)
             s_any_pressed = true;
         } else {
             /* ---- 抬起 ---- */
+            const bool was_initial = k->initial_hold;
             k->initial_hold = false;   /* 首次抬起后解除开机按压抑制 */
             const bool was_long = k->long_reported;
             k->long_reported = false;
 
             if (s_keys[1 - i].pressed) {
-                /* 另一键仍按住：本键抬起属于双按交互的一部分，暂不上报 */
+                /* 另一键仍按住：仅同步双按交互暂不上报；非双按时放行当前键短按 */
+                if (!s_simultaneous && !was_long && !was_initial) {
+                    button_report((i == BTN_IDX_UP) ? BUTTON_EVENT_UP_SHORT
+                                                    : BUTTON_EVENT_DOWN_SHORT);
+                }
                 continue;
             }
 
@@ -194,7 +199,7 @@ static void button_scan(void)
             if (s_simultaneous) {
                 s_simultaneous = false;
                 s_both_reported = false;
-            } else if (!was_long) {
+            } else if (!was_long && !was_initial) {
                 button_report((i == BTN_IDX_UP) ? BUTTON_EVENT_UP_SHORT
                                                 : BUTTON_EVENT_DOWN_SHORT);
             }

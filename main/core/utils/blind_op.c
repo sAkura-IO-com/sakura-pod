@@ -134,6 +134,7 @@ static void blind_op_task(void *arg)
     int64_t stop_deadline_us = 0;
     int64_t last_ding_us = 0;
     bool pressed_prev = false;
+    bool touch_accepted = false;
     bool raw_prev = false;
     int raw_run = 0;
 
@@ -171,6 +172,7 @@ static void blind_op_task(void *arg)
             int32_t ox = x - EXAMPLE_LCD_H_RES / 2;
             int32_t oy = y - EXAMPLE_LCD_V_RES / 2;
             if (ox * ox + oy * oy <= PRESS_RADIUS_PX * PRESS_RADIUS_PX) {
+                touch_accepted = true;
                 /* 叮声重触发_guard：抖动重按不响；双击两下（≥150ms）都响 */
                 if (now - last_ding_us >= DING_GUARD_MS * 1000) {
                     last_ding_us = now;
@@ -187,26 +189,29 @@ static void blind_op_task(void *arg)
                     st = ST_PRESS;
                 }
             }
-            /* 圈外按压：不响、不进手势（st 保持原态） */
+            /* 圈外按压：不响、不进手势（st 保持原态，touch_accepted 为 false） */
         } else if (!pressed && pressed_prev) {
-            int32_t dx = lx - px, dy = ly - py;
-            int64_t hold_us = now - press_us;
-            bool tap = hold_us >= TAP_MIN_MS * 1000 &&
-                       hold_us <= TAP_MAX_MS * 1000 &&
-                       abs(dx) < TAP_MOVE_PX && abs(dy) < TAP_MOVE_PX;
-            if (st == ST_SECOND && tap) {
-                double_tap_action();
-            } else if (st == ST_PRESS && tap) {
-                st = ST_TAP_WAIT;
-                tap_release_us = now;
-            } else {
-                st = ST_IDLE;
+            if (touch_accepted) {
+                touch_accepted = false;
+                int32_t dx = lx - px, dy = ly - py;
+                int64_t hold_us = now - press_us;
+                bool tap = hold_us >= TAP_MIN_MS * 1000 &&
+                           hold_us <= TAP_MAX_MS * 1000 &&
+                           abs(dx) < TAP_MOVE_PX && abs(dy) < TAP_MOVE_PX;
+                if (st == ST_SECOND && tap) {
+                    double_tap_action();
+                } else if (st == ST_PRESS && tap) {
+                    st = ST_TAP_WAIT;
+                    tap_release_us = now;
+                } else {
+                    st = ST_IDLE;
+                }
+                if (st != ST_TAP_WAIT) {
+                    dir = DIR_NONE;
+                }
             }
-            if (st != ST_TAP_WAIT) {
-                dir = DIR_NONE;
-            }
-        } else if (raw) {
-            /* 仅真实触摸拍更新坐标/判拖拽（释放防抖延迟拍无坐标，防 0 值污染） */
+        } else if (raw && touch_accepted) {
+            /* 仅真实且已受理的触摸拍更新坐标/判拖拽 */
             lx = x; ly = y;
             int32_t dx = x - px, dy = y - py;
             int32_t ax = abs(dx), ay = abs(dy);
@@ -289,7 +294,7 @@ void blind_op_stop(void)
     }
     s_run = false;
     if (s_stopped == NULL ||
-        xSemaphoreTake(s_stopped, pdMS_TO_TICKS(500)) != pdTRUE) {
+        xSemaphoreTake(s_stopped, pdMS_TO_TICKS(800)) != pdTRUE) {
         ESP_LOGW(TAG, "blind op stop handshake timeout");
     }
     s_task = NULL;

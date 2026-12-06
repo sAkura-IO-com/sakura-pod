@@ -302,6 +302,14 @@ static void host_screen_delete_cb(lv_event_t *e)
         if (d->panel != NULL && lv_obj_get_parent(d->panel) == obj) {
             lv_anim_del(d->panel, drawer_anim_exec);
             lv_obj_set_parent(d->panel, d->screen);
+            if (s_anim_drawer == d) {
+                s_anim_drawer = NULL;
+                if (s_phase == PH_ANIM) s_phase = PH_IDLE;
+            }
+            if (s_drawer == d) {
+                s_drawer = NULL;
+                if (s_phase == PH_V) s_phase = PH_IDLE;
+            }
         }
     }
 }
@@ -587,8 +595,11 @@ static bool adjudicate(bool quick, lv_indev_t *indev, const lv_point_t *p)
             return false;
         }
         if (s_role == ROLE_PAGER) {
-            /* 音乐页容器的左边缘右滑 = 返回，不走翻页 */
-            if (s_x0 <= G_EDGE_PX && dx > 0 && edge_by_screen(s_src_obj) != NULL) {
+            /* 音乐页容器的左边缘右滑 = 返回，不走翻页（但音乐首页留给左滑进歌曲页） */
+            const bool on_home = (s_pager_drawer_page >= 0 &&
+                                  page_at(lv_obj_get_scroll_x(s_pager)) == s_pager_drawer_page);
+            if (!on_home && s_x0 <= G_EDGE_PX && dx > 0 &&
+                edge_by_screen(s_src_obj) != NULL) {
                 s_phase = PH_EDGE;
                 s_did_drag = true;
                 s_edge_drawer = NULL;
@@ -855,6 +866,7 @@ static void attach_handlers(lv_obj_t *obj)
     if (obj == NULL) return;
     lv_obj_add_flag(obj, LV_OBJ_FLAG_PRESS_LOCK);
     lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_event_cb(obj, gesture_cb);
     lv_obj_add_event_cb(obj, gesture_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(obj, gesture_cb, LV_EVENT_PRESSING, NULL);
     lv_obj_add_event_cb(obj, gesture_cb, LV_EVENT_RELEASED, NULL);
@@ -1008,6 +1020,9 @@ void ui_gesture_drawer_show(ui_drawer_t *d)
         d->ensure = NULL;
     }
 
+    s_click_guard.pressed = false;
+    s_click_guard.moved = false;
+    s_click_guard.vertical = false;
     drawer_set_host(d, host);
     lv_anim_del(d->panel, drawer_anim_exec);
     lv_obj_set_parent(d->panel, host);

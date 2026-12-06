@@ -7,6 +7,7 @@
 #include <stdio.h>
 
 #include "core/ui/ui_font.h"
+#include "core/ui/ui_theme.h"
 #include "esp_log.h"
 #include "lvgl.h"
 
@@ -74,14 +75,15 @@ static void toast_slide_out(void)
 
 static void toast_timer_cb(lv_timer_t *timer)
 {
-    (void)timer;
     if (s_remain_ms <= 0) {
+        lv_timer_pause(timer);
         return;
     }
     s_remain_ms -= TOAST_TICK_MS;
     if (s_remain_ms <= 0) {
         s_remain_ms = 0;
         lv_arc_set_value(s_arc, 0);
+        lv_timer_pause(timer);
         toast_slide_out();
         return;
     }
@@ -94,6 +96,7 @@ static void toast_create(void)
 
     s_toast = lv_obj_create(top);
     lv_obj_set_size(s_toast, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_width(s_toast, UI_SCREEN_W - 2 * UI_PAGE_PAD_X, 0);
     lv_obj_set_style_bg_color(s_toast, TOAST_BG_COLOR, 0);
     lv_obj_set_style_bg_opa(s_toast, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_toast, LV_RADIUS_CIRCLE, 0);
@@ -113,6 +116,8 @@ static void toast_create(void)
 
     s_label = lv_label_create(s_toast);
     lv_label_set_text(s_label, "");
+    lv_label_set_long_mode(s_label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_max_width(s_label, UI_SCREEN_W - 2 * UI_PAGE_PAD_X - 76, 0);
     lv_obj_set_style_text_font(s_label, ui_font_body(), 0);
     lv_obj_set_style_text_color(s_label, lv_color_white(), 0);
 
@@ -133,6 +138,7 @@ static void toast_create(void)
 
     lv_obj_align(s_toast, LV_ALIGN_BOTTOM_MID, 0, -TOAST_BOTTOM_MARGIN);
     s_timer = lv_timer_create(toast_timer_cb, TOAST_TICK_MS, NULL);
+    if (s_timer != NULL) lv_timer_pause(s_timer);
     ESP_LOGI(TAG, "toast created");
 }
 
@@ -161,6 +167,7 @@ void ui_toast_show_ms(const char *text, uint32_t duration_ms)
     s_duration_ms = (duration_ms > 0) ? duration_ms : TOAST_DURATION_MS;
     s_remain_ms = (int32_t)s_duration_ms;
     lv_arc_set_value(s_arc, 100);
+    if (s_timer != NULL) lv_timer_resume(s_timer);
 
     if (s_hidden) {
         lv_obj_clear_flag(s_toast, LV_OBJ_FLAG_HIDDEN);

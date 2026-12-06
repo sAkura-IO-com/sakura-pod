@@ -66,6 +66,7 @@ static ui_drawer_t *overlay_create(int32_t closed_y, bool is_control_center)
     lv_obj_set_style_pad_all(panel, 0, 0);
     lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
 
+    ui_gesture_attach_click_guard(scr);
     ui_drawer_t *d = ui_gesture_drawer_create(scr, panel, closed_y);
     if (d != NULL) {
         ui_gesture_drawer_set_ensure(d,

@@ -183,9 +183,18 @@ static esp_err_t ca_id3_find(const char *path, uint8_t **out, uint32_t *out_len)
         goto done;
     }
 
-    /* seek 可越过 EOF；fstat 校验截断，同时避免 SEEK_END 遍历 FAT 簇链。 */
+    /* seek 可越过 EOF；优先 fstat 校验截断，funopen(fat_fast) 回退 fseek/ftell。 */
     struct stat st;
-    if (fstat(fileno(f), &st) != 0 || st.st_size < (off_t)total) {
+    off_t fsize = -1;
+    if (fstat(fileno(f), &st) == 0) {
+        fsize = st.st_size;
+    } else if (fseek(f, 0, SEEK_END) == 0) {
+        long endp = ftell(f);
+        if (endp >= 0 && fseek(f, 10, SEEK_SET) == 0) {
+            fsize = (off_t)endp;
+        }
+    }
+    if (fsize < (off_t)total) {
         result = ESP_ERR_INVALID_RESPONSE;
         goto done;
     }
@@ -464,21 +473,26 @@ static esp_err_t ca_wav_find(const char *path, uint8_t **out, uint32_t *out_len)
         fclose(f);
         return ESP_ERR_INVALID_RESPONSE;
     }
-    long fsize = ftell(f);
-    long pos = 12;
+    long fsz_raw = ftell(f);
+    if (fsz_raw <= 12) {
+        fclose(f);
+        return ESP_ERR_NOT_FOUND;
+    }
+    uint64_t fsize = (uint64_t)fsz_raw;
+    uint64_t pos = 12;
     esp_err_t ret = ESP_ERR_NOT_FOUND;
 
-    while (fsize > 0 && pos + 8 <= fsize) {
+    while (pos + 8 <= fsize) {
         uint8_t ch[8];
-        if (fseek(f, pos, SEEK_SET) != 0 ||
+        if (fseek(f, (long)pos, SEEK_SET) != 0 ||
             fread(ch, 1, sizeof(ch), f) != sizeof(ch)) {
             break;
         }
         uint32_t sz = ca_le32(ch + 4);
-        long body = pos + 8;
+        uint64_t body = pos + 8;
 
         if (memcmp(ch, "ID3 ", 4) == 0 || memcmp(ch, "id3 ", 4) == 0) {
-            if (sz == 0 || sz > CA_MAX_TAG || (long)sz > fsize - body) {
+            if (sz == 0 || sz > CA_MAX_TAG || (uint64_t)sz > fsize - body) {
                 break;
             }
             uint8_t *tag = ca_alloc(sz);
@@ -499,8 +513,8 @@ static esp_err_t ca_wav_find(const char *path, uint8_t **out, uint32_t *out_len)
             break;
         }
 
-        long next = body + (long)sz + (long)(sz & 1u);
-        if (next <= pos) {
+        uint64_t next = body + (uint64_t)sz + (uint64_t)(sz & 1u);
+        if (next <= pos || next > fsize) {
             break;
         }
         pos = next;
@@ -540,6 +554,10 @@ static esp_err_t ca_flac_find(const char *path, uint8_t **out, uint32_t *out_len
                        ((uint32_t)bh[2] << 8) | bh[3];
 
         if (type == 6) {   /* PICTURE */
+            if (len == 0) {
+                if (last) break;
+                continue;
+            }
             if (len > CA_MAX_PICTURE_BLOCK) {
                 break;
             }

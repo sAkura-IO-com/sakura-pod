@@ -41,6 +41,8 @@ static legado_source_t *s_sources;
 static size_t s_source_cnt;
 static legado_book_t *s_live_books;
 static size_t s_live_cnt;
+static uint32_t s_search_gen;
+static uint32_t s_live_gen;
 static SemaphoreHandle_t s_live_lock;
 static portMUX_TYPE s_live_lock_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -309,11 +311,14 @@ static esp_err_t parse_sources_json(cJSON *root, const legado_source_t **out_sou
 esp_err_t legado_client_fetch_sources(const legado_source_t **out_sources,
                                       size_t *out_count)
 {
+    live_lock();
     if (s_sources != NULL && s_source_cnt > 0) {
         if (out_sources) *out_sources = s_sources;
         if (out_count) *out_count = s_source_cnt;
+        live_unlock();
         return ESP_OK;
     }
+    live_unlock();
 
     /* 优先读取 SD 卡缓存的书源列表，避免重复拉取与超时 */
     FILE *fp = fopen(SOURCES_CACHE_PATH, "rb");
@@ -329,11 +334,14 @@ esp_err_t legado_client_fetch_sources(const legado_source_t **out_sources,
                 cJSON *cached = cJSON_Parse(raw);
                 heap_caps_free(raw);
                 if (cached != NULL) {
+                    live_lock();
                     esp_err_t perr = parse_sources_json(cached, out_sources, out_count);
+                    size_t cnt = s_source_cnt;
+                    live_unlock();
                     cJSON_Delete(cached);
-                    if (perr == ESP_OK && s_source_cnt > 0) {
+                    if (perr == ESP_OK && cnt > 0) {
                         fclose(fp);
-                        ESP_LOGI(TAG, "loaded %u sources from SD cache", (unsigned)s_source_cnt);
+                        ESP_LOGI(TAG, "loaded %u sources from SD cache", (unsigned)cnt);
                         return ESP_OK;
                     }
                 }
@@ -348,8 +356,18 @@ esp_err_t legado_client_fetch_sources(const legado_source_t **out_sources,
         return err;
     }
 
+    live_lock();
+    if (s_sources != NULL && s_source_cnt > 0) {
+        if (out_sources) *out_sources = s_sources;
+        if (out_count) *out_count = s_source_cnt;
+        live_unlock();
+        cJSON_Delete(root);
+        return ESP_OK;
+    }
     err = parse_sources_json(root, out_sources, out_count);
-    if (err == ESP_OK && s_source_cnt > 0) {
+    size_t cnt = s_source_cnt;
+    live_unlock();
+    if (err == ESP_OK && cnt > 0) {
         mkdir("/sdcard/novel", 0775);
         char *dump = cJSON_PrintUnformatted(root);
         if (dump != NULL) {
@@ -360,7 +378,7 @@ esp_err_t legado_client_fetch_sources(const legado_source_t **out_sources,
             }
             cJSON_free(dump);
         }
-        ESP_LOGI(TAG, "fetched & cached %u enabled text sources", (unsigned)s_source_cnt);
+        ESP_LOGI(TAG, "fetched & cached %u enabled text sources", (unsigned)cnt);
     }
     cJSON_Delete(root);
     return err;
@@ -369,12 +387,16 @@ esp_err_t legado_client_fetch_sources(const legado_source_t **out_sources,
 const char *legado_client_source_name(const char *source_id)
 {
     if (source_id == NULL) return "";
+    const char *ret = source_id;
+    live_lock();
     for (size_t i = 0; i < s_source_cnt; i++) {
         if (strcmp(s_sources[i].id, source_id) == 0) {
-            return s_sources[i].name;
+            ret = s_sources[i].name;
+            break;
         }
     }
-    return source_id;
+    live_unlock();
+    return ret;
 }
 
 static void merge_hit(legado_book_t **io_books, size_t *io_cnt, size_t *io_cap,
@@ -486,33 +508,48 @@ esp_err_t legado_client_search_sharded(const char *keyword,
     legado_book_t *books = NULL;
     size_t book_cnt = 0;
     size_t book_cap = 0;
+    const uint32_t my_gen = __atomic_add_fetch(&s_search_gen, 1, __ATOMIC_ACQ_REL);
     live_lock();
+    s_live_gen = my_gen;
     s_live_books = NULL;
     s_live_cnt = 0;
     live_unlock();
 
     const size_t total_shards = (src_cnt + SHARD_SIZE - 1) / SHARD_SIZE;
+    size_t ok_shards = 0;
+    esp_err_t last_err = ESP_OK;
+    bool cancelled = false;
     for (size_t shard = 0; shard < total_shards; shard++) {
         if (cancel_flag && *cancel_flag) {
+            cancelled = true;
             break;
         }
         size_t start = shard * SHARD_SIZE;
         size_t end = start + SHARD_SIZE;
         if (end > src_cnt) end = src_cnt;
 
-        char ids[512];
+        char ids[800];
+        ids[0] = '\0';
         size_t pos = 0;
-        for (size_t i = start; i < end && pos + 60 < sizeof(ids); i++) {
-            if (i > start) ids[pos++] = ',';
-            pos += (size_t)snprintf(ids + pos, sizeof(ids) - pos, "%s", srcs[i].id);
+        for (size_t i = start; i < end; i++) {
+            char sid_e[144];
+            url_encode(srcs[i].id, sid_e, sizeof(sid_e));
+            size_t slen = strlen(sid_e);
+            size_t sep = (pos > 0) ? 1 : 0;
+            if (pos + sep + slen >= sizeof(ids)) break;
+            if (sep) ids[pos++] = ',';
+            memcpy(ids + pos, sid_e, slen + 1);
+            pos += slen;
         }
 
-        char query[900];
+        char query[1152];
         snprintf(query, sizeof(query), "/api/search?keyword=%s&sourceIds=%s",
                  kw_enc, ids);
 
         cJSON *root = NULL;
-        if (http_get_json(query, &root) == ESP_OK) {
+        esp_err_t qerr = http_get_json(query, &root);
+        if (qerr == ESP_OK) {
+            ok_shards++;
             const cJSON *groups = cJSON_GetObjectItemCaseSensitive(root, "groups");
             const cJSON *grp = NULL;
             live_lock();
@@ -524,20 +561,30 @@ esp_err_t legado_client_search_sharded(const char *keyword,
                     merge_hit(&books, &book_cnt, &book_cap, sid, hit);
                 }
             }
-            s_live_books = books;
-            s_live_cnt = book_cnt;
+            if (s_live_gen == my_gen) {
+                s_live_books = books;
+                s_live_cnt = book_cnt;
+            }
             live_unlock();
             cJSON_Delete(root);
+        } else {
+            last_err = qerr;
         }
 
-        if (cb != NULL && !(cancel_flag && *cancel_flag)) {
+        if (cancel_flag && *cancel_flag) {
+            cancelled = true;
+            break;
+        }
+        if (cb != NULL) {
             cb(books, book_cnt, shard + 1, total_shards, ctx);
         }
     }
 
     live_lock();
-    s_live_books = NULL;
-    s_live_cnt = 0;
+    if (s_live_gen == my_gen) {
+        s_live_books = NULL;
+        s_live_cnt = 0;
+    }
     live_unlock();
 
     if (out_books != NULL) {
@@ -547,6 +594,9 @@ esp_err_t legado_client_search_sharded(const char *keyword,
     }
     if (out_count != NULL) {
         *out_count = book_cnt;
+    }
+    if (!cancelled && ok_shards == 0 && total_shards > 0) {
+        return last_err != ESP_OK ? last_err : ESP_FAIL;
     }
     return ESP_OK;
 }
@@ -585,7 +635,7 @@ esp_err_t legado_client_fetch_detail(const char *source_id,
     if (source_id == NULL || book_url == NULL || io_book == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    char sid_e[128], url_e[600], query[800];
+    char sid_e[144], url_e[780], query[1024];
     url_encode(source_id, sid_e, sizeof(sid_e));
     url_encode(book_url, url_e, sizeof(url_e));
     snprintf(query, sizeof(query), "/api/detail?sourceId=%s&url=%s", sid_e, url_e);
@@ -616,7 +666,7 @@ esp_err_t legado_client_fetch_toc(const char *source_id, const char *book_url,
     if (source_id == NULL || book_url == NULL || out_items == NULL || out_count == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    char sid_e[128], url_e[600], query[800];
+    char sid_e[144], url_e[780], query[1024];
     url_encode(source_id, sid_e, sizeof(sid_e));
     url_encode(book_url, url_e, sizeof(url_e));
     snprintf(query, sizeof(query), "/api/toc?sourceId=%s&url=%s", sid_e, url_e);
@@ -666,7 +716,7 @@ esp_err_t legado_client_fetch_chapter(const char *source_id,
     if (source_id == NULL || book_url == NULL || out_text == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    char sid_e[128], url_e[600], query[860];
+    char sid_e[144], url_e[780], query[1056];
     url_encode(source_id, sid_e, sizeof(sid_e));
     url_encode(book_url, url_e, sizeof(url_e));
     snprintf(query, sizeof(query), "/api/chapter?sourceId=%s&url=%s&index=%ld",
@@ -680,6 +730,10 @@ esp_err_t legado_client_fetch_chapter(const char *source_id,
 
     const char *txt = jstr(root, "text");
     size_t len = strlen(txt);
+    if (len == 0) {
+        cJSON_Delete(root);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
     char *copy = (char *)psram_calloc(1, len + 1);
     if (copy == NULL) {
         cJSON_Delete(root);
@@ -704,14 +758,16 @@ esp_err_t legado_client_download_cover(const char *cover_url,
     if (!is_wifi_connected()) {
         return ESP_ERR_INVALID_STATE;
     }
-    char base[128], token[160], url_e[600];
+    char base[128], token[160], url_e[780];
     legado_client_get_config(base, sizeof(base), token, sizeof(token));
     url_encode(cover_url, url_e, sizeof(url_e));
 
-    char full_url[800];
+    char full_url[1024];
     snprintf(full_url, sizeof(full_url), "%s/api/cover?url=%s", base, url_e);
 
-    FILE *fp = fopen(dest_path, "wb");
+    char tmp_path[160];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dest_path);
+    FILE *fp = fopen(tmp_path, "wb");
     if (fp == NULL) {
         return ESP_FAIL;
     }
@@ -729,6 +785,7 @@ esp_err_t legado_client_download_cover(const char *cover_url,
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == NULL) {
         fclose(fp);
+        remove(tmp_path);
         return ESP_FAIL;
     }
     if (token[0] != '\0') {
@@ -740,8 +797,15 @@ esp_err_t legado_client_download_cover(const char *cover_url,
     fclose(fp);
 
     if (err != ESP_OK || rx.oom || status < 200 || status >= 300 || rx.len == 0) {
-        remove(dest_path);
+        remove(tmp_path);
         return ESP_FAIL;
+    }
+    if (rename(tmp_path, dest_path) != 0) {
+        remove(dest_path);
+        if (rename(tmp_path, dest_path) != 0) {
+            remove(tmp_path);
+            return ESP_FAIL;
+        }
     }
     return ESP_OK;
 }

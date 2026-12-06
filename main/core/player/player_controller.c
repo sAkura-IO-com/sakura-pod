@@ -377,27 +377,31 @@ static void player_publish_tracks(void)
 /* 把指定全局下标对应的歌曲信息填入静态变量（目录名/歌曲名/路径/位置） */
 static void player_update_meta(uint32_t global)
 {
+    const uint32_t cur_dir = player_find_dir(global);
+    const playlist_dir_entry_t *dir = playlist_dir_at(cur_dir);
+    const playlist_song_entry_t *song = playlist_song_at(global);
+    const char *dn = (dir != NULL) ? playlist_get_string(dir->name_str) : NULL;
+    const char *sn = (song != NULL) ? playlist_get_string(song->name_str) : NULL;
+    const char *mt = (song != NULL) ? playlist_get_string(song->title_str) : NULL;
+    const char *ma = (song != NULL) ? playlist_get_string(song->artist_str) : NULL;
+
+    char path_tmp[sizeof(s_path_buf)];
+    playlist_build_path(global, path_tmp, sizeof(path_tmp));
+
+    taskENTER_CRITICAL(&s_event_mux);
     s_cur_global = global;
     s_has_current = true;
-    s_cur_dir = player_find_dir(global);
-    const playlist_dir_entry_t *dir = playlist_dir_at(s_cur_dir);
-    const playlist_song_entry_t *song = playlist_song_at(global);
-    s_cur_song_in_dir = global - dir->song_start;
-    s_dir_song_count = dir->song_count;
-
-    const char *dn = playlist_get_string(dir->name_str);
-    const char *sn = playlist_get_string(song->name_str);
+    s_cur_dir = cur_dir;
+    s_cur_song_in_dir = (dir != NULL) ? (global - dir->song_start) : 0;
+    s_dir_song_count = (dir != NULL) ? dir->song_count : 0;
     snprintf(s_dir_name, sizeof(s_dir_name), "%s", dn ? dn : "");
     snprintf(s_song_name, sizeof(s_song_name), "%s", sn ? sn : "");
-    playlist_build_path(global, s_path_buf, sizeof(s_path_buf));
-
-    /* 曲库缓存里的内嵌标签（不再读 .npd）：title/artist */
-    const char *mt = playlist_get_string(song->title_str);
-    const char *ma = playlist_get_string(song->artist_str);
+    snprintf(s_path_buf, sizeof(s_path_buf), "%s", path_tmp);
     snprintf(s_meta_title, sizeof(s_meta_title), "%s",
              (mt != NULL && mt[0]) ? mt : (sn ? sn : ""));
     snprintf(s_meta_subtitle, sizeof(s_meta_subtitle), "%s",
              (ma != NULL && ma[0]) ? ma : "");
+    taskEXIT_CRITICAL(&s_event_mux);
 }
 
 /* 播放指定全局下标歌曲（更新元信息并调用播放引擎） */
@@ -646,7 +650,13 @@ static void player_task(void *arg)
             continue;
         }
         if (atomic_load(&s_quiescing)) continue;
-        if (msg.epoch != pod_audio_intent_epoch()) continue;
+        bool stale_epoch = (msg.epoch != pod_audio_intent_epoch());
+        if (stale_epoch &&
+            (msg.cmd == CMD_PLAY || msg.cmd == CMD_TOGGLE ||
+             msg.cmd == CMD_NEXT || msg.cmd == CMD_PREV ||
+             msg.cmd == CMD_PLAY_SONG)) {
+            continue;
+        }
         pod_audio_system_status_t system;
         pod_audio_system_status(&system);
         if (system.shutting_down) { mp3_player_stop(); continue; }
@@ -758,7 +768,8 @@ static void player_task(void *arg)
             break;
         default: break;
         }
-        if (msg.epoch != pod_audio_intent_epoch()) {
+        if (msg.cmd != CMD_STOP && msg.cmd != CMD_PAUSE &&
+            msg.epoch != pod_audio_intent_epoch()) {
             s_autoplay = false;
             mp3_player_pause();
         }
@@ -798,6 +809,7 @@ esp_err_t player_controller_init(void)
     s_queue = xQueueCreate(PLAYER_QUEUE_LEN, sizeof(player_cmd_msg_t));
     if (s_queue == NULL) {
         ESP_LOGE(TAG, "create command queue failed");
+        playlist_deinit();
         return ESP_ERR_NO_MEM;
     }
     atomic_store(&s_quiescing, false);
@@ -824,6 +836,7 @@ esp_err_t player_controller_init(void)
         s_session = 0;
         vQueueDelete(s_queue);
         s_queue = NULL;
+        playlist_deinit();
         return ESP_ERR_NO_MEM;
     }
 
@@ -1066,6 +1079,7 @@ void player_controller_get_status(player_controller_status_t *out)
     }
     memset(out, 0, sizeof(*out));
 
+    taskENTER_CRITICAL(&s_event_mux);
     out->loop_mode = s_loop;
     out->dir_count = s_dir_count;
     out->total_song_count = s_song_count;
@@ -1073,12 +1087,8 @@ void player_controller_get_status(player_controller_status_t *out)
     out->cur_dir = s_cur_dir;
     out->cur_song_in_dir = s_cur_song_in_dir;
     out->dir_song_count = s_dir_song_count;
-    out->playing = mp3_player_get_state();
-    out->position_s = mp3_player_get_position_s();
-    out->duration_s = mp3_player_get_duration_s();
     out->has_song = (s_ready && s_song_count > 0);
     out->has_current = s_ready && s_has_current;
-
 
     snprintf(out->dir_name, sizeof(out->dir_name), "%s", s_dir_name);
     snprintf(out->song_name, sizeof(out->song_name), "%s", s_song_name);
@@ -1086,6 +1096,11 @@ void player_controller_get_status(player_controller_status_t *out)
     snprintf(out->title, sizeof(out->title), "%s",
              s_meta_title[0] ? s_meta_title : s_song_name);
     snprintf(out->subtitle, sizeof(out->subtitle), "%s", s_meta_subtitle);
+    taskEXIT_CRITICAL(&s_event_mux);
+
+    out->playing = mp3_player_get_state();
+    out->position_s = mp3_player_get_position_s();
+    out->duration_s = mp3_player_get_duration_s();
 }
 
 const char *player_controller_get_current_path(void)

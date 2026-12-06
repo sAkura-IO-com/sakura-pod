@@ -74,7 +74,10 @@ static void top_bar_tick(lv_timer_t *t)
     if (strcmp(lv_label_get_text(ctx->batt_lbl), bbuf) != 0) {
         lv_label_set_text(ctx->batt_lbl, bbuf);
     }
-    lv_obj_set_style_text_color(ctx->batt_lbl, lv_color_hex(bcol), 0);
+    lv_color_t want_col = lv_color_hex(bcol);
+    if (!lv_color_eq(lv_obj_get_style_text_color(ctx->batt_lbl, 0), want_col)) {
+        lv_obj_set_style_text_color(ctx->batt_lbl, want_col, 0);
+    }
 }
 
 static void top_bar_delete_cb(lv_event_t *e)

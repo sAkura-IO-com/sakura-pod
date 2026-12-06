@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 
@@ -56,8 +57,11 @@ static uint32_t rng_range(shuffle_rng_t *rng, uint32_t bound)
 /* 块索引 → 随机种子：位混合 + 黄金比例常数，相邻块种子差异大（文档 §5） */
 static uint32_t shuffle_block_seed(uint64_t block_index)
 {
-    uint32_t x = (uint32_t)(block_index ^ (block_index >> 32));
-    return x * 0x9e3779b9u;
+    uint32_t x = (uint32_t)(block_index ^ (block_index >> 32)) + 1u;
+    x = (x ^ (x >> 16)) * 0x85ebca6bu;
+    x = (x ^ (x >> 13)) * 0xc2b2ae35u;
+    x ^= (x >> 16);
+    return (x != 0) ? x : 0x9e3779b9u;
 }
 
 /* 读写缓存元素（按当前元素宽度分派） */
@@ -117,7 +121,11 @@ esp_err_t shuffle_player_init(uint32_t count)
     /* 按歌曲数选择缓存元素宽度：≤65535 用 uint16_t 省内存 */
     s_cache_u16 = (count <= SHUFFLE_U16_MAX);
     size_t elem_size = s_cache_u16 ? sizeof(uint16_t) : sizeof(uint32_t);
-    s_cache = malloc((size_t)count * elem_size);
+    s_cache = heap_caps_malloc((size_t)count * elem_size,
+                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_cache == NULL) {
+        s_cache = malloc((size_t)count * elem_size);
+    }
     if (s_cache == NULL) {
         ESP_LOGE(TAG, "alloc cache failed (%u x %uB)",
                  (unsigned)count, (unsigned)elem_size);

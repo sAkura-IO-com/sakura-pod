@@ -23,8 +23,13 @@ static void about_build(ui_page_t *page, void *arg)
     lv_obj_set_style_pad_left(list, UI_PAGE_PAD_X, 0);
     lv_obj_set_style_pad_right(list, UI_PAGE_PAD_X, 0);
     lv_obj_set_style_pad_top(list, 4, 0);
+    lv_obj_set_style_pad_bottom(list, 16, 0);
     lv_obj_set_style_pad_row(list, UI_ROW_GAP, 0);
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_bg_color(list, lv_color_hex(0x333333), LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(list, 2, LV_PART_SCROLLBAR);
+    lv_obj_set_style_width(list, 4, LV_PART_SCROLLBAR);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
 
     ui_config_row(list, "设备", "SakuraPod", NULL);

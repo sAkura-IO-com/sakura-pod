@@ -25,17 +25,27 @@ static SemaphoreHandle_t s_irq_lock = NULL;
 
 /* 底层寄存器访问（写操作一律单寄存器一次事务，不依赖 AXP 的地址自增 读操作允许突发读，芯片内部地址指针自增，见参考文档 §2.1） */
 
+static esp_err_t axp2101_read_burst_unlocked(uint8_t reg, uint8_t *buf, size_t len)
+{
+    return i2c_master_transmit_receive(
+        s_dev, &reg, 1, buf, len, AXP2101_I2C_TIMEOUT_MS);
+}
+
+static esp_err_t axp2101_write_reg_unlocked(uint8_t reg, uint8_t value)
+{
+    uint8_t buf[2] = { reg, value };
+    return i2c_master_transmit(s_dev, buf, sizeof(buf), AXP2101_I2C_TIMEOUT_MS);
+}
+
 static esp_err_t axp2101_write_reg(uint8_t reg, uint8_t value)
 {
     if (s_dev == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    uint8_t buf[2] = { reg, value };
     if (s_bus_lock != NULL) {
         xSemaphoreTake(s_bus_lock, portMAX_DELAY);
     }
-    const esp_err_t err =
-        i2c_master_transmit(s_dev, buf, sizeof(buf), AXP2101_I2C_TIMEOUT_MS);
+    const esp_err_t err = axp2101_write_reg_unlocked(reg, value);
     if (s_bus_lock != NULL) {
         xSemaphoreGive(s_bus_lock);
     }
@@ -44,12 +54,21 @@ static esp_err_t axp2101_write_reg(uint8_t reg, uint8_t value)
 
 static esp_err_t axp2101_write_masked(uint8_t reg, uint8_t mask, uint8_t value)
 {
-    uint8_t old = 0;
-    esp_err_t err = axp2101_read_reg(reg, &old);
-    if (err != ESP_OK) {
-        return err;
+    if (s_dev == NULL) {
+        return ESP_ERR_INVALID_STATE;
     }
-    return axp2101_write_reg(reg, (uint8_t)((old & ~mask) | (value & mask)));
+    if (s_bus_lock != NULL) {
+        xSemaphoreTake(s_bus_lock, portMAX_DELAY);
+    }
+    uint8_t old = 0;
+    esp_err_t err = axp2101_read_burst_unlocked(reg, &old, 1);
+    if (err == ESP_OK) {
+        err = axp2101_write_reg_unlocked(reg, (uint8_t)((old & ~mask) | (value & mask)));
+    }
+    if (s_bus_lock != NULL) {
+        xSemaphoreGive(s_bus_lock);
+    }
+    return err;
 }
 
 static esp_err_t axp2101_read_burst(uint8_t reg, uint8_t *buf, size_t len)
@@ -60,8 +79,7 @@ static esp_err_t axp2101_read_burst(uint8_t reg, uint8_t *buf, size_t len)
     if (s_bus_lock != NULL) {
         xSemaphoreTake(s_bus_lock, portMAX_DELAY);
     }
-    const esp_err_t err = i2c_master_transmit_receive(
-        s_dev, &reg, 1, buf, len, AXP2101_I2C_TIMEOUT_MS);
+    const esp_err_t err = axp2101_read_burst_unlocked(reg, buf, len);
     if (s_bus_lock != NULL) {
         xSemaphoreGive(s_bus_lock);
     }
@@ -76,18 +94,26 @@ esp_err_t axp2101_read_reg(uint8_t reg, uint8_t *value)
     return axp2101_read_burst(reg, value, 1);
 }
 
-/* 14-bit ADC 通道读取：⚠ 必须先读高字节（读它会锁存当前转换结果），再读低字节 */
+/* 14-bit ADC 通道读取：⚠ 持总线锁连续读高低字节，防多任务插队读乱转换锁存 */
 static esp_err_t axp2101_read_adc14(uint8_t reg_h, uint16_t *out)
 {
+    if (s_dev == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (out == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    uint8_t h = 0, l = 0;
-    esp_err_t err = axp2101_read_reg(reg_h, &h);
-    if (err != ESP_OK) {
-        return err;
+    if (s_bus_lock != NULL) {
+        xSemaphoreTake(s_bus_lock, portMAX_DELAY);
     }
-    err = axp2101_read_reg((uint8_t)(reg_h + 1), &l);
+    uint8_t h = 0, l = 0;
+    esp_err_t err = axp2101_read_burst_unlocked(reg_h, &h, 1);
+    if (err == ESP_OK) {
+        err = axp2101_read_burst_unlocked((uint8_t)(reg_h + 1), &l, 1);
+    }
+    if (s_bus_lock != NULL) {
+        xSemaphoreGive(s_bus_lock);
+    }
     if (err != ESP_OK) {
         return err;
     }

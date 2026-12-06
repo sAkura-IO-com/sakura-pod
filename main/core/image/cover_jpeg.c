@@ -146,24 +146,41 @@ static esp_err_t cover_sw_get_info(const uint8_t *jpeg, uint32_t len,
     }
     bool have_frame = false;
     uint32_t pos = 2;
-    while (len - pos >= 4) {
-        const uint8_t *seg = jpeg + pos;
-        uint32_t size = ((uint32_t)seg[2] << 8) | seg[3];
-        if (seg[0] != 0xFF || size <= 2 || size > len - pos - 2) {
+    while (pos < len) {
+        if (jpeg[pos] != 0xFF) {
             return ESP_FAIL;
         }
-        if (seg[1] == 0xC0) { /* SOF0: precision, H, W, components */
-            if (have_frame || size < 8 || size != 8U + 3U * seg[9]) {
+        while (pos < len && jpeg[pos] == 0xFF) {
+            pos++;
+        }
+        if (pos >= len) {
+            return ESP_FAIL;
+        }
+        uint8_t marker = jpeg[pos++];
+        if (marker == 0x00 || marker == 0x01 || marker == 0xD8 ||
+            (marker >= 0xD0 && marker <= 0xD7)) {
+            continue;
+        }
+        if (marker == 0xD9 || len - pos < 2) {
+            return ESP_FAIL;
+        }
+        uint32_t size = ((uint32_t)jpeg[pos] << 8) | jpeg[pos + 1];
+        if (size <= 2 || size > len - pos) {
+            return ESP_FAIL;
+        }
+        const uint8_t *payload = jpeg + pos + 2;
+        if (marker == 0xC0) { /* SOF0: precision, H, W, components */
+            if (have_frame || size < 8 || size != 8U + 3U * payload[5]) {
                 return ESP_FAIL;
             }
-            info->height = ((uint16_t)seg[5] << 8) | seg[6];
-            info->width = ((uint16_t)seg[7] << 8) | seg[8];
+            info->height = ((uint16_t)payload[1] << 8) | payload[2];
+            info->width = ((uint16_t)payload[3] << 8) | payload[4];
             have_frame = true;
-        } else if (seg[1] == 0xDA) { /* SOS: components, selectors, scan params */
-            return have_frame && size == 6U + 2U * seg[4] &&
-                   pos + 2 + size < len ? ESP_OK : ESP_FAIL;
+        } else if (marker == 0xDA) { /* SOS: components, selectors, scan params */
+            return have_frame && size == 6U + 2U * payload[0] &&
+                   pos + size < len ? ESP_OK : ESP_FAIL;
         }
-        pos += 2 + size;
+        pos += size;
     }
     return ESP_FAIL;
 }
@@ -416,6 +433,10 @@ static esp_err_t cover_decode_hw(const uint8_t *jpeg, uint32_t len,
 static esp_err_t cover_decode_stbi(const uint8_t *jpeg, uint32_t len, lv_image_dsc_t *out)
 {
     int w = 0, h = 0, comp = 0;
+    if (!stbi_info_from_memory(jpeg, (int)len, &w, &h, &comp) ||
+        w <= 0 || h <= 0 || w > 4096 || h > 4096) {
+        return ESP_ERR_INVALID_SIZE;
+    }
     uint8_t *rgb = stbi_load_from_memory(jpeg, (int)len, &w, &h, &comp, 3);
     if (rgb == NULL || w <= 0 || h <= 0) {
         if (rgb) stbi_image_free(rgb);

@@ -43,3 +43,14 @@ BaseType_t task_create_psram_stack(TaskFunction_t task_func,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     return ret;
 }
+
+void task_psram_exit(void)
+{
+    StaticTask_t *tcb = NULL;
+    StackType_t *stk = NULL;
+    if (xTaskGetStaticBuffers(NULL, &stk, &tcb) == pdTRUE) {
+        vTaskDeleteWithCaps(NULL);
+    } else {
+        vTaskDelete(NULL);
+    }
+}

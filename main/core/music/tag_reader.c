@@ -13,7 +13,7 @@
 #include "esp_heap_caps.h"
 
 #define TAG_MAX_TEXT 192
-#define TAG_BUF_MAX  (512u * 1024u)
+#define TAG_BUF_MAX  (4u * 1024u * 1024u)
 #define TAG_COMMENT_MAX (128u * 1024u)
 /* 扫描性能：标签文本几乎总在文件头部。先读小窗口，命中即停；
    只有窗口不够（大封面 APIC / 超长 Vorbis comment）才沿文件流继续，
@@ -227,12 +227,25 @@ static bool parse_id3v2(FILE *f, char *title, size_t title_len, char *artist,
     }
     if (memcmp(h, "ID3", 3) != 0) return false;
     const uint8_t ver = h[3];
+    const uint8_t flags = h[5];
     uint32_t size = syncsafe32(h + 6);
     if (size == 0) return false;
     if (size > TAG_BUF_MAX) size = TAG_BUF_MAX;
     const bool v22 = (ver == 2);
     const size_t hdr = v22 ? 6u : 10u;
     bool got_title = false, got_artist = false;
+
+    size_t tag_off = 10;
+    if (!v22 && (flags & 0x40)) {
+        uint8_t eh[4];
+        if (size < 4 || fread(eh, 1, 4, f) != 4) return false;
+        uint32_t ext = (ver >= 4) ? syncsafe32(eh) : rd32be(eh);
+        uint32_t skip = (ver >= 4) ? ext : (ext + 4u);
+        if (skip < 6 || skip >= size) return false;
+        if (fseek(f, (long)(tag_off + skip), SEEK_SET) != 0) return false;
+        tag_off += skip;
+        size -= skip;
+    }
 
     const size_t win = size < TAG_ID3_WINDOW ? size : TAG_ID3_WINDOW;
     uint8_t *buf = tag_alloc(win);
@@ -277,7 +290,7 @@ static bool parse_id3v2(FILE *f, char *title, size_t title_len, char *artist,
 
     /* 窗口未覆盖整个 tag（常见于文本帧后跟着大封面 APIC）：沿文件流逐帧
        继续，文本帧只读头部，其余帧直接 seek 跳过，不读图像数据。 */
-    if (fseek(f, (long)(10 + off), SEEK_SET) != 0) {
+    if (fseek(f, (long)(tag_off + off), SEEK_SET) != 0) {
         return got_title || got_artist;
     }
     uint8_t hb[10];
@@ -384,36 +397,75 @@ static void parse_ogg(FILE *f, char *title, size_t title_len, char *artist,
                       size_t artist_len)
 {
     const size_t cap = TAG_COMMENT_MAX;
-    uint8_t *buf = tag_alloc(cap);
-    if (buf == NULL) return;
+    uint8_t *pkt = tag_alloc(cap);
+    if (pkt == NULL) return;
     fseek(f, 0, SEEK_SET);
-    /* comment 头在第二个 Ogg page，通常几 KB；先读小窗口，
-       只有签名未命中或 comment 列表被截断时才继续读到上限。 */
-    size_t n = fread(buf, 1, TAG_OGG_INITIAL, f);
+
+    /* 按 OggS 页与 lacing 表拼包，正确处理跨多页的 Vorbis Comment 头包 */
+    size_t pkt_len = 0;
+    bool collecting = false;
     static const uint8_t sig[] = { 0x03, 'v', 'o', 'r', 'b', 'i', 's' };
-    size_t sig_off = SIZE_MAX;
-    for (;;) {
-        if (sig_off == SIZE_MAX) {
-            for (size_t i = 0; i + sizeof(sig) <= n; i++) {
-                if (memcmp(buf + i, sig, sizeof(sig)) == 0) {
-                    sig_off = i;
-                    break;
+
+    for (int page = 0; page < 32; page++) {
+        uint8_t hdr[27];
+        if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
+            memcmp(hdr, "OggS", 4) != 0) {
+            break;
+        }
+        uint8_t nseg = hdr[26];
+        uint8_t segs[255];
+        if (nseg > 0 && fread(segs, 1, nseg, f) != nseg) {
+            break;
+        }
+        size_t page_bytes = 0;
+        for (uint8_t i = 0; i < nseg; i++) page_bytes += segs[i];
+        if (page == 0) {
+            /* 第 0 页为 identification header，直接跳过 */
+            if (fseek(f, (long)page_bytes, SEEK_CUR) != 0) break;
+            continue;
+        }
+        for (uint8_t i = 0; i < nseg; i++) {
+            uint8_t slen = segs[i];
+            if (slen > 0) {
+                if (!collecting && pkt_len == 0) {
+                    collecting = true;
+                }
+                size_t space = (pkt_len < cap) ? (cap - pkt_len) : 0;
+                size_t rn = slen < space ? slen : space;
+                if (rn > 0 && fread(pkt + pkt_len, 1, rn, f) != rn) {
+                    free(pkt);
+                    return;
+                }
+                pkt_len += rn;
+                if (slen > rn && fseek(f, (long)(slen - rn), SEEK_CUR) != 0) {
+                    free(pkt);
+                    return;
                 }
             }
+            if (slen < 255) {
+                /* 包结束 */
+                if (pkt_len >= sizeof(sig) && memcmp(pkt, sig, sizeof(sig)) == 0) {
+                    parse_vorbis_comments(pkt + sizeof(sig),
+                                          pkt_len - sizeof(sig),
+                                          title, title_len, artist, artist_len);
+                    free(pkt);
+                    return;
+                }
+                pkt_len = 0;
+                collecting = false;
+            }
         }
-        bool complete = false;
-        if (sig_off != SIZE_MAX) {
-            complete = parse_vorbis_comments(buf + sig_off + sizeof(sig),
-                                             n - sig_off - sizeof(sig),
-                                             title, title_len, artist,
-                                             artist_len);
+        if (pkt_len >= cap) {
+            /* 若包截断也尝试解析前面已收到的标签字段 */
+            if (pkt_len >= sizeof(sig) && memcmp(pkt, sig, sizeof(sig)) == 0) {
+                parse_vorbis_comments(pkt + sizeof(sig),
+                                      pkt_len - sizeof(sig),
+                                      title, title_len, artist, artist_len);
+            }
+            break;
         }
-        if (complete || n >= cap) break;
-        size_t more = fread(buf + n, 1, cap - n, f);
-        if (more == 0) break;
-        n += more;
     }
-    free(buf);
+    free(pkt);
 }
 
 void tag_reader_read(const char *path, char *title, size_t title_len,

@@ -20,6 +20,7 @@
 #include "core/utils/task_psram.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "lvgl_pinyin_ime/lv_pinyin_ime.h"
 
@@ -176,45 +177,57 @@ static void apply_cover_async(void *arg)
     heap_caps_free(job);
 }
 
-static void cover_task_fn(void *arg)
+static QueueHandle_t s_cov_queue;
+static bool s_cov_worker_started;
+
+static void cover_worker_task(void *arg)
 {
-    cover_job_t *job = (cover_job_t *)arg;
-    char path[128];
-    if (novel_cache_get_cover(job->book_id, job->cover_url, job->allow_net,
-                              path, sizeof(path))) {
-        FILE *fp = fopen(path, "rb");
-        if (fp != NULL) {
-            fseek(fp, 0, SEEK_END);
-            long sz = ftell(fp);
-            fseek(fp, 0, SEEK_SET);
-            if (sz > 0 && sz < 2 * 1024 * 1024) {
-                uint8_t *buf = (uint8_t *)heap_caps_malloc(
-                    (size_t)sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                if (buf != NULL) {
-                    size_t rd = fread(buf, 1, (size_t)sz, fp);
-                    if (rd == (size_t)sz &&
-                        cover_jpeg_decode(buf, (uint32_t)rd, &job->dsc) == ESP_OK) {
-                        heap_caps_free(buf);
-                        fclose(fp);
-                        if (lv_async_call(apply_cover_async, job) == LV_RESULT_OK) {
-                            vTaskDelete(NULL);
-                            return;
+    (void)arg;
+    for (;;) {
+        cover_job_t *job = NULL;
+        if (xQueueReceive(s_cov_queue, &job, portMAX_DELAY) != pdTRUE || job == NULL) {
+            continue;
+        }
+        cov_lock();
+        bool skip = (job->bind == NULL || !job->bind->alive ||
+                     job->req_id != job->bind->req_id);
+        cov_unlock();
+        if (!skip) {
+            char path[128];
+            if (novel_cache_get_cover(job->book_id, job->cover_url, job->allow_net,
+                                      path, sizeof(path))) {
+                FILE *fp = fopen(path, "rb");
+                if (fp != NULL) {
+                    fseek(fp, 0, SEEK_END);
+                    long sz = ftell(fp);
+                    fseek(fp, 0, SEEK_SET);
+                    if (sz > 0 && sz < 2 * 1024 * 1024) {
+                        uint8_t *buf = (uint8_t *)heap_caps_malloc(
+                            (size_t)sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                        if (buf != NULL) {
+                            size_t rd = fread(buf, 1, (size_t)sz, fp);
+                            if (rd == (size_t)sz &&
+                                cover_jpeg_decode(buf, (uint32_t)rd, &job->dsc) == ESP_OK) {
+                                heap_caps_free(buf);
+                                fclose(fp);
+                                if (lv_async_call(apply_cover_async, job) == LV_RESULT_OK) {
+                                    continue;
+                                }
+                                cover_jpeg_free(&job->dsc);
+                                cover_bind_release(job->bind);
+                                heap_caps_free(job);
+                                continue;
+                            }
+                            heap_caps_free(buf);
                         }
-                        cover_jpeg_free(&job->dsc);
-                        cover_bind_release(job->bind);
-                        heap_caps_free(job);
-                        vTaskDelete(NULL);
-                        return;
                     }
-                    heap_caps_free(buf);
+                    fclose(fp);
                 }
             }
-            fclose(fp);
         }
+        cover_bind_release(job->bind);
+        heap_caps_free(job);
     }
-    cover_bind_release(job->bind);
-    heap_caps_free(job);
-    vTaskDelete(NULL);
 }
 
 void novel_async_load_cover(lv_obj_t *img_obj, const char *book_id,
@@ -241,6 +254,20 @@ void novel_async_load_cover(lv_obj_t *img_obj, const char *book_id,
         heap_caps_free(job);
         return;
     }
+    if (s_cov_queue == NULL) {
+        s_cov_queue = xQueueCreate(32, sizeof(cover_job_t *));
+    }
+    if (s_cov_queue != NULL && !s_cov_worker_started) {
+        if (task_create_psram_stack(cover_worker_task, "novel_cov", 8192, NULL,
+                                    2, NULL, 0) == pdPASS) {
+            s_cov_worker_started = true;
+        }
+    }
+    if (s_cov_queue == NULL || !s_cov_worker_started) {
+        cov_unlock();
+        heap_caps_free(job);
+        return;
+    }
     bind->ref_cnt++;
     job->req_id = ++bind->req_id;
     cov_unlock();
@@ -252,7 +279,7 @@ void novel_async_load_cover(lv_obj_t *img_obj, const char *book_id,
     }
     job->allow_net = allow_net;
 
-    if (task_create_psram_stack(cover_task_fn, "novel_cov", 8192, job, 2, NULL, 0) != pdPASS) {
+    if (xQueueSend(s_cov_queue, &job, 0) != pdTRUE) {
         cover_bind_release(bind);
         heap_caps_free(job);
     }
@@ -263,6 +290,7 @@ void novel_async_load_cover(lv_obj_t *img_obj, const char *book_id,
 typedef struct {
     lv_obj_t *grid;
     novel_shelf_entry_t *entries;
+    lv_obj_t **prog_labels;
     size_t count;
     bool initial_load_done;
 } shelf_ctx_t;
@@ -291,6 +319,8 @@ static void shelf_rebuild(shelf_ctx_t *ctx)
     lv_obj_clean(ctx->grid);
     heap_caps_free(ctx->entries);
     ctx->entries = NULL;
+    heap_caps_free(ctx->prog_labels);
+    ctx->prog_labels = NULL;
     ctx->count = 0;
 
     novel_cache_shelf_load(&ctx->entries, &ctx->count);
@@ -302,6 +332,8 @@ static void shelf_rebuild(shelf_ctx_t *ctx)
         lv_obj_set_pos(empty, 30, 120);
         return;
     }
+
+    ctx->prog_labels = (lv_obj_t **)psram_calloc(ctx->count, sizeof(lv_obj_t *));
 
     for (size_t i = 0; i < ctx->count; i++) {
         const novel_shelf_entry_t *ent = &ctx->entries[i];
@@ -359,6 +391,9 @@ static void shelf_rebuild(shelf_ctx_t *ctx)
         lv_obj_t *prog = ui_label(card, pbuf, ui_font_novel_tag(), 0x65656A);
         lv_obj_set_width(prog, 180);
         lv_obj_set_pos(prog, 0, 270);
+        if (ctx->prog_labels != NULL) {
+            ctx->prog_labels[i] = prog;
+        }
     }
 }
 
@@ -408,6 +443,7 @@ static void shelf_parent_delete_cb(lv_event_t *e)
     if (ctx != NULL) {
         lv_obj_set_user_data(parent, NULL);
         heap_caps_free(ctx->entries);
+        heap_caps_free(ctx->prog_labels);
         heap_caps_free(ctx);
     }
 }
@@ -421,9 +457,46 @@ static void shelf_screen_loaded_cb(lv_event_t *e)
         (void)novel_cache_shelf_consume_dirty();
         return;
     }
-    if (novel_cache_shelf_consume_dirty()) {
-        shelf_rebuild(ctx);
+    if (!novel_cache_shelf_consume_dirty()) {
+        return;
     }
+    if (ctx->entries != NULL && ctx->prog_labels != NULL && ctx->count > 0) {
+        novel_shelf_entry_t *fresh = NULL;
+        size_t fcnt = 0;
+        if (novel_cache_shelf_load(&fresh, &fcnt) == ESP_OK &&
+            fcnt == ctx->count) {
+            bool same = true;
+            for (size_t i = 0; i < fcnt; i++) {
+                if (strcmp(fresh[i].book_id, ctx->entries[i].book_id) != 0) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                memcpy(ctx->entries, fresh, fcnt * sizeof(novel_shelf_entry_t));
+                heap_caps_free(fresh);
+                for (size_t i = 0; i < fcnt; i++) {
+                    if (ctx->prog_labels[i] != NULL) {
+                        char pbuf[32];
+                        int32_t tot = ctx->entries[i].total_chapters > 0
+                                          ? ctx->entries[i].total_chapters
+                                          : 1;
+                        snprintf(pbuf, sizeof(pbuf), "%ld章/%ld章",
+                                 (long)(ctx->entries[i].cur_chapter + 1),
+                                 (long)tot);
+                        if (strcmp(lv_label_get_text(ctx->prog_labels[i]), pbuf) != 0) {
+                            lv_label_set_text(ctx->prog_labels[i], pbuf);
+                        }
+                    }
+                }
+                return;
+            }
+            heap_caps_free(fresh);
+        } else {
+            heap_caps_free(fresh);
+        }
+    }
+    shelf_rebuild(ctx);
 }
 
 static void shelf_build(ui_page_t *page, void *arg)
@@ -470,6 +543,8 @@ typedef struct {
     uint16_t source_count;
 } search_ui_item_t;
 
+struct search_task_req;
+
 typedef struct {
     lv_obj_t *ta;
     lv_obj_t *ime;
@@ -480,12 +555,12 @@ typedef struct {
     size_t item_count;
     legado_book_t *books;
     size_t book_count;
-    volatile bool cancel;
     volatile bool destroyed;
     bool searching;
     bool ui_pending;
     int ref_cnt;
     uint32_t search_gen;
+    struct search_task_req *active_req;
     char keyword[128];
 } search_ctx_t;
 
@@ -639,7 +714,7 @@ static void search_ui_update_async(void *arg)
 
     search_lock();
     bool alive = (ctx != NULL && ctx == s_active_search && !ctx->destroyed &&
-                  !ctx->cancel && m->gen == ctx->search_gen);
+                  m->gen == ctx->search_gen);
     if (ctx != NULL && !m->finished) {
         ctx->ui_pending = false;
     }
@@ -688,9 +763,10 @@ static void search_ui_update_async(void *arg)
     heap_caps_free(m);
 }
 
-typedef struct {
+typedef struct search_task_req {
     search_ctx_t *ctx;
     uint32_t gen;
+    volatile bool cancel;
     size_t last_count;
     size_t last_src_sum;
     size_t last_done_shards;
@@ -703,7 +779,7 @@ static void search_shard_cb(const legado_book_t *books, size_t count,
 {
     search_task_req_t *req = (search_task_req_t *)c;
     search_ctx_t *ctx = req->ctx;
-    if (ctx->cancel || ctx->destroyed) return;
+    if (req->cancel || ctx->destroyed) return;
 
     req->last_done_shards = done_shards;
     req->last_total_shards = total_shards;
@@ -715,7 +791,7 @@ static void search_shard_cb(const legado_book_t *books, size_t count,
     bool data_changed = (count != req->last_count || src_sum != req->last_src_sum);
 
     search_lock();
-    bool drop = (ctx->destroyed || ctx->cancel || req->gen != ctx->search_gen ||
+    bool drop = (ctx->destroyed || req->cancel || req->gen != ctx->search_gen ||
                  (!data_changed && ctx->ui_pending));
     if (!drop) {
         ctx->ref_cnt++;
@@ -768,13 +844,13 @@ static void search_task_fn(void *arg)
     search_ctx_t *ctx = req->ctx;
     legado_book_t *books = NULL;
     size_t count = 0;
-    esp_err_t err = legado_client_search_sharded(req->keyword, &ctx->cancel,
+    esp_err_t err = legado_client_search_sharded(req->keyword, &req->cancel,
                                                  search_shard_cb, req, &books, &count);
-    if (!ctx->cancel && !ctx->destroyed) {
+    if (!req->cancel && !ctx->destroyed) {
         search_ui_msg_t *m = (search_ui_msg_t *)psram_calloc(1, sizeof(*m));
         if (m != NULL) {
             search_lock();
-            bool send = (!ctx->destroyed && !ctx->cancel && req->gen == ctx->search_gen);
+            bool send = (!ctx->destroyed && !req->cancel && req->gen == ctx->search_gen);
             if (send) ctx->ref_cnt++;
             search_unlock();
             if (send) {
@@ -805,10 +881,15 @@ static void search_task_fn(void *arg)
             }
         }
     }
+    search_lock();
+    if (ctx->active_req == req) {
+        ctx->active_req = NULL;
+    }
+    search_unlock();
     heap_caps_free(books);
     search_ctx_release(ctx);
     heap_caps_free(req);
-    vTaskDelete(NULL);
+    task_psram_exit();
 }
 
 static void show_ime(search_ctx_t *ctx, bool show)
@@ -847,11 +928,8 @@ static void ime_ready_cb(lv_event_t *e)
         ui_toast_show("请先连接 WiFi");
         return;
     }
-    if (ctx->searching) {
-        ctx->cancel = true;
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-    ctx->cancel = false;
+    search_task_req_t *req = (search_task_req_t *)psram_calloc(1, sizeof(*req));
+    if (req == NULL) return;
     ctx->searching = true;
     snprintf(ctx->keyword, sizeof(ctx->keyword), "%s", txt);
     heap_caps_free(ctx->items);
@@ -866,19 +944,25 @@ static void ime_ready_cb(lv_event_t *e)
     show_ime(ctx, false);
     lv_label_set_text(ctx->status_lbl, "正在连接书源分片搜索...");
 
-    search_task_req_t *req = (search_task_req_t *)psram_calloc(1, sizeof(*req));
-    if (req == NULL) return;
     search_lock();
+    if (ctx->active_req != NULL) {
+        ctx->active_req->cancel = true;
+    }
     ctx->search_gen++;
     ctx->ui_pending = false;
     ctx->ref_cnt++;
+    ctx->active_req = req;
     req->ctx = ctx;
     req->gen = ctx->search_gen;
+    req->cancel = false;
     snprintf(req->keyword, sizeof(req->keyword), "%s", ctx->keyword);
     search_unlock();
 
     if (task_create_psram_stack(search_task_fn, "novel_srch", 8192, req, 3, NULL, 0) != pdPASS) {
+        search_lock();
+        if (ctx->active_req == req) ctx->active_req = NULL;
         ctx->searching = false;
+        search_unlock();
         search_ctx_release(ctx);
         heap_caps_free(req);
     }
@@ -943,7 +1027,11 @@ static void search_on_exit(ui_page_t *page)
     lv_obj_t *parent = ui_page_content(page);
     search_ctx_t *ctx = (search_ctx_t *)lv_obj_get_user_data(parent);
     if (ctx != NULL) {
-        ctx->cancel = true;
+        search_lock();
+        if (ctx->active_req != NULL) {
+            ctx->active_req->cancel = true;
+        }
+        search_unlock();
     }
 }
 
@@ -953,7 +1041,10 @@ static void search_on_destroy(void *arg)
     search_lock();
     search_ctx_t *ctx = s_active_search;
     if (ctx != NULL) {
-        ctx->cancel = true;
+        if (ctx->active_req != NULL) {
+            ctx->active_req->cancel = true;
+        }
+        ctx->active_req = NULL;
         ctx->destroyed = true;
         s_active_search = NULL;
     }
@@ -1110,7 +1201,7 @@ static void novel_selftest_task(void *arg)
     }
     heap_caps_free(books);
     ESP_LOGI(T, "=== NOVEL_SELFTEST_PASS ===");
-    vTaskDelete(NULL);
+    task_psram_exit();
 }
 
 void novel_selftest_start(void)

@@ -23,6 +23,7 @@ static volatile bool s_touch_ready = false;
 
 static touch_ready_cb_t s_ready_cb = NULL;
 static void *s_ready_ctx = NULL;
+static portMUX_TYPE s_cb_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* 触摸完整初始化含约 400ms 复位等待，放后台任务避免阻塞开机 */
 static void touch_init_task(void *arg)
@@ -47,12 +48,27 @@ static void touch_init_task(void *arg)
     };
 
     ESP_LOGI(TAG, "Initialize touch controller (background)");
-    ESP_ERROR_CHECK(esp_lcd_touch_new_i2c_cst820(tp_io_handle, &tp_cfg, &tp));
+    esp_err_t err = esp_lcd_touch_new_i2c_cst820(tp_io_handle, &tp_cfg, &tp);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "touch init failed: %s", esp_err_to_name(err));
+        tp = NULL;
+        portENTER_CRITICAL(&s_cb_mux);
+        s_touch_init_task = NULL;
+        portEXIT_CRITICAL(&s_cb_mux);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    portENTER_CRITICAL(&s_cb_mux);
     s_touch_ready = true;
+    touch_ready_cb_t cb = s_ready_cb;
+    void *ctx = s_ready_ctx;
+    s_touch_init_task = NULL;
+    portEXIT_CRITICAL(&s_cb_mux);
 
     ESP_LOGI(TAG, "Touch controller ready");
-    if (s_ready_cb != NULL) {
-        s_ready_cb(tp, s_ready_ctx);
+    if (cb != NULL) {
+        cb(tp, ctx);
     }
     vTaskDelete(NULL);
 }
@@ -109,11 +125,15 @@ esp_lcd_touch_handle_t touch_init(void)
 
 void touch_register_ready_cb(touch_ready_cb_t cb, void *ctx)
 {
+    portENTER_CRITICAL(&s_cb_mux);
     s_ready_cb = cb;
     s_ready_ctx = ctx;
+    bool ready = s_touch_ready;
+    esp_lcd_touch_handle_t handle = tp;
+    portEXIT_CRITICAL(&s_cb_mux);
     /* 注册晚于初始化完成时补发一次 */
-    if (s_touch_ready && cb != NULL) {
-        cb(tp, ctx);
+    if (ready && cb != NULL) {
+        cb(handle, ctx);
     }
 }
 
@@ -126,7 +146,7 @@ void touch_power_off(void)
 {
     if (s_touch_init_task != NULL && !s_touch_ready) {
         ESP_LOGI(TAG, "touch init task still running, waiting...");
-        while (!s_touch_ready) {
+        for (int i = 0; i < 100 && s_touch_init_task != NULL && !s_touch_ready; i++) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
     }

@@ -408,29 +408,19 @@ void lvgl_port_suspend(void)
         return;
     }
 
-    const bool was_paused = (s_tick_pause_start_us >= 0);
-    if (!was_paused) {
-        s_tick_pause_start_us = esp_timer_get_time();
-    }
-
-    /* ⚠ 关键：先拿 LVGL 递归锁，等当前 lv_timer_handler 结束。
-       LVGL 任务在 handler 里会读触摸（I2C0，和 AXP2101 共用）并刷屏；
-       若直接 vTaskSuspend，任务会带着 s_lvgl_mux 和 I2C 总线锁一起冻住：
-         · 息屏后 PMU 中断任务读不到按键 → 双键亮屏偶发失效；
-         · 亮屏时 lvgl_port_lock 永久阻塞 → 屏幕不亮、按键任务卡死；
-         · 关机时 axp2101_power_off 等 I2C 锁超时 → 关不了机。 */
+    /* ⚠ 关键：先拿 LVGL 递归锁，等当前 lv_timer_handler 结束，再冻结 tick 并挂起。 */
     if (s_lvgl_mux == NULL ||
         xSemaphoreTakeRecursive(s_lvgl_mux, pdMS_TO_TICKS(1000)) != pdTRUE) {
         ESP_LOGE(TAG, "LVGL busy >1000ms, refuse to suspend (would deadlock I2C/LVGL)");
-        if (!was_paused) {
-            s_tick_pause_start_us = -1;
-        }
         return;
     }
 
+    if (s_tick_pause_start_us < 0) {
+        s_tick_pause_start_us = esp_timer_get_time();
+    }
     vTaskSuspend(s_lvgl_task);
-    xSemaphoreGiveRecursive(s_lvgl_mux);
     s_suspended = true;
+    xSemaphoreGiveRecursive(s_lvgl_mux);
     ESP_LOGI(TAG, "LVGL task suspended (handler idle, buses released)");
 }
 

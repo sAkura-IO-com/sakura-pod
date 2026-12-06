@@ -44,6 +44,7 @@ static inline int32_t audio_f32_to_s32(float v)
 {
     if (v >= 1.0f) return INT32_MAX;
     if (v <= -1.0f) return INT32_MIN;
+    if (!(v > -1.0f && v < 1.0f)) return 0; /* 防 NaN 溢出转 s32 未定义行为 */
     return (int32_t)(v * AUDIO_S32_SCALE);
 }
 

@@ -47,7 +47,7 @@ static void key_adjust_volume(int8_t delta)
     }
     pod_audio_set_volume((uint8_t)vol);
     config_store_set_volume((uint8_t)vol);   /* 按键调节立即落盘 */
-    if (lvgl_port_lock(0)) {
+    if (!power_service_is_screen_off() && lvgl_port_lock(100)) {
         ui_status_bar_flash_volume((uint8_t)vol);
         lvgl_port_unlock();
     }

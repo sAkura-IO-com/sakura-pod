@@ -289,6 +289,7 @@ static float clamp_f32(float sample)
 {
     if (sample >= 1.0f) return 1.0f;
     if (sample <= -1.0f) return -1.0f;
+    if (!(sample > -1.0f && sample < 1.0f)) return 0.0f; /* NaN 归零防污染 */
     return sample;
 }
 

@@ -26,18 +26,19 @@ static const char *TAG = "sleep_timer";
 #define AWARE_ADD_DEN    1000       /* 追加系数分母 */
 
 /* 当前定时状态：s_minutes=0 表示关闭；s_deadline_us 为绝对到期时刻 */
-static volatile uint32_t s_minutes = 0;
-static volatile int64_t  s_deadline_us = 0;
+static uint32_t s_minutes = 0;
+static int64_t  s_deadline_us = 0;
+static portMUX_TYPE s_sleep_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* 守护任务句柄（供重扫前释放内部 RAM 用，见 sleep_timer_release_task） */
 static TaskHandle_t s_task = NULL;
 
 /* Q15 temporary master gain; never modify the user's persisted volume. */
 #define FADE_UNITY 32768u
-static volatile bool s_fade_active = false;
+static bool     s_fade_active = false;
 static uint16_t s_last_fade_level = FADE_UNITY;
-static volatile bool s_fade_cancelled = false;
-static volatile bool    s_restore_requested = false; /* 取消/延长定时后请求恢复 */
+static bool     s_fade_cancelled = false;
+static bool     s_restore_requested = false; /* 取消/延长定时后请求恢复 */
 
 /* 倒计时任务：到点调用伪关机（不返回）；最后 30 秒执行音量渐降 */
 static void sleep_timer_task(void *arg)
@@ -46,45 +47,56 @@ static void sleep_timer_task(void *arg)
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(SLEEP_CHECK_MS));
 
-        /* 恢复请求：取消/延长定时后由 sleep_timer_set 置位，恢复为渐降前音量（渐降值从不落 NVS，下次开机仍为用户原音量） */
-        if (s_restore_requested) {
-            s_restore_requested = false;
-            if (s_fade_active) {
-                s_fade_active = false;
-                pod_audio_set_fade(FADE_UNITY);
-                s_last_fade_level = FADE_UNITY;
-                ESP_LOGI(TAG, "sleep fade restored");
-            }
+        portENTER_CRITICAL(&s_sleep_mux);
+        bool do_restore = s_restore_requested;
+        s_restore_requested = false;
+        if (do_restore && s_fade_active) {
+            s_fade_active = false;
+        }
+        uint32_t mins = s_minutes;
+        int64_t deadline = s_deadline_us;
+        portEXIT_CRITICAL(&s_sleep_mux);
+
+        /* 恢复请求：取消/延长定时后由 sleep_timer_set 置位，恢复为渐降前音量 */
+        if (do_restore && s_last_fade_level != FADE_UNITY) {
+            pod_audio_set_fade(FADE_UNITY);
+            s_last_fade_level = FADE_UNITY;
+            ESP_LOGI(TAG, "sleep fade restored");
         }
 
-        if (s_minutes == 0) {
+        if (mins == 0) {
             continue;
         }
 
-        int64_t remain_us = s_deadline_us - esp_timer_get_time();
+        int64_t remain_us = deadline - esp_timer_get_time();
         if (remain_us <= 0) {
             /* 睡眠定时到点：按用户意图关机（插电→充电界面待机，否则 PMU 断电） */
             ESP_LOGI(TAG, "sleep timer expired (%u min), shutting down",
-                     (unsigned)s_minutes);
+                     (unsigned)mins);
+            portENTER_CRITICAL(&s_sleep_mux);
             s_minutes = 0;
+            s_fade_active = false;
+            portEXIT_CRITICAL(&s_sleep_mux);
 
             /* Gate every media stream BEFORE restoring gain: no full-volume burst. */
             pod_audio_pause_all();
-            s_fade_active = false;
             pod_audio_set_fade(FADE_UNITY);
             s_last_fade_level = FADE_UNITY;
             fake_shutdown_user_off();
 
-            /* ⚠ 必须跳过下面的渐降段：到点后 remain_us <= 0，若继续用 remain_ms 计算渐降档位… */
             continue;
         }
 
+        portENTER_CRITICAL(&s_sleep_mux);
         if (!s_fade_cancelled && !s_fade_active &&
             remain_us <= (int64_t)VOL_FADE_MS * 1000) {
             s_fade_active = true;
             s_last_fade_level = FADE_UNITY;
         }
-        if (s_fade_active) {
+        bool fading = s_fade_active;
+        portEXIT_CRITICAL(&s_sleep_mux);
+
+        if (fading) {
             const int64_t window_us = (int64_t)VOL_FADE_MS * 1000;
             uint16_t target = remain_us >= window_us ? FADE_UNITY
                               : (uint16_t)(FADE_UNITY * remain_us / window_us);
@@ -169,30 +181,40 @@ uint32_t sleep_timer_boot_autostart_min(void)
 
 void sleep_timer_set(uint32_t minutes)
 {
+    int64_t dl = (minutes == 0) ? 0
+                                : esp_timer_get_time() + (int64_t)minutes * 60 * 1000000LL;
+    portENTER_CRITICAL(&s_sleep_mux);
     s_fade_cancelled = false;
+    s_minutes = minutes;
+    s_deadline_us = dl;
+    s_restore_requested = true;
+    portEXIT_CRITICAL(&s_sleep_mux);
+
     if (minutes == 0) {
-        s_minutes = 0;
         ESP_LOGI(TAG, "sleep timer cancelled");
     } else {
-        s_minutes = minutes;
-        s_deadline_us = esp_timer_get_time() + (int64_t)minutes * 60 * 1000000LL;
         ESP_LOGI(TAG, "sleep timer set: %u min", (unsigned)minutes);
     }
-    /* Always request restoration: the worker may be entering a fade concurrently. */
-    s_restore_requested = true;
 }
 
 uint32_t sleep_timer_get_minutes(void)
 {
-    return s_minutes;
+    portENTER_CRITICAL(&s_sleep_mux);
+    uint32_t m = s_minutes;
+    portEXIT_CRITICAL(&s_sleep_mux);
+    return m;
 }
 
 uint32_t sleep_timer_get_remaining_s(void)
 {
-    if (s_minutes == 0) {
+    portENTER_CRITICAL(&s_sleep_mux);
+    uint32_t mins = s_minutes;
+    int64_t dl = s_deadline_us;
+    portEXIT_CRITICAL(&s_sleep_mux);
+    if (mins == 0) {
         return 0;
     }
-    int64_t remain = s_deadline_us - esp_timer_get_time();
+    int64_t remain = dl - esp_timer_get_time();
     if (remain <= 0) {
         return 0;   /* 已到点（任务即将触发关机），UI 显示 0 即可 */
     }
@@ -202,19 +224,30 @@ uint32_t sleep_timer_get_remaining_s(void)
 
 bool sleep_timer_is_active(void)
 {
-    return s_minutes > 0;
+    return sleep_timer_get_minutes() > 0;
 }
 
 bool sleep_timer_fade_is_active(void)
 {
-    return s_fade_active;
+    portENTER_CRITICAL(&s_sleep_mux);
+    bool a = s_fade_active;
+    portEXIT_CRITICAL(&s_sleep_mux);
+    return a;
 }
 
 void sleep_timer_fade_cancel(void)
 {
-    if (s_fade_active) {
-        s_fade_cancelled = true; /* do not immediately re-enter the same fade window */
+    portENTER_CRITICAL(&s_sleep_mux);
+    bool was_active = s_fade_active;
+    if (was_active) {
+        s_fade_cancelled = true;
+        s_fade_active = false;
         s_restore_requested = true;
+    }
+    portEXIT_CRITICAL(&s_sleep_mux);
+    if (was_active) {
+        pod_audio_set_fade(FADE_UNITY);
+        s_last_fade_level = FADE_UNITY;
         ESP_LOGI(TAG, "sleep fade cancelled (user override)");
     }
 }
@@ -222,41 +255,49 @@ void sleep_timer_fade_cancel(void)
 /* 清醒感知：用户动作（切歌/播放控制/点歌等）触发睡眠定时加时 */
 void sleep_timer_note_activity(void)
 {
-    if (s_minutes == 0) {
-        return;                              /* 未开启定时 */
-    }
     if (!config_store_get_sleep_awake()) {
         return;                              /* 清醒感知关闭 */
     }
     int64_t now = esp_timer_get_time();
 
-    /* 触发前的剩余时间（旧的到期时刻 - 现在），用于计算追加量与日志对比 */
+    portENTER_CRITICAL(&s_sleep_mux);
+    uint32_t mins = s_minutes;
+    if (mins == 0) {
+        portEXIT_CRITICAL(&s_sleep_mux);
+        return;                              /* 未开启定时 */
+    }
     int64_t old_remain_us = s_deadline_us - now;
     if (old_remain_us < 0) {
-        old_remain_us = 0;                   /* 兜底：不为负 */
+        old_remain_us = 0;
     }
-
-    /* 追加量 =(总时长 - 当前剩余) × 0.382（整数运算，避免浮点） */
-    int64_t total_us = (int64_t)s_minutes * 60 * 1000000LL;
+    int64_t total_us = (int64_t)mins * 60 * 1000000LL;
     int64_t add_us   = (total_us - old_remain_us)
                        * AWARE_ADD_NUM / AWARE_ADD_DEN;
     if (add_us < 0) {
         add_us = 0;
     }
     int64_t remain_us = old_remain_us + add_us;
-
     s_deadline_us = now + remain_us;
-    /* 保留 1 位小数：整数秒取整会把 <1s 的增量显示成 0，误导排查 */
+    bool need_restore = (remain_us > (int64_t)VOL_FADE_MS * 1000 && s_fade_active);
+    if (remain_us > (int64_t)VOL_FADE_MS * 1000) {
+        s_fade_cancelled = false;
+    }
+    if (need_restore) {
+        s_fade_active = false;
+        s_restore_requested = true;
+    }
+    portEXIT_CRITICAL(&s_sleep_mux);
+
     ESP_LOGI(TAG, "sleep aware: remaining %.1f s -> %.1f s (adds %.1f s, "
                   "total %u min)",
              (double)(old_remain_us / 100000) / 10.0,
              (double)(remain_us / 100000) / 10.0,
              (double)(add_us / 100000) / 10.0,
-             (unsigned)s_minutes);
+             (unsigned)mins);
 
-    /* 加时后剩余回到渐降窗口之外：若正在渐降，请求任务恢复渐降前音量 */
-    if (remain_us > (int64_t)VOL_FADE_MS * 1000 && s_fade_active) {
-        s_restore_requested = true;
+    if (need_restore) {
+        pod_audio_set_fade(FADE_UNITY);
+        s_last_fade_level = FADE_UNITY;
         ESP_LOGI(TAG, "sleep aware: remain > fade window, restore volume");
     }
 }

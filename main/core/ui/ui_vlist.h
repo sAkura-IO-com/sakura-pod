@@ -45,6 +45,9 @@ void ui_vlist_row_set_highlight(lv_obj_t *row, bool on);
  * 传 NULL 恢复默认的 body/caption 字体。 */
 void ui_vlist_set_text_font(ui_vlist_t *v, const lv_font_t *font);
 
+/* 启用/暂停行标题循环滚动（离开页面时暂停以节省 LVGL 动画开销） */
+void ui_vlist_set_marquee(ui_vlist_t *v, bool on);
+
 /* 设置行间距（每行显示高度 = row_h - gap，默认 0） */
 void ui_vlist_set_row_gap(ui_vlist_t *v, int32_t gap);
 

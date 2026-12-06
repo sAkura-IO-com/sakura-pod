@@ -5,6 +5,7 @@
 #include "core/ui/ui_header.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #include "core/api/pod_time.h"
 #include "core/ui/ui_font.h"
@@ -24,7 +25,9 @@ static void time_tick_cb(lv_timer_t *t)
     } else {
         snprintf(buf, sizeof(buf), "--:--");
     }
-    lv_label_set_text(label, buf);
+    if (strcmp(lv_label_get_text(label), buf) != 0) {
+        lv_label_set_text(label, buf);
+    }
 }
 
 static void header_delete_cb(lv_event_t *e)
@@ -80,7 +83,8 @@ void ui_header_set_title(lv_obj_t *header, const char *title)
         return;
     }
     lv_obj_t *label = lv_obj_get_child(header, 0);
-    if (label != NULL) {
-        lv_label_set_text(label, title != NULL ? title : "");
+    const char *txt = title != NULL ? title : "";
+    if (label != NULL && strcmp(lv_label_get_text(label), txt) != 0) {
+        lv_label_set_text(label, txt);
     }
 }

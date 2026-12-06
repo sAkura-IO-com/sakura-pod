@@ -381,23 +381,40 @@ esp_err_t adts_seek_seconds(adts_state_t *st, uint32_t seconds)
         if (c != 0xFF) {
             continue;
         }
+        uint64_t candidate = probe + scanned - 1;
         h[0] = (uint8_t)c;
         if (fread(h + 1, 1, ADTS_HEADER_BYTES - 1, st->fp) != ADTS_HEADER_BYTES - 1) {
             break;
         }
-        scanned += ADTS_HEADER_BYTES - 1;
         attempts++;
         adts_header_t hdr = {0};
         char dummy_err[96] = "";
         if (adts_parse_header(h, &hdr, dummy_err, sizeof(dummy_err)) == ESP_OK &&
             hdr.sample_rate == st->sample_rate && hdr.channels == st->channels &&
-            hdr.profile == st->profile) {
-            uint64_t found = probe + scanned - ADTS_HEADER_BYTES;
-            if (found + hdr.frame_length <= st->file_size) {
-                st->cur_offset = found;
+            hdr.profile == st->profile &&
+            candidate + hdr.frame_length <= st->file_size) {
+            bool verified = true;
+            uint64_t next_off = candidate + hdr.frame_length;
+            if (next_off + ADTS_HEADER_BYTES <= st->file_size &&
+                !adts_is_trailing_tag(st->fp, next_off, st->file_size)) {
+                uint8_t h2[ADTS_HEADER_BYTES];
+                adts_header_t hdr2 = {0};
+                if (fseek(st->fp, (long)next_off, SEEK_SET) != 0 ||
+                    fread(h2, 1, sizeof(h2), st->fp) != sizeof(h2) ||
+                    adts_parse_header(h2, &hdr2, dummy_err, sizeof(dummy_err)) != ESP_OK ||
+                    !adts_header_same(&hdr, &hdr2)) {
+                    verified = false;
+                }
+            }
+            if (verified) {
+                st->cur_offset = candidate;
                 st->cur_frame = target_frame;   /* 近似值，仅用于状态一致性 */
                 return ESP_OK;
             }
+        }
+        /* 回退到候选 0xFF 的下一字节，防止伪同步字跳过紧随其后的真帧头 */
+        if (fseek(st->fp, (long)(candidate + 1), SEEK_SET) != 0) {
+            break;
         }
     }
     /* 重同步失败：不改变游标，由上层继续播放当前位置 */

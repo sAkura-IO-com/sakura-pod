@@ -47,6 +47,8 @@ esp_err_t net_infra_shutdown(uint32_t timeout_ms);
 /* 非阻塞发起拆除，随后可与其他停机步骤并行，最后调用 wait。 */
 esp_err_t net_infra_shutdown_begin(void);
 esp_err_t net_infra_shutdown_wait(uint32_t timeout_ms);
+/* 取消未完成的关机WiFi停机请求，恢复正常事件循环 */
+void net_infra_shutdown_abort(void);
 
 #ifdef __cplusplus
 }

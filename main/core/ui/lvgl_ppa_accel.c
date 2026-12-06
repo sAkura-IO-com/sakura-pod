@@ -335,8 +335,7 @@ static void ppa_blend_handler(lv_draw_task_t *t, const lv_draw_sw_blend_dsc_t *d
     }
 
     /* 复杂 mask（圆角、渐变、字形以外的遮罩）PPA 不支持，直接回退 */
-    if(dsc->mask_buf != NULL && dsc->mask_res != LV_DRAW_SW_MASK_RES_FULL_COVER &&
-       dsc->mask_res != LV_DRAW_SW_MASK_RES_UNKNOWN) {
+    if(dsc->mask_buf != NULL && dsc->mask_res != LV_DRAW_SW_MASK_RES_FULL_COVER) {
 #if CONFIG_UI_PPA_STATS
         s_stat_masked++;
         s_stat_mask_px += lv_area_get_size(&area);

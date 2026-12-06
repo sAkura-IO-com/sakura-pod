@@ -27,9 +27,9 @@ static const char *TAG = "novel_cache";
 #define SHELF_PATH "/sdcard/novel/bookshelf.json"
 
 static SemaphoreHandle_t s_io_lock;
-static volatile uint32_t s_prefetch_gen;
-static TaskHandle_t s_prefetch_task;
-static volatile bool s_shelf_dirty;
+static portMUX_TYPE s_lock_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_prefetch_gen;
+static bool s_shelf_dirty;
 
 typedef struct {
     uint32_t gen;
@@ -42,8 +42,17 @@ typedef struct {
 
 static void ensure_lock(void)
 {
+    if (__atomic_load_n(&s_io_lock, __ATOMIC_ACQUIRE) != NULL) return;
+    SemaphoreHandle_t m = xSemaphoreCreateMutex();
+    if (m == NULL) return;
+    portENTER_CRITICAL(&s_lock_mux);
     if (s_io_lock == NULL) {
-        s_io_lock = xSemaphoreCreateMutex();
+        __atomic_store_n(&s_io_lock, m, __ATOMIC_RELEASE);
+        m = NULL;
+    }
+    portEXIT_CRITICAL(&s_lock_mux);
+    if (m != NULL) {
+        vSemaphoreDelete(m);
     }
 }
 
@@ -128,13 +137,40 @@ static char *read_file_psram(const char *path, size_t *out_len)
 
 static esp_err_t write_file_str(const char *path, const char *data, size_t len)
 {
-    FILE *fp = fopen(path, "wb");
+    if (path == NULL || (len > 0 && data == NULL)) return ESP_ERR_INVALID_ARG;
+    char tmp[264];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) {
+        FILE *fp = fopen(path, "wb");
+        if (fp == NULL) return ESP_FAIL;
+        size_t wr = len > 0 ? fwrite(data, 1, len, fp) : 0;
+        fflush(fp);
+        fsync(fileno(fp));
+        fclose(fp);
+        return (wr == len) ? ESP_OK : ESP_FAIL;
+    }
+    FILE *fp = fopen(tmp, "wb");
     if (fp == NULL) {
         return ESP_FAIL;
     }
-    size_t wr = fwrite(data, 1, len, fp);
-    fclose(fp);
-    return (wr == len) ? ESP_OK : ESP_FAIL;
+    size_t wr = len > 0 ? fwrite(data, 1, len, fp) : 0;
+    bool io_ok = (wr == len) && (fflush(fp) == 0);
+    if (io_ok) {
+        (void)fsync(fileno(fp));
+    }
+    if (fclose(fp) != 0) io_ok = false;
+    if (!io_ok) {
+        remove(tmp);
+        return ESP_FAIL;
+    }
+    if (rename(tmp, path) != 0) {
+        remove(path);
+        if (rename(tmp, path) != 0) {
+            remove(tmp);
+            return ESP_FAIL;
+        }
+    }
+    return ESP_OK;
 }
 
 void novel_cache_make_id(const char *name, const char *author,
@@ -342,7 +378,7 @@ esp_err_t novel_cache_shelf_upsert(const novel_shelf_entry_t *entry)
 
     esp_err_t err = shelf_save_locked(entries, cnt);
     if (err == ESP_OK) {
-        s_shelf_dirty = true;
+        __atomic_store_n(&s_shelf_dirty, true, __ATOMIC_RELAXED);
     }
     heap_caps_free(entries);
     xSemaphoreGive(s_io_lock);
@@ -352,6 +388,7 @@ esp_err_t novel_cache_shelf_upsert(const novel_shelf_entry_t *entry)
 esp_err_t novel_cache_shelf_remove(const char *book_id)
 {
     if (book_id == NULL) return ESP_ERR_INVALID_ARG;
+    novel_cache_stop_prefetch();
     ensure_lock();
     xSemaphoreTake(s_io_lock, portMAX_DELAY);
 
@@ -369,7 +406,7 @@ esp_err_t novel_cache_shelf_remove(const char *book_id)
     }
     esp_err_t err = shelf_save_locked(entries, cnt);
     if (err == ESP_OK) {
-        s_shelf_dirty = true;
+        __atomic_store_n(&s_shelf_dirty, true, __ATOMIC_RELAXED);
     }
     heap_caps_free(entries);
 
@@ -401,7 +438,7 @@ esp_err_t novel_cache_update_progress(const char *book_id, int32_t cur_chapter,
             entries[i].scroll_y = scroll_y;
             err = shelf_save_locked(entries, cnt);
             if (err == ESP_OK) {
-                s_shelf_dirty = true;
+                __atomic_store_n(&s_shelf_dirty, true, __ATOMIC_RELAXED);
             }
             break;
         }
@@ -434,7 +471,7 @@ esp_err_t novel_cache_switch_source(const char *book_id, size_t new_source_idx)
                 entries[i].cur_source = new_source_idx;
             }
             if (shelf_save_locked(entries, cnt) == ESP_OK) {
-                s_shelf_dirty = true;
+                __atomic_store_n(&s_shelf_dirty, true, __ATOMIC_RELAXED);
             }
             break;
         }
@@ -446,9 +483,7 @@ esp_err_t novel_cache_switch_source(const char *book_id, size_t new_source_idx)
 
 bool novel_cache_shelf_consume_dirty(void)
 {
-    bool d = s_shelf_dirty;
-    s_shelf_dirty = false;
-    return d;
+    return __atomic_exchange_n(&s_shelf_dirty, false, __ATOMIC_ACQ_REL);
 }
 
 bool novel_cache_get_cover(const char *book_id, const char *cover_url,
@@ -655,12 +690,43 @@ esp_err_t novel_cache_load_chapter(const char *book_id, const char *source_id,
     size_t len = 0;
     esp_err_t err = legado_client_fetch_chapter(source_id, book_url, index, &txt, &len);
     if (err == ESP_OK && txt != NULL) {
-        ensure_book_dirs(book_id);
-        write_file_str(ch_path, txt, len);
+        if (len > 0) {
+            ensure_book_dirs(book_id);
+            write_file_str(ch_path, txt, len);
+        }
         *out_text = txt;
         if (out_len) *out_len = len;
     }
     return err;
+}
+
+static bool prefetch_one(const prefetch_req_t *req, uint32_t my_gen, int32_t idx)
+{
+    if (__atomic_load_n(&s_prefetch_gen, __ATOMIC_ACQUIRE) != my_gen) return false;
+    if (idx < 0 || idx >= req->total_chapters) return true;
+    net_status_t ns;
+    net_infra_get_status(&ns);
+    if (!ns.wifi_connected) return false;
+
+    char ch_path[128];
+    snprintf(ch_path, sizeof(ch_path), "%s/%s/chapters/%ld.txt",
+             NOVEL_ROOT, req->book_id, (long)idx);
+    if (file_exists(ch_path)) return true;
+
+    char *txt = NULL;
+    size_t len = 0;
+    if (legado_client_fetch_chapter(req->source_id, req->book_url,
+                                    idx, &txt, &len) == ESP_OK &&
+        txt != NULL) {
+        if (__atomic_load_n(&s_prefetch_gen, __ATOMIC_ACQUIRE) == my_gen && len > 0) {
+            ensure_book_dirs(req->book_id);
+            write_file_str(ch_path, txt, len);
+            ESP_LOGI(TAG, "prefetched %s ch %ld", req->book_id, (long)idx);
+        }
+        heap_caps_free(txt);
+    }
+    vTaskDelay(pdMS_TO_TICKS(120));
+    return __atomic_load_n(&s_prefetch_gen, __ATOMIC_ACQUIRE) == my_gen;
 }
 
 static void prefetch_task_fn(void *arg)
@@ -674,45 +740,30 @@ static void prefetch_task_fn(void *arg)
     if (total <= 0) {
         goto done;
     }
+    if (center < 0) center = 0;
+    if (center >= total) center = total - 1;
 
-    /* 以 center 为中心螺旋向外预缓存：N+1, N-1, N+2, N-2, ... 直到全书缓存完毕 */
-    for (int32_t d = 0; d <= total; d++) {
-        if (s_prefetch_gen != my_gen) break;
-        int32_t candidates[2] = {center + d, center - d};
-        int cnt = (d == 0) ? 1 : 2;
-        for (int k = 0; k < cnt; k++) {
-            if (s_prefetch_gen != my_gen) break;
-            net_status_t ns;
-            net_infra_get_status(&ns);
-            if (!ns.wifi_connected) {
-                goto done;
-            }
-            int32_t idx = candidates[k];
-            if (idx < 0 || idx >= total) continue;
-
-            char ch_path[128];
-            snprintf(ch_path, sizeof(ch_path), "%s/%s/chapters/%ld.txt",
-                     NOVEL_ROOT, req->book_id, (long)idx);
-            if (file_exists(ch_path)) continue;
-
-            char *txt = NULL;
-            size_t len = 0;
-            if (legado_client_fetch_chapter(req->source_id, req->book_url,
-                                            idx, &txt, &len) == ESP_OK && txt != NULL) {
-                write_file_str(ch_path, txt, len);
-                heap_caps_free(txt);
-                ESP_LOGI(TAG, "prefetched %s ch %ld", req->book_id, (long)idx);
-            }
-            vTaskDelay(pdMS_TO_TICKS(120));
-        }
+    /* 优先向后预缓存 8 章，再向前预缓存 2 章，之后继续向后/向前补全其余章节 */
+    int32_t fwd_prio = center + 8;
+    if (fwd_prio >= total) fwd_prio = total - 1;
+    for (int32_t idx = center; idx <= fwd_prio; idx++) {
+        if (!prefetch_one(req, my_gen, idx)) goto done;
+    }
+    int32_t back_prio = center - 2;
+    if (back_prio < 0) back_prio = 0;
+    for (int32_t idx = center - 1; idx >= back_prio; idx--) {
+        if (!prefetch_one(req, my_gen, idx)) goto done;
+    }
+    for (int32_t idx = fwd_prio + 1; idx < total; idx++) {
+        if (!prefetch_one(req, my_gen, idx)) goto done;
+    }
+    for (int32_t idx = back_prio - 1; idx >= 0; idx--) {
+        if (!prefetch_one(req, my_gen, idx)) goto done;
     }
 
 done:
-    free(req);
-    if (s_prefetch_gen == my_gen) {
-        s_prefetch_task = NULL;
-    }
-    vTaskDelete(NULL);
+    heap_caps_free(req);
+    task_psram_exit();
 }
 
 void novel_cache_start_prefetch(const char *book_id, const char *source_id,
@@ -728,21 +779,24 @@ void novel_cache_start_prefetch(const char *book_id, const char *source_id,
     if (!ns.wifi_connected) {
         return;
     }
-    s_prefetch_gen++;
-    prefetch_req_t *req = (prefetch_req_t *)calloc(1, sizeof(prefetch_req_t));
+    uint32_t gen = __atomic_add_fetch(&s_prefetch_gen, 1, __ATOMIC_ACQ_REL);
+    prefetch_req_t *req = (prefetch_req_t *)heap_caps_calloc(
+        1, sizeof(prefetch_req_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (req == NULL) return;
-    req->gen = s_prefetch_gen;
+    req->gen = gen;
     snprintf(req->book_id, sizeof(req->book_id), "%s", book_id);
     snprintf(req->source_id, sizeof(req->source_id), "%s", source_id);
     snprintf(req->book_url, sizeof(req->book_url), "%s", book_url);
     req->center_idx = center_idx;
     req->total_chapters = total_chapters;
 
-    task_create_psram_stack(prefetch_task_fn, "novel_pre", 8192, req, 2,
-                            &s_prefetch_task, 0);
+    if (task_create_psram_stack(prefetch_task_fn, "novel_pre", 8192, req, 2,
+                                NULL, 0) != pdPASS) {
+        heap_caps_free(req);
+    }
 }
 
 void novel_cache_stop_prefetch(void)
 {
-    s_prefetch_gen++;
+    __atomic_add_fetch(&s_prefetch_gen, 1, __ATOMIC_ACQ_REL);
 }

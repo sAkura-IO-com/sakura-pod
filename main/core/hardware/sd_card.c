@@ -140,22 +140,8 @@ esp_err_t sd_card_deinit(void)
         return ESP_OK;
     }
 
-    /* 深睡前先取消选中卡（CMD7, RCA=0）→ 卡进入 Standby 状态… */
-    sdmmc_command_t cmd = {
-        .opcode = MMC_SELECT_CARD,
-        .arg = 0,                 /* RCA=0 = 取消选中 */
-        .flags = SCF_RSP_R1,
-        .timeout_ms = 1000,
-    };
-    esp_err_t ret = s_card->host.do_transaction(s_card->host.slot, &cmd);
-    if (ret == ESP_OK) {
-        ESP_LOGI(TAG, "SD card deselected (CMD7, standby)");
-    } else {
-        ESP_LOGW(TAG, "CMD7 deselect failed: %s", esp_err_to_name(ret));
-    }
-
-    /* 卸载 FAT 文件系统并释放 SDMMC 主机（deepsleep 前降低外设功耗） */
-    ret = esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_card);
+    /* 先卸载 FAT（刷新脏缓存与文件句柄），再释放 SDMMC 主机，避免 CMD7 提前取消选中引发超时 */
+    esp_err_t ret = esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_card);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "SD card unmount failed: %s", esp_err_to_name(ret));
         return ret;

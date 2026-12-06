@@ -7,6 +7,8 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "ff.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "fat_fast";
 
@@ -27,13 +29,42 @@ static struct {
     FATFS *fs;
 } s_idx;
 
+static SemaphoreHandle_t s_idx_mux;
+static portMUX_TYPE s_idx_init_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void ff_lock(void)
+{
+    if (s_idx_mux == NULL) {
+        SemaphoreHandle_t m = xSemaphoreCreateMutex();
+        portENTER_CRITICAL(&s_idx_init_mux);
+        if (s_idx_mux == NULL) {
+            s_idx_mux = m;
+            m = NULL;
+        }
+        portEXIT_CRITICAL(&s_idx_init_mux);
+        if (m != NULL) vSemaphoreDelete(m);
+    }
+    if (s_idx_mux != NULL) {
+        xSemaphoreTake(s_idx_mux, portMAX_DELAY);
+    }
+}
+
+static void ff_unlock(void)
+{
+    if (s_idx_mux != NULL) {
+        xSemaphoreGive(s_idx_mux);
+    }
+}
+
 void fat_fast_dir_end(void)
 {
+    ff_lock();
     free(s_idx.entries);
     s_idx.entries = NULL;
     s_idx.count = 0;
     s_idx.dir[0] = '\0';
     s_idx.fs = NULL;
+    ff_unlock();
 }
 
 void fat_fast_dir_begin(const char *vfs_dir_path)
@@ -98,10 +129,12 @@ void fat_fast_dir_begin(const char *vfs_dir_path)
         free(entries);
         return;
     }
+    ff_lock();
     snprintf(s_idx.dir, sizeof(s_idx.dir), "%s", vfs_dir_path);
     s_idx.entries = entries;
     s_idx.count = n;
     s_idx.fs = fs;
+    ff_unlock();
 }
 
 typedef struct {
@@ -148,22 +181,35 @@ static int ff_close(void *cookie)
 
 FILE *fat_fast_open(const char *full_path)
 {
-    if (s_idx.entries == NULL || full_path == NULL) return NULL;
+    if (full_path == NULL) return NULL;
+    ff_lock();
+    if (s_idx.entries == NULL) {
+        ff_unlock();
+        return NULL;
+    }
     const size_t dlen = strlen(s_idx.dir);
     if (strncmp(full_path, s_idx.dir, dlen) != 0 || full_path[dlen] != '/') {
+        ff_unlock();
         return NULL;
     }
     const char *name = full_path + dlen + 1;
-    if (strchr(name, '/') != NULL) return NULL;
+    if (strchr(name, '/') != NULL) {
+        ff_unlock();
+        return NULL;
+    }
 
-    const ff_entry_t *hit = NULL;
+    ff_entry_t hit = {0};
+    bool found = false;
     for (unsigned i = 0; i < s_idx.count; i++) {
         if (strcmp(s_idx.entries[i].name, name) == 0) {
-            hit = &s_idx.entries[i];
+            hit = s_idx.entries[i];
+            found = true;
             break;
         }
     }
-    if (hit == NULL) return NULL;
+    FATFS *fs = s_idx.fs;
+    ff_unlock();
+    if (!found || fs == NULL) return NULL;
 
     /* FIL 的扇区缓冲会直接进 SDMMC DMA，必须放内部 DMA 可用内存。
        FF_USE_DYN_BUFFERS=1：buf 是动态指针，f_lseek 不会替它分配，
@@ -182,12 +228,12 @@ FILE *fat_fast_open(const char *full_path)
         free(file);
         return NULL;
     }
-    f->obj.fs = s_idx.fs;
-    f->obj.id = s_idx.fs->id;
+    f->obj.fs = fs;
+    f->obj.id = fs->id;
     f->obj.attr = AM_ARC;
-    f->obj.sclust = hit->clust;
-    f->obj.objsize = hit->size;
-    f->obj.stat = hit->stat;
+    f->obj.sclust = hit.clust;
+    f->obj.objsize = hit.size;
+    f->obj.stat = hit.stat;
     f->flag = FA_READ;
     FILE *fp = funopen(file, ff_read, NULL, ff_seek, ff_close);
     if (fp == NULL) {

@@ -52,12 +52,17 @@ static void sample_now(void)
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
     s_info = snap;
+    uint8_t nsubs = s_sub_count;
+    sub_t subs[POD_POWER_MAX_SUBS];
+    for (uint8_t i = 0; i < nsubs; i++) {
+        subs[i] = s_subs[i];
+    }
     if (s_lock != NULL) {
         xSemaphoreGive(s_lock);
     }
-    for (uint8_t i = 0; i < s_sub_count; i++) {
-        if (s_subs[i].cb != NULL) {
-            s_subs[i].cb(&snap, s_subs[i].ctx);
+    for (uint8_t i = 0; i < nsubs; i++) {
+        if (subs[i].cb != NULL) {
+            subs[i].cb(&snap, subs[i].ctx);
         }
     }
 }
@@ -86,7 +91,10 @@ esp_err_t pod_power_init(void)
     s_inited = true;
     sample_now();
 
-    task_create_psram_stack(power_task, "pod_power", 4096, NULL, 4, NULL, 0);
+    if (task_create_psram_stack(power_task, "pod_power", 4096, NULL, 4,
+                                NULL, 0) != pdPASS) {
+        ESP_LOGE(TAG, "create pod_power task failed");
+    }
     ESP_LOGI(TAG, "power service ready (battery %s)",
              battery_is_available() ? "available" : "unavailable");
     return battery_is_available() ? ESP_OK : ESP_ERR_NOT_FOUND;
@@ -115,12 +123,20 @@ bool pod_power_battery(pod_battery_t *out)
 void pod_power_subscribe(void (*cb)(const pod_battery_t *info, void *ctx),
                          void *ctx)
 {
-    if (cb == NULL || s_sub_count >= POD_POWER_MAX_SUBS) {
+    if (cb == NULL) {
         return;
     }
-    s_subs[s_sub_count].cb = cb;
-    s_subs[s_sub_count].ctx = ctx;
-    s_sub_count++;
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
+    if (s_sub_count < POD_POWER_MAX_SUBS) {
+        s_subs[s_sub_count].cb = cb;
+        s_subs[s_sub_count].ctx = ctx;
+        s_sub_count++;
+    }
+    if (s_lock != NULL) {
+        xSemaphoreGive(s_lock);
+    }
 }
 
 esp_err_t pod_power_off(void)

@@ -83,7 +83,7 @@ static void cover_stress_task(void *arg)
     }
     if (total == 0) {
         ESP_LOGE(TAG, "no songs after wait, stress test aborted");
-        vTaskDelete(NULL);
+        task_psram_exit();
         return;
     }
     ESP_LOGW(TAG, "start: %u songs, endless loop", (unsigned)total);

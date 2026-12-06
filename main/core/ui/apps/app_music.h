@@ -24,6 +24,9 @@ void music_library_start(void);
  * 超时返回 ESP_ERR_TIMEOUT，调用方必须保留 SD 挂载；屏障不随失败解除。 */
 esp_err_t music_background_quiesce(uint32_t timeout_ms);
 
+/* 取消关机时解除后台读取屏障 */
+void music_background_resume(void);
+
 #ifdef __cplusplus
 }
 #endif

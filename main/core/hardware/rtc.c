@@ -4,11 +4,28 @@
 
 #include "core/hardware/touch.h"   /* touch_get_i2c_bus()：I²C0 总线由触摸驱动创建 */
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "rtc";
 
 static i2c_master_dev_handle_t s_dev = NULL;
 static bool s_ready = false;
+static SemaphoreHandle_t s_rtc_mux = NULL;
+
+static void rtc_lock(void)
+{
+    if (s_rtc_mux != NULL) {
+        xSemaphoreTakeRecursive(s_rtc_mux, portMAX_DELAY);
+    }
+}
+
+static void rtc_unlock(void)
+{
+    if (s_rtc_mux != NULL) {
+        xSemaphoreGiveRecursive(s_rtc_mux);
+    }
+}
 
 /* ------------------------------------------------------------------ */
 /* 底层寄存器访问                                                      */
@@ -21,7 +38,10 @@ esp_err_t rtc_write_reg(uint8_t reg, uint8_t val)
     }
     /* 指针 + 数据一次事务（datasheet Figure 22） */
     uint8_t buf[2] = { reg, val };
-    return i2c_master_transmit(s_dev, buf, sizeof(buf), RTC_I2C_TIMEOUT_MS);
+    rtc_lock();
+    esp_err_t err = i2c_master_transmit(s_dev, buf, sizeof(buf), RTC_I2C_TIMEOUT_MS);
+    rtc_unlock();
+    return err;
 }
 
 esp_err_t rtc_read_reg(uint8_t reg, uint8_t *val)
@@ -30,7 +50,10 @@ esp_err_t rtc_read_reg(uint8_t reg, uint8_t *val)
         return ESP_ERR_INVALID_STATE;
     }
     /* 写指针 + repeated START + 读 1 字节（datasheet Figure 23） */
-    return i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, RTC_I2C_TIMEOUT_MS);
+    rtc_lock();
+    esp_err_t err = i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, RTC_I2C_TIMEOUT_MS);
+    rtc_unlock();
+    return err;
 }
 
 static esp_err_t rtc_read_regs(uint8_t reg, uint8_t *buf, size_t len)
@@ -39,7 +62,10 @@ static esp_err_t rtc_read_regs(uint8_t reg, uint8_t *buf, size_t len)
         return ESP_ERR_INVALID_STATE;
     }
     /* 新驱动一次事务完成"写指针 + repeated START + 连续读"，芯片地址自增 */
-    return i2c_master_transmit_receive(s_dev, &reg, 1, buf, len, RTC_I2C_TIMEOUT_MS);
+    rtc_lock();
+    esp_err_t err = i2c_master_transmit_receive(s_dev, &reg, 1, buf, len, RTC_I2C_TIMEOUT_MS);
+    rtc_unlock();
+    return err;
 }
 
 static esp_err_t rtc_write_regs(uint8_t reg, const uint8_t *data, size_t len)
@@ -51,7 +77,10 @@ static esp_err_t rtc_write_regs(uint8_t reg, const uint8_t *data, size_t len)
     uint8_t buf[8];
     buf[0] = reg;
     memcpy(&buf[1], data, len);
-    return i2c_master_transmit(s_dev, buf, len + 1, RTC_I2C_TIMEOUT_MS);
+    rtc_lock();
+    esp_err_t err = i2c_master_transmit(s_dev, buf, len + 1, RTC_I2C_TIMEOUT_MS);
+    rtc_unlock();
+    return err;
 }
 
 /* BCD 与字段校验 */
@@ -189,6 +218,9 @@ esp_err_t rtc_init(void)
     if (s_ready) {
         return ESP_OK;
     }
+    if (s_rtc_mux == NULL) {
+        s_rtc_mux = xSemaphoreCreateRecursiveMutex();
+    }
 
     /* ⚠ 复用触摸驱动创建的 I²C0 总线，绝不能再 i2c_new_master_bus(I2C_NUM_0)：同一端口重复初始化会失败… */
     i2c_master_bus_handle_t bus = touch_get_i2c_bus();
@@ -291,13 +323,16 @@ esp_err_t rtc_set_time(const rtc_time_t *t)
     }
 
     /* 1  置 STOP=1：让分频链停住，写时间时不会被进位打断 */
+    rtc_lock();
     uint8_t c1 = 0;
     esp_err_t err = rtc_read_reg(RTC_REG_CONTROL_1, &c1);
     if (err != ESP_OK) {
+        rtc_unlock();
         return err;
     }
     err = rtc_write_reg(RTC_REG_CONTROL_1, (uint8_t)(c1 | RTC_C1_STOP));
     if (err != ESP_OK) {
+        rtc_unlock();
         return err;
     }
 
@@ -320,11 +355,13 @@ esp_err_t rtc_set_time(const rtc_time_t *t)
     if (err != ESP_OK) {
         /* 失败也要把 STOP 放掉，否则 RTC 永远停走 */
         rtc_write_reg(RTC_REG_CONTROL_1, (uint8_t)(c1 & ~RTC_C1_STOP));
+        rtc_unlock();
         return err;
     }
 
     /* 3  清 STOP 开始走时。注意：释放后第一次 +1 秒在 0.5078s 之后 F0/F1 两级分频器不复位… */
     err = rtc_write_reg(RTC_REG_CONTROL_1, (uint8_t)(c1 & ~RTC_C1_STOP));
+    rtc_unlock();
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "time set: %04u-%02u-%02u %02u:%02u:%02u wd=%u",
                  t->year, t->month, t->day, t->hour, t->minute, t->second, wd);
@@ -351,12 +388,14 @@ esp_err_t rtc_get_osf(bool *osf)
 esp_err_t rtc_clear_osf(void)
 {
     /* 写 0 到 Seconds.bit7 即可清除；其余位保持原值，避免把秒改坏 */
+    rtc_lock();
     uint8_t sec = 0;
     esp_err_t err = rtc_read_reg(RTC_REG_SECONDS, &sec);
-    if (err != ESP_OK) {
-        return err;
+    if (err == ESP_OK) {
+        err = rtc_write_reg(RTC_REG_SECONDS, (uint8_t)(sec & ~RTC_SEC_OS));
     }
-    return rtc_write_reg(RTC_REG_SECONDS, (uint8_t)(sec & ~RTC_SEC_OS));
+    rtc_unlock();
+    return err;
 }
 
 esp_err_t rtc_is_valid(bool *valid)

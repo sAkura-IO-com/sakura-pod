@@ -3,6 +3,7 @@
 #include "core/net/net_infra.h"
 #include "core/hardware/rtc.h"
 #include "core/storage/config_store.h"
+#include "core/utils/task_psram.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,7 +80,8 @@ static bool shutdown_requested;
 static esp_err_t shutdown_result;
 static bool cleanup_failed;
 static bool initialized;
-static bool ntp_started;
+static bool ntp_running;
+static bool ntp_synced;
 static esp_netif_t *sta_netif;
 
 static int64_t now_ms(void)
@@ -128,6 +130,7 @@ static void ntp_task(void *arg)
     setenv("TZ", "CST-8", 1);
     tzset();
     esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+    bool ok = false;
     if (esp_netif_sntp_init(&cfg) == ESP_OK) {
         if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(15000)) == ESP_OK) {
             time_t now = time(NULL);
@@ -136,10 +139,15 @@ static void ntp_task(void *arg)
             rtc_time_t rt;
             rtc_time_from_tm(&local, &rt);
             rtc_set_time(&rt);
+            ok = true;
         }
         esp_netif_sntp_deinit();
     }
-    vTaskDelete(NULL);
+    portENTER_CRITICAL(&mux);
+    if (ok) ntp_synced = true;
+    ntp_running = false;
+    portEXIT_CRITICAL(&mux);
+    task_psram_exit();
 }
 
 static esp_err_t wifi_up(void)
@@ -260,8 +268,16 @@ static void handle_event(net_event_t *e)
         if (!state.wifi_active || shutdown_requested) break;
         state.wifi_connected = true;
         snprintf(state.ip, sizeof(state.ip), "%.15s", e->text);
-        if (!ntp_started) {
-            ntp_started = xTaskCreate(ntp_task, "ntp_sync", 8192, NULL, 3, NULL) == pdPASS;
+        portENTER_CRITICAL(&mux);
+        bool launch_ntp = !ntp_synced && !ntp_running;
+        if (launch_ntp) ntp_running = true;
+        portEXIT_CRITICAL(&mux);
+        if (launch_ntp &&
+            task_create_psram_stack(ntp_task, "ntp_sync", 8192, NULL, 3,
+                                    NULL, 0) != pdPASS) {
+            portENTER_CRITICAL(&mux);
+            ntp_running = false;
+            portEXIT_CRITICAL(&mux);
         }
         break;
     case WIFI_SCAN_DONE: {
@@ -489,4 +505,13 @@ esp_err_t net_infra_shutdown(uint32_t timeout_ms)
 {
     esp_err_t err = net_infra_shutdown_begin();
     return err == ESP_OK ? net_infra_shutdown_wait(timeout_ms) : err;
+}
+
+void net_infra_shutdown_abort(void)
+{
+    if (!initialized) return;
+    portENTER_CRITICAL(&mux);
+    shutdown_requested = false;
+    shutdown_result = ESP_OK;
+    portEXIT_CRITICAL(&mux);
 }

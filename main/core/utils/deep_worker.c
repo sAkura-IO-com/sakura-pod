@@ -26,6 +26,8 @@ static SemaphoreHandle_t s_mux = NULL;
 
 static deep_worker_fn_t s_pending_fn = NULL;
 static void *s_pending_arg = NULL;
+static uint32_t s_pending_gen = 0;
+static uint32_t s_done_gen = 0;
 static TaskHandle_t s_exec_task = NULL;   /* 执行器任务句柄（诊断用） */
 static volatile bool s_exec_busy = false; /* 执行器是否正在跑 fn（诊断用） */
 
@@ -70,16 +72,18 @@ static void deep_worker_task(void *arg)
         xSemaphoreTake(s_req, portMAX_DELAY);   /* 等待投递 */
         deep_worker_fn_t fn = s_pending_fn;
         void *a = s_pending_arg;
+        uint32_t gen = s_pending_gen;
         s_pending_fn = NULL;
         s_pending_arg = NULL;
         if (fn != NULL) {
             /* 诊断日志：证明执行器确实取到并执行了 fn */
             ESP_LOGI(TAG, "exec begin fn=%p", (void *)fn);
-            s_exec_busy = true;
+            __atomic_store_n(&s_exec_busy, true, __ATOMIC_RELEASE);
             fn(a);   /* 深链在大栈上执行 */
-            s_exec_busy = false;
+            __atomic_store_n(&s_exec_busy, false, __ATOMIC_RELEASE);
             ESP_LOGI(TAG, "exec end fn=%p", (void *)fn);
         }
+        __atomic_store_n(&s_done_gen, gen, __ATOMIC_RELEASE);
         xSemaphoreGive(s_done);                 /* 通知投递者已完成 */
     }
 }
@@ -127,15 +131,30 @@ bool deep_worker_call(deep_worker_fn_t fn, void *arg)
 
     /* 串行化投递：持有 s_mux 直到本次执行完成，后续投递排队等待 */
     xSemaphoreTake(s_mux, portMAX_DELAY);
+    if (__atomic_load_n(&s_exec_busy, __ATOMIC_ACQUIRE) ||
+        s_pending_fn != NULL) {
+        xSemaphoreGive(s_mux);
+        ESP_LOGW(TAG, "executor busy from previous timed-out call");
+        return false;
+    }
+    uint32_t my_gen = s_done_gen + 1;
     s_pending_fn = fn;
     s_pending_arg = arg;
+    s_pending_gen = my_gen;
     xSemaphoreTake(s_done, 0);                  /* 清可能残留的完成信号（防御） */
     xSemaphoreGive(s_req);
-    const bool ok = (xSemaphoreTake(s_done, pdMS_TO_TICKS(DEEP_WORKER_TIMEOUT_MS)) == pdTRUE);
-    /* ⚠ 只有确实收到完成信号才清空槽位：超时时执行器可能仍在跑 fn… */
-    if (ok) {
-        s_pending_fn = NULL;
-        s_pending_arg = NULL;
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(DEEP_WORKER_TIMEOUT_MS);
+    bool ok = false;
+    for (;;) {
+        TickType_t now = xTaskGetTickCount();
+        TickType_t rem = (deadline > now) ? (deadline - now) : 0;
+        if (rem == 0) break;
+        if (xSemaphoreTake(s_done, rem) == pdTRUE) {
+            if (__atomic_load_n(&s_done_gen, __ATOMIC_ACQUIRE) == my_gen) {
+                ok = true;
+                break;
+            }
+        }
     }
     xSemaphoreGive(s_mux);
     if (!ok) {

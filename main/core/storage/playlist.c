@@ -144,7 +144,10 @@ const playlist_song_entry_t *playlist_song_at(uint32_t i)
 
 const char *playlist_get_string(uint32_t idx)
 {
-    return s_strpool ? s_strpool + idx : "";
+    if (s_strpool == NULL || s_hdr == NULL || idx >= s_hdr->str_len) {
+        return "";
+    }
+    return s_strpool + idx;
 }
 
 size_t playlist_build_path(uint32_t song_idx, char *buf, size_t buf_size)

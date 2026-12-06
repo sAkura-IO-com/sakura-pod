@@ -5,6 +5,8 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -55,6 +57,28 @@ static const char *TAG = "config_store";
 
 static bool s_inited = false;
 static nvs_handle_t s_nvs = 0;
+static SemaphoreHandle_t s_cfg_mux;
+static portMUX_TYPE s_cfg_init_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void cfg_lock(void)
+{
+    if (s_cfg_mux == NULL) {
+        SemaphoreHandle_t m = xSemaphoreCreateMutex();
+        portENTER_CRITICAL(&s_cfg_init_mux);
+        if (s_cfg_mux == NULL) {
+            s_cfg_mux = m;
+            m = NULL;
+        }
+        portEXIT_CRITICAL(&s_cfg_init_mux);
+        if (m != NULL) vSemaphoreDelete(m);
+    }
+    if (s_cfg_mux != NULL) xSemaphoreTake(s_cfg_mux, portMAX_DELAY);
+}
+
+static void cfg_unlock(void)
+{
+    if (s_cfg_mux != NULL) xSemaphoreGive(s_cfg_mux);
+}
 
 /* 音量 / 循环 / 随机 / 播放位置：全部为全局配置，各自独立持久化 */
 static uint8_t  s_volume      = CONFIG_STORE_VOLUME_DEFAULT;
@@ -1154,7 +1178,9 @@ void config_store_set_volume_unlock(bool unlock)
 
 bool config_store_get_eq(char *name_out, size_t name_size, eq_preset_t *preset_out)
 {
+    cfg_lock();
     if (!s_eq_valid) {
+        cfg_unlock();
         if (name_out != NULL && name_size > 0) name_out[0] = '\0';
         if (preset_out != NULL) memset(preset_out, 0, sizeof(*preset_out));
         return false;
@@ -1165,11 +1191,13 @@ bool config_store_get_eq(char *name_out, size_t name_size, eq_preset_t *preset_o
     if (preset_out != NULL) {
         *preset_out = s_eq_data;
     }
+    cfg_unlock();
     return true;
 }
 
 void config_store_set_eq(const char *name, const eq_preset_t *preset)
 {
+    cfg_lock();
     if (name == NULL || name[0] == '\0' || preset == NULL ||
         preset->band_count == 0 || preset->band_count > EQ_MAX_BANDS) {
         s_eq_valid = false;
@@ -1180,6 +1208,7 @@ void config_store_set_eq(const char *name, const eq_preset_t *preset)
             nvs_erase_key(s_nvs, KEY_EQ_DATA);
             cfg_commit();
         }
+        cfg_unlock();
         config_notify();
         return;
     }
@@ -1191,16 +1220,20 @@ void config_store_set_eq(const char *name, const eq_preset_t *preset)
         nvs_set_blob(s_nvs, KEY_EQ_DATA, &s_eq_data, sizeof(s_eq_data)) == ESP_OK) {
         cfg_commit();
     }
+    cfg_unlock();
     config_notify();
 }
 
 bool config_store_get_custom_eq(int slot, eq_preset_t *preset_out)
 {
+    cfg_lock();
     if (slot < 0 || slot >= CONFIG_STORE_EQ_CUSTOM_SLOTS || !s_eq_custom_valid[slot]) {
+        cfg_unlock();
         if (preset_out != NULL) memset(preset_out, 0, sizeof(*preset_out));
         return false;
     }
     if (preset_out != NULL) *preset_out = s_eq_custom[slot];
+    cfg_unlock();
     return true;
 }
 
@@ -1209,6 +1242,7 @@ void config_store_set_custom_eq(int slot, const eq_preset_t *preset)
     if (slot < 0 || slot >= CONFIG_STORE_EQ_CUSTOM_SLOTS) return;
     char k[8];
     snprintf(k, sizeof(k), "eq_c%d", slot);
+    cfg_lock();
     if (preset == NULL || preset->band_count == 0 || preset->band_count > EQ_MAX_BANDS) {
         s_eq_custom_valid[slot] = false;
         memset(&s_eq_custom[slot], 0, sizeof(eq_preset_t));
@@ -1216,6 +1250,7 @@ void config_store_set_custom_eq(int slot, const eq_preset_t *preset)
             nvs_erase_key(s_nvs, k);
             cfg_commit();
         }
+        cfg_unlock();
         config_notify();
         return;
     }
@@ -1224,6 +1259,7 @@ void config_store_set_custom_eq(int slot, const eq_preset_t *preset)
     if (s_nvs != 0 && nvs_set_blob(s_nvs, k, &s_eq_custom[slot], sizeof(eq_preset_t)) == ESP_OK) {
         cfg_commit();
     }
+    cfg_unlock();
     config_notify();
 }
 

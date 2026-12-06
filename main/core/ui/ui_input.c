@@ -149,7 +149,8 @@ static void preview_show(bool show)
 
 static void preview_set_text(const char *text)
 {
-    if (s_preview_label != NULL && text != NULL) {
+    if (s_preview_label != NULL && text != NULL &&
+        strcmp(lv_label_get_text(s_preview_label), text) != 0) {
         lv_label_set_text(s_preview_label, text);
     }
 }
@@ -352,14 +353,19 @@ static void kb_event_cb(lv_event_t *e)
             highlight_set(r, c);
             char tmp[4];
             preview_set_text(key_text(&s_keys[r][c], tmp, sizeof(tmp)));
+        } else {
+            highlight_clear();
+            preview_set_text("");
         }
         break;
     case LV_EVENT_PRESSING:
         if (!s_touching) break;
         if (hit_key(indev, &r, &c)) {
-            highlight_set(r, c);
-            char tmp[4];
-            preview_set_text(key_text(&s_keys[r][c], tmp, sizeof(tmp)));
+            if (r != s_sel_row || c != s_sel_col) {
+                highlight_set(r, c);
+                char tmp[4];
+                preview_set_text(key_text(&s_keys[r][c], tmp, sizeof(tmp)));
+            }
         } else {
             /* 手指在键缝间：只取消高亮，右上角预览保持最后一键，避免闪烁 */
             highlight_clear();
@@ -371,6 +377,7 @@ static void kb_event_cb(lv_event_t *e)
             const int row = s_sel_row;
             const int col = s_sel_col;
             highlight_clear();
+            preview_set_text("");
             preview_show(false);
             if (row >= 0 && col >= 0) {
                 key_activate(row, col);

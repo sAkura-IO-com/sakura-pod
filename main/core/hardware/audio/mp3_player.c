@@ -37,7 +37,7 @@ static atomic_int s_state = MP3_STATE_IDLE;
 /* Only explicit pause/interruption sets this flag. Boot gating is owned by the service. */
 static atomic_bool s_paused, s_stop, s_running, s_resume_requested;
 static atomic_uint s_seek_serial, s_seek_target, s_position_s, s_duration_s;
-static atomic_uint s_stream, s_resume_epoch;
+static atomic_uint s_stream, s_resume_epoch, s_pause_seq, s_resume_seq;
 static char s_path[PLAYER_PATH_MAX];
 static pod_audio_session_t s_session;
 static uint32_t s_generation, s_start_position, s_start_epoch;
@@ -189,11 +189,11 @@ static void player_task(void *arg)
     if (atomic_load(&s_stop)) goto cleanup;
 
     const size_t pcm_bytes = sizeof(float) * PLAYER_PCM_FRAMES * channels;
-    const char *pcm_caps = "internal";
-    pcm = heap_caps_malloc(pcm_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const char *pcm_caps = "psram";
+    pcm = heap_caps_malloc(pcm_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!pcm) {
-        pcm_caps = "psram";
-        pcm = heap_caps_malloc(pcm_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        pcm_caps = "internal";
+        pcm = heap_caps_malloc(pcm_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     if (!pcm) {
         ESP_LOGE(TAG, "pcm alloc failed: bytes=%u int_free=%u psram_free=%u",
@@ -249,13 +249,21 @@ static void player_task(void *arg)
     while (!atomic_load(&s_stop)) {
         if (atomic_exchange(&s_resume_requested, false)) {
             uint32_t epoch = atomic_load(&s_resume_epoch);
-            esp_err_t resume_err = pod_audio_stream_resume_at(stream, epoch);
-            ESP_LOGI(TAG, "resume request: id=0x%08x epoch=%u api=%s", (unsigned)stream,
-                     (unsigned)epoch, esp_err_to_name(resume_err));
-            if (resume_err == ESP_OK) {
-                stream_epoch = epoch;
-                atomic_store(&s_paused, false);
-                epoch_gate_logged = false;
+            uint32_t seq = atomic_load(&s_resume_seq);
+            if (atomic_load(&s_pause_seq) == seq && !atomic_load(&s_stop)) {
+                esp_err_t resume_err = pod_audio_stream_resume_at(stream, epoch);
+                ESP_LOGI(TAG, "resume request: id=0x%08x epoch=%u api=%s", (unsigned)stream,
+                         (unsigned)epoch, esp_err_to_name(resume_err));
+                if (resume_err == ESP_OK) {
+                    if (atomic_load(&s_pause_seq) != seq) {
+                        pod_audio_stream_pause(stream);
+                        atomic_store(&s_paused, true);
+                    } else {
+                        stream_epoch = epoch;
+                        atomic_store(&s_paused, false);
+                        epoch_gate_logged = false;
+                    }
+                }
             }
         }
         uint32_t intent_epoch = pod_audio_intent_epoch();
@@ -493,7 +501,7 @@ cleanup:
     s_task = NULL;
     atomic_store(&s_running, false); /* final shared access before deleting this task */
     if (s_task_lock != NULL) xSemaphoreGive(s_task_lock);
-    vTaskDelete(NULL);
+    task_psram_exit();
 }
 
 esp_err_t mp3_player_start(const char *path, audio_session_t session, bool paused,
@@ -552,6 +560,7 @@ esp_err_t mp3_player_play(const char *path)
 /* Safe from the service control callback: only atomic flags, no locks/Flash/waits. */
 void mp3_player_interrupt(void)
 {
+    atomic_fetch_add(&s_pause_seq, 1);
     atomic_store(&s_resume_requested, false);
     atomic_store(&s_paused, true);
     if (atomic_load(&s_running)) atomic_store(&s_state, MP3_STATE_PAUSED);
@@ -579,7 +588,9 @@ esp_err_t mp3_player_resume_at(uint32_t intent_epoch)
     }
     /* Producer applies this after open, with the original epoch validated again
      * under the service lock. No delayed resume can clear a newer interruption. */
+    uint32_t seq = atomic_load(&s_pause_seq);
     atomic_store(&s_resume_epoch, intent_epoch);
+    atomic_store(&s_resume_seq, seq);
     atomic_store(&s_resume_requested, true);
     if (s_task_lock != NULL && xSemaphoreTake(s_task_lock, 0) == pdTRUE) {
         if (atomic_load(&s_running) && s_task != NULL) xTaskNotifyGive(s_task);

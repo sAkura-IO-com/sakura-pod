@@ -7,6 +7,7 @@
 #include "core/api/pod.h"
 #include "core/hardware/display.h"
 #include "core/storage/config_store.h"
+#include "core/utils/sleep_timer.h"
 #include "core/net/net_infra.h"
 #include "core/ui/ui_app.h"
 #include "core/ui/ui_font.h"
@@ -58,6 +59,7 @@ static void bright_cb(lv_event_t *e)
 static void volume_cb(lv_event_t *e)
 {
     const int32_t v = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    sleep_timer_fade_cancel();
     pod_audio_set_volume((uint8_t)v);
     ui_status_bar_flash_volume((uint8_t)v);
 }
@@ -168,23 +170,33 @@ static bool slider_busy(lv_obj_t *slider)
 static void tick_cb(lv_timer_t *t)
 {
     (void)t;
+    if (s_wifi_tile != NULL && lv_obj_get_screen(s_wifi_tile) != lv_screen_active()) {
+        return;
+    }
     net_status_t net;
     net_infra_get_status(&net);
 
     tile_set_on(s_wifi_tile, net.wifi_on);
     if (s_wifi_text != NULL) {
-        lv_label_set_text(s_wifi_text,
-                          net.wifi_connected ? "已连接"
-                                             : (net.wifi_on ? "连接中" : "关闭"));
+        const char *wt = net.wifi_connected ? "已连接"
+                                            : (net.wifi_on ? "连接中" : "关闭");
+        if (strcmp(lv_label_get_text(s_wifi_text), wt) != 0) {
+            lv_label_set_text(s_wifi_text, wt);
+        }
     }
 
     /* 滑杆：拖动中不覆盖用户输入，其余时间跟随真实硬件/配置值 */
     if (!slider_busy(s_vol_slider)) {
-        lv_slider_set_value(s_vol_slider, pod_audio_volume(), LV_ANIM_OFF);
+        const int32_t v = pod_audio_volume();
+        if (lv_slider_get_value(s_vol_slider) != v) {
+            lv_slider_set_value(s_vol_slider, v, LV_ANIM_OFF);
+        }
     }
     if (!slider_busy(s_bright_slider)) {
-        lv_slider_set_value(s_bright_slider, display_get_brightness(),
-                            LV_ANIM_OFF);
+        const int32_t b = display_get_brightness();
+        if (lv_slider_get_value(s_bright_slider) != b) {
+            lv_slider_set_value(s_bright_slider, b, LV_ANIM_OFF);
+        }
     }
 
     if (s_info_label != NULL) {
@@ -205,7 +217,9 @@ static void tick_cb(lv_timer_t *t)
                      net.wifi_connected ? "已连"
                                         : (net.wifi_on ? "连接中" : "关"));
         }
-        lv_label_set_text(s_info_label, buf);
+        if (strcmp(lv_label_get_text(s_info_label), buf) != 0) {
+            lv_label_set_text(s_info_label, buf);
+        }
     }
 }
 

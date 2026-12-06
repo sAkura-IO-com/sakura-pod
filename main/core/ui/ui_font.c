@@ -140,25 +140,25 @@ lv_font_t *ui_font_content_title(void)
 
 lv_font_t *ui_font_novel_tag(void)
 {
-    return s_bin_14 != NULL ? s_bin_14 : ui_font_caption();
+    return s_bin_14 != NULL ? s_bin_14 : ui_font_content_small();
 }
 
 lv_font_t *ui_font_novel_sub(void)
 {
-    return s_bin_16 != NULL ? s_bin_16 : ui_font_caption();
+    return s_bin_16 != NULL ? s_bin_16 : ui_font_content_small();
 }
 
 lv_font_t *ui_font_novel_chapter(void)
 {
-    return s_bin_16 != NULL ? s_bin_16 : ui_font_caption();
+    return s_bin_16 != NULL ? s_bin_16 : ui_font_content_small();
 }
 
 lv_font_t *ui_font_novel_title(void)
 {
-    return s_bin_20 != NULL ? s_bin_20 : ui_font_caption();
+    return ui_font_content_small();
 }
 
 lv_font_t *ui_font_novel_body(void)
 {
-    return s_bin_24 != NULL ? s_bin_24 : ui_font_body();
+    return ui_font_content();
 }

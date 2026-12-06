@@ -25,6 +25,7 @@ struct ui_vlist {
     ui_vlist_click_cb_t click;
     void *ctx;
     const lv_font_t *text_font;
+    bool marquee_on;
     uint32_t last_scroll_tick;   /* 最近一次滚动事件；用于 300ms 防误触 */
 };
 
@@ -113,7 +114,9 @@ static lv_obj_t *row_create(ui_vlist_t *v)
                                                     : ui_font_body(),
                                0);
     lv_obj_set_style_text_color(left, lv_color_hex(UI_COLOR_TEXT), 0);
-    lv_label_set_long_mode(left, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_long_mode(left,
+                           v->marquee_on ? LV_LABEL_LONG_SCROLL_CIRCULAR
+                                         : LV_LABEL_LONG_CLIP);
     lv_obj_set_width(left, LV_PCT(100));
 
     lv_obj_t *sub = lv_label_create(col);
@@ -258,6 +261,7 @@ ui_vlist_t *ui_vlist_create(lv_obj_t *parent, int32_t w, int32_t h,
     v->click = click;
     v->ctx = ctx;
     v->count = count;
+    v->marquee_on = true;
 
     v->viewport = lv_obj_create(parent);
     lv_obj_set_size(v->viewport, w, h);
@@ -473,6 +477,24 @@ void ui_vlist_set_text_font(ui_vlist_t *v, const lv_font_t *font)
         if (r != NULL) {
             lv_obj_set_style_text_font(
                 r, font != NULL ? ui_font_content_small() : ui_font_caption(), 0);
+        }
+    }
+}
+
+void ui_vlist_set_marquee(ui_vlist_t *v, bool on)
+{
+    if (v == NULL || v->marquee_on == on) {
+        return;
+    }
+    v->marquee_on = on;
+    lv_label_long_mode_t mode = on ? LV_LABEL_LONG_SCROLL_CIRCULAR
+                                   : LV_LABEL_LONG_CLIP;
+    for (uint32_t i = 0; i < v->pool; i++) {
+        lv_obj_t *row = v->rows[i];
+        lv_obj_t *col = (row != NULL) ? lv_obj_get_child(row, 0) : NULL;
+        lv_obj_t *l = (col != NULL) ? lv_obj_get_child(col, 0) : NULL;
+        if (l != NULL && lv_label_get_long_mode(l) != mode) {
+            lv_label_set_long_mode(l, mode);
         }
     }
 }

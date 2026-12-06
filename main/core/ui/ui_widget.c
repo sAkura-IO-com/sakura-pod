@@ -13,6 +13,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 static void widget_obj_flat(lv_obj_t *obj)
 {
@@ -475,6 +476,7 @@ void ui_config_row_set_value(lv_obj_t *row, const char *value)
     if (row == NULL) {
         return;
     }
+    const char *txt = value != NULL ? value : "";
     const uint32_t n = lv_obj_get_child_count(row);
     if (n == 0) {
         return;
@@ -487,13 +489,15 @@ void ui_config_row_set_value(lv_obj_t *row, const char *value)
         lv_obj_t *left = lv_obj_get_child(row, 0);
         if (left != NULL) {
             lv_obj_t *v = lv_obj_get_child(left, 1);
-            if (v != NULL) {
-                lv_label_set_text(v, value != NULL ? value : "");
+            if (v != NULL && strcmp(lv_label_get_text(v), txt) != 0) {
+                lv_label_set_text(v, txt);
             }
         }
         return;
     }
-    lv_label_set_text(last, value != NULL ? value : "");
+    if (strcmp(lv_label_get_text(last), txt) != 0) {
+        lv_label_set_text(last, txt);
+    }
 }
 
 lv_obj_t *ui_section_label(lv_obj_t *parent, const char *text)

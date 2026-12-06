@@ -224,6 +224,11 @@ static void scan_pl_file(build_ctx_t *ctx, const char *dir_full, const char *pl_
     }
 
     uint32_t pl_name_idx = str_add(ctx, pl_name);   /* 播放列表名（含 .pl） */
+    if (pl_name_idx == PLS_STR_INVALID) {
+        ctx->truncated = true;
+        fclose(f);
+        return;
+    }
     uint32_t start = ctx->song_count;
 
     playlist_song_entry_t *songs = (playlist_song_entry_t *)(ctx->buf + PLS_SONG_OFFSET);
@@ -402,12 +407,14 @@ static void collect_dir(const char *full_path, const char *rel_dir,
         }
 
         if (is_dir) {
-            subs[(*ns)++] = dup_psram(name);
+            char *dp = dup_psram(name);
+            if (dp != NULL) subs[(*ns)++] = dp;
         } else if (is_reg) {
             if (is_audio_file(name)) {
                 /* 音频文件只按路径进指纹，不需要 stat */
                 sig_add_file(ctx, rel_dir, name, 'A', have_stat ? &st : NULL);
-                files[(*nf)++] = dup_psram(name);
+                char *dp = dup_psram(name);
+                if (dp != NULL) files[(*nf)++] = dp;
             } else if (is_pl_file(name)) {
                 if (!have_stat) {
                     if (full_path[strlen(full_path) - 1] == '/') {
@@ -422,7 +429,8 @@ static void collect_dir(const char *full_path, const char *rel_dir,
                     }
                 }
                 sig_add_file(ctx, rel_dir, name, 'P', &st);
-                pls[(*npl)++] = dup_psram(name);
+                char *dp = dup_psram(name);
+                if (dp != NULL) pls[(*npl)++] = dp;
             }
         }
     }
@@ -579,7 +587,7 @@ static esp_err_t playlist_build_core(playlist_build_stats_t *stats, bool save,
                 ctx.truncated = true;
                 break;
             }
-            build_node_t *child = &s_stack[s_sp++];
+            build_node_t *child = &s_stack[s_sp];
             char child_path[PLS_PATH_MAX];
             if (parent_path[0]) {
                 snprintf(child_path, sizeof(child_path), "%s/%s", parent_path, subs[i]);
@@ -589,6 +597,12 @@ static esp_err_t playlist_build_core(playlist_build_stats_t *stats, bool save,
             memcpy(child->path, child_path, strlen(child_path) + 1);
             child->name_idx = str_add(&ctx, subs[i]);
             child->path_idx = str_add(&ctx, child->path);
+            if (child->name_idx == PLS_STR_INVALID ||
+                child->path_idx == PLS_STR_INVALID) {
+                ctx.truncated = true;
+                break;
+            }
+            s_sp++;
         }
 
         /* 释放本目录收集的字符串 */

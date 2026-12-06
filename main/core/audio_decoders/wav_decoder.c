@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 static const char *TAG = "wav_dec";
@@ -252,7 +253,11 @@ static bool wav_raw_ensure(wav_decoder_t *w, size_t need)
     if (need <= w->raw_cap) {
         return true;
     }
-    uint8_t *p = realloc(w->raw, need);
+    uint8_t *p = heap_caps_realloc(w->raw, need,
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == NULL) {
+        p = realloc(w->raw, need);
+    }
     if (p == NULL) {
         return false;
     }
@@ -352,10 +357,12 @@ int wav_decoder_read(wav_decoder_t *w, float *out, int max_frames)
         for (int i = 0; i < n; i++, p += 4) {
             float f;
             memcpy(&f, p, sizeof(f));
-            if (f > 1.0f) {
+            if (f >= 1.0f) {
                 f = 1.0f;
-            } else if (f < -1.0f) {
+            } else if (f <= -1.0f) {
                 f = -1.0f;
+            } else if (!(f > -1.0f && f < 1.0f)) {
+                f = 0.0f;
             }
             out[i] = f;
         }

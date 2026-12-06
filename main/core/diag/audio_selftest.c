@@ -103,7 +103,7 @@ done:
         atomic_fetch_or(&s_failed, 1u << lane);
     }
     atomic_fetch_or(&s_finished, 1u << lane);
-    vTaskDelete(NULL);
+    task_psram_exit();
 }
 
 static bool write_test_wav_24k96(const char *path)
@@ -387,7 +387,7 @@ static void test_task(void *arg)
     } while (esp_timer_get_time() < deadline);
     if (status.streams) {
         ESP_LOGE(TAG, "existing producers did not close; test not started");
-        vTaskDelete(NULL);
+        task_psram_exit();
         return;
     }
     run_feature_verification();
@@ -428,7 +428,7 @@ static void test_task(void *arg)
     }
     ESP_LOGI(TAG, "result: finished=0x%x errors=0x%x delivered_over_2s=0x%x (listening still required)",
              atomic_load(&s_finished), atomic_load(&s_failed), delivered);
-    vTaskDelete(NULL);
+    task_psram_exit();
 }
 
 void audio_selftest_start(void)

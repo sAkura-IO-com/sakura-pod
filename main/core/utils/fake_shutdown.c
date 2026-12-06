@@ -34,8 +34,7 @@ static const char *TAG = "fake_shutdown";
 #define FS_NET_WAIT_MS        5000
 
 /* 关机流程互斥标志：长按电源键 / 睡眠定时器 / 低电策略可能同时触发，只允许一条流程执行（重复卸载 SD、重复写 NVS 都会出问题） */
-static volatile bool s_shutting_down = false;
-/* Audio shutdown is irreversible until reboot; retries must not save a new paused state. */
+static bool s_shutting_down = false;
 static bool s_audio_shutdown_started;
 static bool s_sd_unmounted;
 
@@ -47,7 +46,7 @@ static lv_obj_t *s_msg_label = NULL;
 static void fake_shutdown_ui_build(const char *msg)
 {
     if (s_overlay == NULL) {
-        s_overlay = lv_obj_create(lv_screen_active());
+        s_overlay = lv_obj_create(lv_layer_top());
         lv_obj_set_size(s_overlay, UI_SCREEN_W, UI_SCREEN_H);
         lv_obj_set_pos(s_overlay, 0, 0);
         lv_obj_set_style_bg_color(s_overlay, lv_color_black(), 0);
@@ -106,8 +105,10 @@ static void fake_shutdown_run(void *arg)
     esp_err_t bg_err = music_background_quiesce(3000);
     if (bg_err != ESP_OK) {
         ESP_LOGE(TAG, "shutdown: music background busy (%s); SD kept mounted", esp_err_to_name(bg_err));
+        music_background_resume();
+        s_audio_shutdown_started = false;
         fake_shutdown_ui_show("关机失败\n请长按电源键重试");
-        s_shutting_down = false;
+        __atomic_store_n(&s_shutting_down, false, __ATOMIC_RELEASE);
         return;
     }
 
@@ -116,8 +117,11 @@ static void fake_shutdown_run(void *arg)
     esp_err_t net_err = net_infra_shutdown_begin();
     if (net_err != ESP_OK) {
         ESP_LOGE(TAG, "shutdown radio start failed: %s", esp_err_to_name(net_err));
+        music_background_resume();
+        net_infra_shutdown_abort();
+        s_audio_shutdown_started = false;
         fake_shutdown_ui_show("关机失败\n请长按电源键重试");
-        s_shutting_down = false;
+        __atomic_store_n(&s_shutting_down, false, __ATOMIC_RELEASE);
         return;
     }
 
@@ -131,8 +135,11 @@ static void fake_shutdown_run(void *arg)
         ESP_LOGE(TAG, "shutdown audio failed (%s, producer %s); recovering audio",
                  esp_err_to_name(audio_err), esp_err_to_name(producer_err));
         pod_audio_recover_after_failed_shutdown();
+        music_background_resume();
+        net_infra_shutdown_abort();
+        s_audio_shutdown_started = false;
         fake_shutdown_ui_show("关机失败\n请长按电源键重试");
-        s_shutting_down = false;
+        __atomic_store_n(&s_shutting_down, false, __ATOMIC_RELEASE);
         return;
     }
     const int64_t net_elapsed_ms = (esp_timer_get_time() - net_started_us) / 1000;
@@ -142,9 +149,12 @@ static void fake_shutdown_run(void *arg)
     net_err = net_infra_shutdown_wait(net_wait_ms);
     if (net_err != ESP_OK) {
         ESP_LOGE(TAG, "shutdown radio failed (%s); recovering audio", esp_err_to_name(net_err));
+        net_infra_shutdown_abort();
         pod_audio_recover_after_failed_shutdown();
+        music_background_resume();
+        s_audio_shutdown_started = false;
         fake_shutdown_ui_show("关机失败\n请长按电源键重试");
-        s_shutting_down = false;
+        __atomic_store_n(&s_shutting_down, false, __ATOMIC_RELEASE);
         return;
     }
 
@@ -157,8 +167,10 @@ static void fake_shutdown_run(void *arg)
         ESP_LOGE(TAG, "sd_card_deinit failed: %s; recovering audio", esp_err_to_name(sd_err));
         lvgl_port_resume();
         pod_audio_recover_after_failed_shutdown();
+        music_background_resume();
+        s_audio_shutdown_started = false;
         fake_shutdown_ui_show("关机失败\n请长按电源键重试");
-        s_shutting_down = false;
+        __atomic_store_n(&s_shutting_down, false, __ATOMIC_RELEASE);
         return;
     }
     s_sd_unmounted = true;
@@ -187,9 +199,11 @@ static void fake_shutdown_run(void *arg)
     lvgl_port_resume();
     fake_shutdown_ui_show("关机失败，请长按电源键 4 秒");
     pod_audio_recover_after_failed_shutdown();
+    music_background_resume();
+    s_audio_shutdown_started = false;
 
     /* 允许用户再次长按重试（例如拔掉 USB 后再试一次） */
-    s_shutting_down = false;
+    __atomic_store_n(&s_shutting_down, false, __ATOMIC_RELEASE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -214,13 +228,18 @@ static void fake_charge_ui_run(void *arg)
         s_audio_shutdown_started = true;
     }
 
-    /* 停解码 + 音频服务，避免复位瞬间 I2S 抽时钟留下爆音 */
+    /* 等音乐后台退出、并行拆除无线电、停止解码与音频服务，并安全卸载 SD */
+    (void)music_background_quiesce(2000);
+    esp_err_t net_err = net_infra_shutdown_begin();
     esp_err_t audio_err = pod_audio_shutdown(3000);
     mp3_player_stop();
     esp_err_t producer_err = mp3_player_wait_stopped(2000);
     if (audio_err != ESP_OK || producer_err != ESP_OK) {
         ESP_LOGW(TAG, "charge-ui: audio stop incomplete (%s, producer %s)",
                  esp_err_to_name(audio_err), esp_err_to_name(producer_err));
+    }
+    if (net_err == ESP_OK) {
+        (void)net_infra_shutdown_wait(3000);
     }
 
     esp_err_t err = boot_reason_request_charge_ui();
@@ -235,6 +254,12 @@ static void fake_charge_ui_run(void *arg)
     if (shown_ms < FS_UI_MIN_MS) {
         vTaskDelay(pdMS_TO_TICKS(FS_UI_MIN_MS - shown_ms));
     }
+    lvgl_port_suspend();
+    if (!s_sd_unmounted) {
+        if (sd_card_deinit() == ESP_OK) {
+            s_sd_unmounted = true;
+        }
+    }
     ESP_LOGW(TAG, "restarting into charge-only UI (PMU stays on)");
     vTaskDelay(pdMS_TO_TICKS(50));
     esp_restart();
@@ -242,11 +267,10 @@ static void fake_charge_ui_run(void *arg)
 
 static void fake_charge_ui_start(const char *reason)
 {
-    if (s_shutting_down) {
+    if (__atomic_exchange_n(&s_shutting_down, true, __ATOMIC_ACQ_REL)) {
         ESP_LOGW(TAG, "shutdown already in progress, ignore (%s)", reason);
         return;
     }
-    s_shutting_down = true;
     ESP_LOGW(TAG, "=== charge-ui switch requested: %s ===", reason);
 
     if (power_service_is_screen_off()) {
@@ -256,7 +280,7 @@ static void fake_charge_ui_start(const char *reason)
 
     if (!deep_worker_call(fake_charge_ui_run, NULL)) {
         ESP_LOGE(TAG, "deep_worker unavailable, PMU power-off without switch chain");
-        s_shutting_down = false;
+        __atomic_store_n(&s_shutting_down, false, __ATOMIC_RELEASE);
         if (axp2101_power_off() != ESP_OK) {
             ESP_LOGE(TAG, "PMU power-off failed as well, device keeps running");
         }
@@ -266,11 +290,10 @@ static void fake_charge_ui_start(const char *reason)
 /* 统一入口：先亮屏（若已息屏），再委托 deep_worker 执行关机链 */
 static void fake_shutdown_start_msg(const char *reason, const char *msg)
 {
-    if (s_shutting_down) {
+    if (__atomic_exchange_n(&s_shutting_down, true, __ATOMIC_ACQ_REL)) {
         ESP_LOGW(TAG, "shutdown already in progress, ignore (%s)", reason);
         return;
     }
-    s_shutting_down = true;
     ESP_LOGW(TAG, "=== shutdown requested: %s ===", reason);
 
     /* 息屏时先亮屏，否则用户看不到「正在关机...」（显示 RAM 内容虽然在，但面板处于 SLEEP IN，不重新初始化不会亮）
@@ -283,7 +306,7 @@ static void fake_shutdown_start_msg(const char *reason, const char *msg)
     /* 关机链调用链深（LVGL 全屏刷 + NVS 写 + SD 卸载），统一交给 deep_worker 的内部 12KB 栈执行… */
     if (!deep_worker_call(fake_shutdown_run, (void *)msg)) {
         ESP_LOGE(TAG, "deep_worker unavailable, cannot run shutdown chain");
-        s_shutting_down = false;
+        __atomic_store_n(&s_shutting_down, false, __ATOMIC_RELEASE);
     }
 }
 

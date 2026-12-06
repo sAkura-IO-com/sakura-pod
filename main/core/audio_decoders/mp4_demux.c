@@ -436,8 +436,16 @@ static esp_err_t mp4_cursor_seek(mp4_track_t *t, uint32_t sample_idx)
     if (t->chunk_count == 0) {
         return ESP_ERR_INVALID_STATE;
     }
-    while (sample_idx >= t->cur_chunk_start_sample + t->cur_chunk_samples) {
-        t->cur_chunk_start_sample += t->cur_chunk_samples;
+    while ((uint64_t)sample_idx >=
+           (uint64_t)t->cur_chunk_start_sample + t->cur_chunk_samples) {
+        if (t->cur_chunk_samples == 0) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        uint64_t next_start = (uint64_t)t->cur_chunk_start_sample + t->cur_chunk_samples;
+        if (next_start > UINT32_MAX) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        t->cur_chunk_start_sample = (uint32_t)next_start;
         t->cur_chunk++;
         if (t->cur_chunk >= t->chunk_count) {
             return ESP_ERR_NOT_FOUND;
@@ -459,21 +467,40 @@ static esp_err_t mp4_locate_sample(mp4_track_t *t, uint32_t idx,
         return ESP_ERR_NOT_FOUND;
     }
     /* 顺序读时 idx 单调增；seek 后游标可能被重置，这里做兼容判断 */
+    bool moved_chunk = false;
     if (idx < t->cur_chunk_start_sample) {
         mp4_cursor_reset(t);
+        moved_chunk = true;
     }
-    while (idx >= t->cur_chunk_start_sample + t->cur_chunk_samples) {
-        t->cur_chunk_start_sample += t->cur_chunk_samples;
+    while ((uint64_t)idx >=
+           (uint64_t)t->cur_chunk_start_sample + t->cur_chunk_samples) {
+        if (t->cur_chunk_samples == 0) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        uint64_t next_start = (uint64_t)t->cur_chunk_start_sample + t->cur_chunk_samples;
+        if (next_start > UINT32_MAX) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        t->cur_chunk_start_sample = (uint32_t)next_start;
         t->cur_chunk++;
         if (t->cur_chunk >= t->chunk_count) {
             return ESP_ERR_INVALID_SIZE;
         }
         t->cur_chunk_samples = mp4_chunk_samples(t, t->cur_chunk);
         t->cur_chunk_offset = mp4_chunk_offset(t, t->cur_chunk);
+        moved_chunk = true;
     }
-    uint64_t off = mp4_chunk_offset(t, t->cur_chunk);
-    for (uint32_t i = t->cur_chunk_start_sample; i < idx; i++) {
-        off += mp4_sample_size(t, i);
+    uint64_t off;
+    if (t->fixed_sample_size > 0) {
+        off = mp4_chunk_offset(t, t->cur_chunk) +
+              (uint64_t)(idx - t->cur_chunk_start_sample) * t->fixed_sample_size;
+    } else if (!moved_chunk && idx == t->cur_sample) {
+        off = t->cur_chunk_offset;
+    } else {
+        off = mp4_chunk_offset(t, t->cur_chunk);
+        for (uint32_t i = t->cur_chunk_start_sample; i < idx; i++) {
+            off += mp4_sample_size(t, i);
+        }
     }
     *offset = off;
     *size = mp4_sample_size(t, idx);

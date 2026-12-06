@@ -21,6 +21,9 @@ BaseType_t task_create_psram_stack(TaskFunction_t task_func,
                                    TaskHandle_t *out_handle,
                                    BaseType_t core_id);
 
+/** 安全退出由 task_create_psram_stack() 创建的任务（释放 PSRAM 栈与 TCB） */
+void task_psram_exit(void);
+
 #ifdef __cplusplus
 }
 #endif

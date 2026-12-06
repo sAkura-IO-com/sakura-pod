@@ -202,6 +202,14 @@ static uint8_t s_last_scan_phase = UINT8_MAX;
 static uint32_t s_last_cur_global = UINT32_MAX;
 static char s_last_home_title[256];
 static char s_last_home_artist[256];
+static char s_last_home_cur[16];
+static char s_last_home_total[16];
+static int32_t s_last_bar_max = -1;
+static int32_t s_last_bar_val = -1;
+static const char *s_last_play_icon;
+static int8_t s_last_play_enabled = -1;
+static int s_last_vol_slider = -1;
+static bool s_ring_moved;
 static bool s_play_feedback_pending;
 static bool s_play_feedback_playing;
 static int64_t s_play_feedback_us;
@@ -398,6 +406,13 @@ esp_err_t music_background_quiesce(uint32_t timeout_ms)
         if (esp_timer_get_time() / 1000 >= deadline) return ESP_ERR_TIMEOUT;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+}
+
+void music_background_resume(void)
+{
+    portENTER_CRITICAL(&s_bg_mux);
+    s_bg_stopping = false;
+    portEXIT_CRITICAL(&s_bg_mux);
 }
 
 /* ------------------------------------------------------------------ */
@@ -721,6 +736,7 @@ static void cover_task(void *arg)
             if (s_bg_stopping || cover_request_current(request.revision)) break;
         }
     }
+    task_psram_exit();
 }
 
 static void cover_ui_tick(lv_timer_t *timer);
@@ -737,7 +753,7 @@ static void cover_task_ensure(void)
         return;
     }
     s_cover_task_started = true;
-    lv_timer_create(cover_ui_tick, 20, NULL);
+    lv_timer_create(cover_ui_tick, 50, NULL);
     player_controller_set_track_callback(cover_tracks_changed);
 }
 
@@ -998,14 +1014,30 @@ static void home_show_idle(void)
         label_set_if_changed(s_m.home_artist, "",
                              s_last_home_artist, sizeof(s_last_home_artist));
     }
-    if (s_m.home_time_cur) lv_label_set_text(s_m.home_time_cur, "00:00");
-    if (s_m.home_time_total) lv_label_set_text(s_m.home_time_total, "00:00");
-    if (s_m.home_bar) {
-        lv_bar_set_range(s_m.home_bar, 0, 1);
-        lv_bar_set_value(s_m.home_bar, 0, LV_ANIM_OFF);
+    if (s_m.home_time_cur && strcmp(s_last_home_cur, "00:00") != 0) {
+        snprintf(s_last_home_cur, sizeof(s_last_home_cur), "%s", "00:00");
+        lv_label_set_text(s_m.home_time_cur, "00:00");
     }
-    if (s_m.home_play_icon) lv_label_set_text(s_m.home_play_icon, LV_SYMBOL_PLAY);
-    if (s_m.home_play_btn) {
+    if (s_m.home_time_total && strcmp(s_last_home_total, "00:00") != 0) {
+        snprintf(s_last_home_total, sizeof(s_last_home_total), "%s", "00:00");
+        lv_label_set_text(s_m.home_time_total, "00:00");
+    }
+    if (s_m.home_bar) {
+        if (s_last_bar_max != 1) {
+            s_last_bar_max = 1;
+            lv_bar_set_range(s_m.home_bar, 0, 1);
+        }
+        if (s_last_bar_val != 0) {
+            s_last_bar_val = 0;
+            lv_bar_set_value(s_m.home_bar, 0, LV_ANIM_OFF);
+        }
+    }
+    if (s_m.home_play_icon && s_last_play_icon != (const char *)LV_SYMBOL_PLAY) {
+        s_last_play_icon = LV_SYMBOL_PLAY;
+        lv_label_set_text(s_m.home_play_icon, LV_SYMBOL_PLAY);
+    }
+    if (s_m.home_play_btn && s_last_play_enabled != 0) {
+        s_last_play_enabled = 0;
         lv_obj_set_style_opa(s_m.home_play_btn, LV_OPA_40, 0);
         lv_obj_add_state(s_m.home_play_btn, LV_STATE_DISABLED);
     }
@@ -1040,7 +1072,8 @@ static void home_tick(void)
     }
     if (s_page_idx != MUSIC_PAGE_HOME) return;
 
-    if (s_m.home_play_btn) {
+    if (s_m.home_play_btn && s_last_play_enabled != 1) {
+        s_last_play_enabled = 1;
         lv_obj_set_style_opa(s_m.home_play_btn, LV_OPA_COVER, 0);
         lv_obj_clear_state(s_m.home_play_btn, LV_STATE_DISABLED);
     }
@@ -1056,12 +1089,25 @@ static void home_tick(void)
     char a[16], b[16];
     fmt_time(st.position_s, a, sizeof(a));
     fmt_time(st.duration_s, b, sizeof(b));
-    if (s_m.home_time_cur) lv_label_set_text(s_m.home_time_cur, a);
-    if (s_m.home_time_total) lv_label_set_text(s_m.home_time_total, b);
+    if (s_m.home_time_cur && strcmp(s_last_home_cur, a) != 0) {
+        snprintf(s_last_home_cur, sizeof(s_last_home_cur), "%s", a);
+        lv_label_set_text(s_m.home_time_cur, a);
+    }
+    if (s_m.home_time_total && strcmp(s_last_home_total, b) != 0) {
+        snprintf(s_last_home_total, sizeof(s_last_home_total), "%s", b);
+        lv_label_set_text(s_m.home_time_total, b);
+    }
     if (s_m.home_bar) {
-        lv_bar_set_range(s_m.home_bar, 0,
-                         st.duration_s > 0 ? (int32_t)st.duration_s : 1);
-        lv_bar_set_value(s_m.home_bar, (int32_t)st.position_s, LV_ANIM_OFF);
+        int32_t bar_max = st.duration_s > 0 ? (int32_t)st.duration_s : 1;
+        int32_t bar_val = (int32_t)st.position_s;
+        if (s_last_bar_max != bar_max) {
+            s_last_bar_max = bar_max;
+            lv_bar_set_range(s_m.home_bar, 0, bar_max);
+        }
+        if (s_last_bar_val != bar_val) {
+            s_last_bar_val = bar_val;
+            lv_bar_set_value(s_m.home_bar, bar_val, LV_ANIM_OFF);
+        }
     }
     bool update_play_icon = true;
     if (s_play_feedback_pending) {
@@ -1074,9 +1120,12 @@ static void home_tick(void)
         }
     }
     if (s_m.home_play_icon && update_play_icon) {
-        lv_label_set_text(s_m.home_play_icon,
-                          st.playing == MP3_STATE_PLAYING ? LV_SYMBOL_PAUSE
-                                                          : LV_SYMBOL_PLAY);
+        const char *sym = (st.playing == MP3_STATE_PLAYING) ? LV_SYMBOL_PAUSE
+                                                            : LV_SYMBOL_PLAY;
+        if (s_last_play_icon != sym) {
+            s_last_play_icon = sym;
+            lv_label_set_text(s_m.home_play_icon, sym);
+        }
     }
 }
 
@@ -1117,8 +1166,10 @@ static void song_map_build(uint32_t dir_idx, uint32_t count)
     song_map_free();
     const playlist_dir_entry_t *d = playlist_dir_at(dir_idx);
     if (d == NULL || count == 0) return;
-    song_sort_t *tmp = calloc(count, sizeof(*tmp));
-    s_song_map = calloc(count, sizeof(*s_song_map));
+    song_sort_t *tmp = heap_caps_calloc(count, sizeof(*tmp),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_song_map = heap_caps_calloc(count, sizeof(*s_song_map),
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (tmp == NULL || s_song_map == NULL) {
         free(tmp);
         song_map_free();
@@ -1272,7 +1323,10 @@ static void music_refresh_songs(void)
     const uint32_t dcount = playlist_dir_count();
     if (dcount != s_song_scroll_n) {
         free(s_song_scroll);
-        s_song_scroll = (dcount > 0) ? calloc(dcount, sizeof(uint32_t)) : NULL;
+        s_song_scroll = (dcount > 0)
+                            ? heap_caps_calloc(dcount, sizeof(uint32_t),
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+                            : NULL;
         s_song_scroll_n = dcount;
     }
     const playlist_dir_entry_t *d = playlist_dir_at(s_selected_dir);
@@ -1493,6 +1547,7 @@ static void ring_apply_delta(float delta)
     if (fabsf(s_ring_accum) < 1.0f) return;
     const int32_t rows = (int32_t)s_ring_accum;
     s_ring_accum -= (float)rows;
+    if (rows != 0) s_ring_moved = true;
     int32_t target = (int32_t)ui_vlist_first_index(s_song_v) + rows;
     if (target < 0) target = 0;
     if ((uint32_t)target >= count) target = (int32_t)count - 1;
@@ -1504,6 +1559,7 @@ static void ring_event_cb(lv_event_t *e)
     const lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_PRESSED) {
         s_ring_dragging = true;
+        s_ring_moved = false;
         s_ring_accum = 0;
         for (int i = 0; i < 12; i++) {
             if (s_ring_dots[i] != NULL) {
@@ -1519,10 +1575,11 @@ static void ring_event_cb(lv_event_t *e)
         return;
     }
     if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
-        if (s_ring_dragging && fabsf(s_ring_accum) < 0.5f) {
+        if (s_ring_dragging && !s_ring_moved) {
             ui_toast_show("按住画圈快速翻页");
         }
         s_ring_dragging = false;
+        s_ring_moved = false;
         s_ring_accum = 0;
         for (int i = 0; i < 12; i++) {
             if (s_ring_dots[i] != NULL) {
@@ -2214,6 +2271,7 @@ static void dac_flt_row_cb(lv_event_t *e)
 static void set_tick_cb(lv_timer_t *t)
 {
     (void)t;
+    if (t != NULL && s_page_idx != MUSIC_PAGE_SETTINGS) return;
     if (s_loop_row != NULL && player_controller_is_ready()) {
         ui_config_row_set_value(s_loop_row,
                                 loop_name(player_controller_get_loop_mode()));
@@ -2224,7 +2282,11 @@ static void set_tick_cb(lv_timer_t *t)
     }
     if (s_vol_slider != NULL &&
         !lv_obj_has_state(s_vol_slider, LV_STATE_PRESSED)) {
-        lv_slider_set_value(s_vol_slider, pod_audio_volume(), LV_ANIM_OFF);
+        int vol = pod_audio_volume();
+        if (s_last_vol_slider != vol) {
+            s_last_vol_slider = vol;
+            lv_slider_set_value(s_vol_slider, vol, LV_ANIM_OFF);
+        }
     }
 }
 
@@ -2342,6 +2404,16 @@ static void music_page_ensure(uint32_t page)
     s_page_built[page] = true;
     /* 页面是懒加载的，创建时 pager 的递归冒泡绑定已经完成，必须给新子树补绑。 */
     ui_gesture_bubble_events(s_page[page]);
+    if (page == MUSIC_PAGE_SONGS) {
+        if (s_index_bar != NULL) {
+            lv_obj_remove_flag(s_index_bar, LV_OBJ_FLAG_EVENT_BUBBLE);
+        }
+        if (s_ring_btn != NULL) {
+            lv_obj_remove_flag(s_ring_btn, LV_OBJ_FLAG_EVENT_BUBBLE);
+        }
+    } else if (page == MUSIC_PAGE_SETTINGS && s_vol_slider != NULL) {
+        lv_obj_remove_flag(s_vol_slider, LV_OBJ_FLAG_EVENT_BUBBLE);
+    }
 }
 
 static void page_changed(uint32_t page, void *ctx)
@@ -2357,6 +2429,8 @@ static void page_changed(uint32_t page, void *ctx)
     }
     s_page_idx = page;
     if (page == MUSIC_PAGE_HOME) home_set_marquee(true);
+    ui_vlist_set_marquee(s_dir_v, page == MUSIC_PAGE_FOLDERS);
+    ui_vlist_set_marquee(s_song_v, page == MUSIC_PAGE_SONGS);
     if (page == MUSIC_PAGE_FOLDERS) {
         music_refresh_dirs();
     } else if (page == MUSIC_PAGE_SONGS) {
@@ -2397,12 +2471,21 @@ static void music_tick_cb(lv_timer_t *t)
     if (s_page_idx == MUSIC_PAGE_SONGS && !s_index_dragging &&
         s_song_v != NULL) {
         uint32_t first = ui_vlist_first_index(s_song_v);
-        int active = 0;
+        int active = -1;
         for (int i = 0; i < 27; i++) {
             if (s_group_start[i] >= 0 && (uint32_t)s_group_start[i] <= first) {
                 active = i;
             }
         }
+        if (active < 0) {
+            for (int i = 0; i < 27; i++) {
+                if (s_group_start[i] >= 0) {
+                    active = i;
+                    break;
+                }
+            }
+        }
+        if (active < 0) active = 0;
         index_set_active(active);
     }
     if (s_m.state != s_last_state || s_m.song_count != s_last_song_count ||

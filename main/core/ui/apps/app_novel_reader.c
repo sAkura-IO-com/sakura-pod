@@ -90,6 +90,7 @@ static lv_obj_t *novel_modal_create(lv_obj_t *parent, const char *title)
     lv_obj_center(cico);
     lv_obj_set_user_data(close_btn, modal);
     ui_clickable_bind(close_btn, modal_close_cb);
+    lv_obj_add_flag(modal, LV_OBJ_FLAG_EVENT_BUBBLE);
     return modal;
 }
 
@@ -322,7 +323,7 @@ static void toc_scan_task(void *p)
 
     if (!ok || count == 0) {
         toc_modal_ctx_release(tc);
-        vTaskDelete(NULL);
+        task_psram_exit();
         return;
     }
 
@@ -337,14 +338,14 @@ static void toc_scan_task(void *p)
         msg->tc = tc;
         msg->bits = bits;
         if (lv_async_call(toc_scan_done_async, msg) == LV_RESULT_OK) {
-            vTaskDelete(NULL);
+            task_psram_exit();
             return;
         }
         heap_caps_free(msg);
     }
     heap_caps_free(bits);
     toc_modal_ctx_release(tc);
-    vTaskDelete(NULL);
+    task_psram_exit();
 }
 
 static void toc_bind_row(lv_obj_t *row, uint32_t idx, void *c)
@@ -548,10 +549,13 @@ static void detail_fetch_task(void *p)
 {
     detail_req_t *req = (detail_req_t *)p;
     detail_ctx_t *ctx = req->ctx;
-    if (ctx->destroyed) {
+    detail_lock();
+    bool destroyed = ctx->destroyed;
+    detail_unlock();
+    if (destroyed) {
         detail_ctx_release(ctx);
         heap_caps_free(req);
-        vTaskDelete(NULL);
+        task_psram_exit();
         return;
     }
 
@@ -559,7 +563,7 @@ static void detail_fetch_task(void *p)
     if (m == NULL) {
         detail_ctx_release(ctx);
         heap_caps_free(req);
-        vTaskDelete(NULL);
+        task_psram_exit();
         return;
     }
     m->ctx = ctx;
@@ -583,7 +587,7 @@ static void detail_fetch_task(void *p)
         detail_ctx_release(ctx);
     }
     heap_caps_free(req);
-    vTaskDelete(NULL);
+    task_psram_exit();
 }
 
 static void detail_start_fetch(detail_ctx_t *ctx)
@@ -644,7 +648,9 @@ static void detail_shelf_btn_cb(lv_event_t *e)
             lv_label_set_text(ctx->shelf_btn_lbl, "已在书架");
             ui_toast_show("已加入书架并后台缓存");
             if (ent->book.source_count > 0 && ent->total_chapters > 0) {
-                const legado_book_source_ref_t *ref = &ent->book.sources[ent->cur_source];
+                size_t si = ent->cur_source < ent->book.source_count
+                                ? ent->cur_source : 0;
+                const legado_book_source_ref_t *ref = &ent->book.sources[si];
                 novel_cache_start_prefetch(ent->book_id, ref->source_id,
                                            ref->book_url, ent->cur_chapter,
                                            ent->total_chapters);
@@ -725,6 +731,7 @@ static void detail_screen_loaded_cb(lv_event_t *e)
     novel_shelf_entry_t *ent = (novel_shelf_entry_t *)psram_calloc(1, sizeof(*ent));
     if (ent != NULL) {
         if (novel_cache_shelf_find(ctx->arg->book_id, ent)) {
+            bool source_changed = (ent->cur_source != ctx->arg->cur_source);
             ctx->arg->in_shelf = true;
             ctx->arg->cur_source = ent->cur_source;
             ctx->arg->cur_chapter = ent->cur_chapter;
@@ -732,6 +739,14 @@ static void detail_screen_loaded_cb(lv_event_t *e)
                 ctx->arg->total_chapters = ent->total_chapters;
             }
             ctx->arg->scroll_y = ent->scroll_y;
+            if (ctx->shelf_btn_lbl) {
+                lv_label_set_text(ctx->shelf_btn_lbl, "已在书架");
+            }
+            if (source_changed) {
+                toc_buf_release(ctx->toc);
+                ctx->toc = NULL;
+                detail_start_fetch(ctx);
+            }
         }
         heap_caps_free(ent);
     }
@@ -876,12 +891,16 @@ const ui_page_desc_t novel_detail_page_desc = {
 
 /* ======================= Page 5 & 6: 阅读页 + 浮层 ======================= */
 
+#define READER_WF_MAX_CH 3
+
 typedef struct {
     novel_open_arg_t *arg;
     lv_obj_t *parent;
     lv_obj_t *ch_lbl;
     lv_obj_t *scroll_box;
     lv_obj_t *body_lbl;
+    lv_obj_t *wf_labels[READER_WF_MAX_CH];
+    size_t wf_count;
     lv_obj_t *overlay;
     lv_obj_t *slider;
     lv_obj_t *mode_lbl;
@@ -1019,8 +1038,27 @@ static void reader_apply_async(void *p)
             size_t add_len = strlen(title) + strlen(m->text) + 32;
             char *hdr = (char *)psram_calloc(1, add_len);
             if (hdr != NULL) {
-                snprintf(hdr, add_len, "\n\n—— %s ——\n\n%s", title, m->text);
-                lv_label_ins_text(ctx->body_lbl, LV_LABEL_POS_LAST, hdr);
+                snprintf(hdr, add_len, "—— %s ——\n\n%s", title, m->text);
+                if (ctx->wf_count >= READER_WF_MAX_CH && ctx->wf_labels[0] != NULL) {
+                    int32_t cur_y = lv_obj_get_scroll_y(ctx->scroll_box);
+                    int32_t top_h = lv_obj_get_height(ctx->wf_labels[0]) + 16;
+                    lv_obj_delete(ctx->wf_labels[0]);
+                    for (size_t i = 1; i < ctx->wf_count; i++) {
+                        ctx->wf_labels[i - 1] = ctx->wf_labels[i];
+                    }
+                    ctx->wf_count--;
+                    ctx->body_lbl = ctx->wf_count > 0 ? ctx->wf_labels[0] : NULL;
+                    lv_obj_update_layout(ctx->scroll_box);
+                    int32_t ny = cur_y > top_h ? cur_y - top_h : 0;
+                    lv_obj_scroll_to_y(ctx->scroll_box, ny, LV_ANIM_OFF);
+                }
+                lv_obj_t *lbl = ui_label_wrap(ctx->scroll_box, hdr,
+                                              ui_font_novel_body(), 0xFFFFFF, 396);
+                if (lbl != NULL) {
+                    lv_obj_set_style_text_line_space(lbl, 10, 0);
+                    ctx->wf_labels[ctx->wf_count++] = lbl;
+                    if (ctx->body_lbl == NULL) ctx->body_lbl = lbl;
+                }
                 heap_caps_free(hdr);
             }
             ctx->wf_last_ch = m->ch_idx;
@@ -1090,10 +1128,14 @@ static void reader_load_task(void *p)
 {
     reader_req_t *req = (reader_req_t *)p;
     reader_ctx_t *ctx = req->ctx;
-    if (ctx->destroyed) {
+
+    reader_lock();
+    bool aborted = (ctx->destroyed || req->gen != ctx->load_gen);
+    reader_unlock();
+    if (aborted) {
         reader_ctx_release(ctx);
         heap_caps_free(req);
-        vTaskDelete(NULL);
+        task_psram_exit();
         return;
     }
 
@@ -1128,49 +1170,62 @@ static void reader_load_task(void *p)
         novel_cache_load_chapter_cached(req->book_id, next_idx, &next_text, NULL);
     }
 
-    /* 先将章节内容和内存预加载送达 UI 渲染，再做 SD 进度落盘与后台预缓存 */
-    reader_async_t *m = (reader_async_t *)psram_calloc(1, sizeof(*m));
-    if (m != NULL) {
-        m->ctx = ctx;
-        m->gen = req->gen;
-        m->ch_idx = idx;
-        m->target_scroll_y = req->target_scroll_y;
-        m->text = text;
-        m->prev_idx = prev_idx;
-        m->prev_text = prev_text;
-        m->next_idx = next_idx;
-        m->next_text = next_text;
-        m->toc = toc;
-        m->toc_cnt = toc_cnt;
-        m->already_loaded = req->already_loaded;
-        if (lv_async_call(reader_apply_async, m) != LV_RESULT_OK) {
-            heap_caps_free(text);
-            heap_caps_free(prev_text);
-            heap_caps_free(next_text);
-            heap_caps_free(toc);
-            heap_caps_free(m);
+    reader_lock();
+    bool still_valid = (!ctx->destroyed && req->gen == ctx->load_gen);
+    if (still_valid) {
+        ctx->ref_cnt++; /* 为 async msg 持有额外引用，task 自身引用保留到函数末尾 */
+    }
+    reader_unlock();
+
+    if (still_valid) {
+        reader_async_t *m = (reader_async_t *)psram_calloc(1, sizeof(*m));
+        if (m != NULL) {
+            m->ctx = ctx;
+            m->gen = req->gen;
+            m->ch_idx = idx;
+            m->target_scroll_y = req->target_scroll_y;
+            m->text = text;
+            m->prev_idx = prev_idx;
+            m->prev_text = prev_text;
+            m->next_idx = next_idx;
+            m->next_text = next_text;
+            m->toc = toc;
+            m->toc_cnt = toc_cnt;
+            m->already_loaded = req->already_loaded;
+            if (lv_async_call(reader_apply_async, m) == LV_RESULT_OK) {
+                text = NULL;
+                prev_text = NULL;
+                next_text = NULL;
+                toc = NULL;
+            } else {
+                heap_caps_free(m);
+                reader_ctx_release(ctx);
+            }
+        } else {
             reader_ctx_release(ctx);
         }
-    } else {
-        heap_caps_free(text);
-        heap_caps_free(prev_text);
-        heap_caps_free(next_text);
-        heap_caps_free(toc);
-        reader_ctx_release(ctx);
     }
+    heap_caps_free(text);
+    heap_caps_free(prev_text);
+    heap_caps_free(next_text);
+    heap_caps_free(toc);
 
-    if (!ctx->destroyed && req->in_shelf) {
+    reader_lock();
+    bool persist_ok = (!ctx->destroyed && req->gen == ctx->load_gen);
+    reader_unlock();
+    if (persist_ok && req->in_shelf) {
         int32_t sy = (req->target_scroll_y > 0) ? req->target_scroll_y : 0;
         novel_cache_update_progress(req->book_id, idx, (int32_t)toc_cnt, sy);
     }
-    if (!ctx->destroyed && toc_cnt > 0 &&
+    if (persist_ok && toc_cnt > 0 &&
         req->source_id[0] != '\0' && req->book_url[0] != '\0') {
         novel_cache_start_prefetch(req->book_id, req->source_id,
                                    req->book_url, idx, (int32_t)toc_cnt);
     }
 
+    reader_ctx_release(ctx);
     heap_caps_free(req);
-    vTaskDelete(NULL);
+    task_psram_exit();
 }
 
 static void reader_start_load(reader_ctx_t *ctx, bool already_loaded,
@@ -1215,37 +1270,57 @@ static void wf_append_task(void *p)
 {
     reader_req_t *req = (reader_req_t *)p;
     reader_ctx_t *ctx = req->ctx;
-    if (ctx->destroyed) {
+
+    reader_lock();
+    bool aborted = (ctx->destroyed || req->gen != ctx->load_gen);
+    reader_unlock();
+    if (aborted) {
         reader_ctx_release(ctx);
         heap_caps_free(req);
-        vTaskDelete(NULL);
+        task_psram_exit();
         return;
     }
+
     char *text = NULL;
     novel_cache_load_chapter(req->book_id, req->source_id, req->book_url,
                              req->cur_chapter, &text, NULL);
-    if (req->in_shelf && text != NULL) {
+
+    reader_lock();
+    bool still_valid = (!ctx->destroyed && req->gen == ctx->load_gen);
+    if (still_valid && req->in_shelf && text != NULL) {
         novel_cache_update_progress(req->book_id, req->cur_chapter,
                                     (int32_t)req->toc_cnt, 0);
     }
-    reader_async_t *m = (reader_async_t *)psram_calloc(1, sizeof(*m));
-    if (m != NULL) {
-        m->ctx = ctx;
-        m->gen = req->gen;
-        m->ch_idx = req->cur_chapter;
-        m->text = text;
-        m->append_mode = true;
-        if (lv_async_call(reader_apply_async, m) != LV_RESULT_OK) {
-            heap_caps_free(text);
-            heap_caps_free(m);
-            reader_ctx_release(ctx);
+    bool dispatched = false;
+    if (still_valid) {
+        reader_async_t *m = (reader_async_t *)psram_calloc(1, sizeof(*m));
+        if (m != NULL) {
+            ctx->ref_cnt++;
+            m->ctx = ctx;
+            m->gen = req->gen;
+            m->ch_idx = req->cur_chapter;
+            m->text = text;
+            m->append_mode = true;
+            if (lv_async_call(reader_apply_async, m) == LV_RESULT_OK) {
+                text = NULL;
+                dispatched = true;
+            } else {
+                heap_caps_free(m);
+                reader_unlock();
+                reader_ctx_release(ctx);
+                reader_lock();
+            }
         }
-    } else {
-        heap_caps_free(text);
-        reader_ctx_release(ctx);
     }
+    if (!dispatched) {
+        ctx->wf_loading = false;
+    }
+    reader_unlock();
+
+    heap_caps_free(text);
+    reader_ctx_release(ctx);
     heap_caps_free(req);
-    vTaskDelete(NULL);
+    task_psram_exit();
 }
 
 static void reader_scroll_cb(lv_event_t *e)
@@ -1314,6 +1389,17 @@ static void reader_goto_chapter_pos(reader_ctx_t *ctx, int32_t idx,
     if (ctx->toc_cnt > 0 && idx >= (int32_t)ctx->toc_cnt) return;
 
     int32_t old_idx = ctx->arg->cur_chapter;
+    /* 切章前清理瀑布流多章残余对象，保持 body_lbl 为唯一基准块 */
+    for (size_t i = 1; i < ctx->wf_count; i++) {
+        if (ctx->wf_labels[i] != NULL) {
+            lv_obj_delete(ctx->wf_labels[i]);
+            ctx->wf_labels[i] = NULL;
+        }
+    }
+    if (ctx->wf_labels[0] != NULL) {
+        ctx->body_lbl = ctx->wf_labels[0];
+        ctx->wf_count = 1;
+    }
     /* 在点击翻页模式下，顺手把刚刚离开的相邻章节保留到内存预加载槽 */
     if (ctx->read_mode == 0 && old_idx != idx) {
         const char *cur_txt = lv_label_get_text(ctx->body_lbl);
@@ -1471,7 +1557,6 @@ static void reader_next_cb(lv_event_t *e)
 static void reader_slider_cb(lv_event_t *e)
 {
     (void)e;
-    if (!ui_gesture_click_allowed_now()) return;
     reader_ctx_t *ctx = s_reader_ctx;
     if (ctx && ctx->slider) {
         int32_t val = lv_slider_get_value(ctx->slider);
@@ -1569,6 +1654,8 @@ static void reader_build(ui_page_t *page, void *arg_ptr)
     lv_obj_set_style_border_width(ctx->scroll_box, 0, 0);
     lv_obj_set_style_pad_hor(ctx->scroll_box, 32, 0);
     lv_obj_set_style_pad_ver(ctx->scroll_box, 4, 0);
+    lv_obj_set_flex_flow(ctx->scroll_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(ctx->scroll_box, 16, 0);
     lv_obj_add_event_cb(ctx->scroll_box, reader_scroll_cb, LV_EVENT_SCROLL_END, NULL);
     ui_clickable_bind(ctx->scroll_box, reader_body_click_cb);
 
@@ -1576,6 +1663,8 @@ static void reader_build(ui_page_t *page, void *arg_ptr)
     ctx->body_lbl = ui_label_wrap(ctx->scroll_box, "正在加载章节...",
                                   ui_font_novel_body(), 0xFFFFFF, 396);
     lv_obj_set_style_text_line_space(ctx->body_lbl, 10, 0);
+    ctx->wf_labels[0] = ctx->body_lbl;
+    ctx->wf_count = 1;
 
     /* 底部阅读浮层 y=265 (317-52), 460x143, #000000, 顶部 1px #8A8A8A */
     lv_obj_t *ov = lv_obj_create(parent);
@@ -1602,17 +1691,14 @@ static void reader_build(ui_page_t *page, void *arg_ptr)
     lv_obj_add_flag(next, LV_OBJ_FLAG_CLICKABLE);
     ui_clickable_bind(next, reader_next_cb);
 
-    ctx->slider = lv_slider_create(ov);
-    lv_obj_set_size(ctx->slider, 250, 8);
+    int32_t s_max = arg->total_chapters > 1 ? arg->total_chapters - 1 : 1;
+    ctx->slider = ui_slider(ov, 250, 0, s_max, arg->cur_chapter, NULL);
+    lv_obj_set_height(ctx->slider, 8);
     lv_obj_align_to(ctx->slider, prev, LV_ALIGN_OUT_RIGHT_MID, 14, 0);
     lv_obj_set_style_bg_color(ctx->slider, lv_color_hex(0x333333), LV_PART_MAIN);
     lv_obj_set_style_bg_color(ctx->slider, lv_color_hex(0xFFFFFF), LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(ctx->slider, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
     lv_obj_set_style_pad_all(ctx->slider, 6, LV_PART_KNOB);
-    if (arg->total_chapters > 1) {
-        lv_slider_set_range(ctx->slider, 0, arg->total_chapters - 1);
-        lv_slider_set_value(ctx->slider, arg->cur_chapter, LV_ANIM_OFF);
-    }
     lv_obj_add_event_cb(ctx->slider, reader_slider_cb, LV_EVENT_RELEASED, NULL);
 
     /* 目录按钮 */

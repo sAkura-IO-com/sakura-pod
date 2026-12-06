@@ -475,7 +475,11 @@ static esp_err_t ogg_open(void **self, const char *path, audio_codec_info_t *inf
     const int ret = ov_open(st->fp, &st->vf, NULL, 0);
     if (ret != 0) {
         codec_err(err, err_len, "OGG Vorbis 打开失败（错误 %d）", ret);
+        bool has_ds = (st->vf.datasource != NULL);
         ov_clear(&st->vf);
+        if (!has_ds && st->fp != NULL) {
+            fclose(st->fp);
+        }
         st->fp = NULL;
         free(st->io_buf);
         free(st);

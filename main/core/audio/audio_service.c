@@ -368,7 +368,9 @@ static void renderer_task(void *arg)
         volume_snapshot_t volume = volume_snapshot();
 
         audio_route_t desired = AUDIO_ROUTE_WIRED;
-        uint32_t desired_rate = clock_locked ? rate : preferred;
+        uint32_t desired_rate = (!has_live_media && !work && !gate_held && !queued)
+                                    ? rate
+                                    : (clock_locked ? rate : preferred);
         bool changing = desired != route || desired_rate != rate;
         if (changing && !gate_held) {
             if (queued) {
@@ -485,12 +487,14 @@ static void renderer_task(void *arg)
             last_work = esp_timer_get_time();
             pending = AUDIO_RENDER_FRAMES;
             offset = 0;
+            if (volume.value == 0) {
+                memset(s_chunk, 0, AUDIO_RENDER_FRAMES * 2 * sizeof(float));
+            }
         }
         if (output_epoch != atomic_load(&s_epoch) || atomic_load(&s_shutdown)) continue;
         if (pending) {
             size_t written = 0;
             esp_err_t err;
-            if (volume.value == 0) memset(s_chunk + offset * 2, 0, pending * 2 * sizeof(float));
             err = audio_wired_write(s_chunk + offset * 2, pending, 20, &written);
             if (written > pending) {
                 ESP_LOGE(TAG, "sink overrun: pending=%u written=%u", (unsigned)pending,
