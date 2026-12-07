@@ -185,6 +185,13 @@ extern "C" void app_main(void)
     music_library_start();
     mem_log_mark("music_boot");
 
+    /* Pico Keys / FIDO 密钥栈：首帧、音频、SD 之后启动，避免与 DMA/显示初始化
+     * 争抢内部内存。它使用独立 part0 分区，不触碰 SD。 */
+    if (pod_fido_start() != 0) {
+        ESP_LOGW(TAG, "FIDO stack failed to start");
+    }
+    mem_log_mark("fido");
+
 #if CONFIG_POD_COVER_STRESS
     cover_stress_start();
 #endif

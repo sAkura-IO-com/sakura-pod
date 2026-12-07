@@ -1,12 +1,14 @@
 # Name,   Type, SubType, Offset,   Size,     Flags
 # 16MB flash（BY25Q128AS，启动日志实测 16384KB）。
-# factory 给 4MB：WiFi+BT+LVGL+音频解码 固件约 2.1MB，留足 app 空间。
+# factory 给 4.5MB（0x480000）：WiFi+BT+LVGL+音频解码 + Pico Keys/FIDO(含 mbedTLS4) 固件约 3.78MB。
 nvs,      data, nvs,     0x9000,   0x6000,
 phy_init, data, phy,     0xf000,   0x1000,
-factory,  app,  factory, 0x10000,  0x400000,
-# 只读 UI 资源：Noto Sans CJK 子集（约 5.9MB，放偏移 0）由 esp_partition_mmap
-# 零拷贝映射给 TinyTTF。tools/flash_assets.sh 写入；idf.py flash 不覆盖它。
-# 缩到 0x7F0000（仍 > 5.9MB），结尾正好 0xC00000（64KB 对齐）。
-assets,   data, 0x40,    0x410000, 0x7F0000,
-# 播放列表数据结构分区：锚定末尾 4MB，mmap 后不占堆 RAM。
-pldata,   data, 0x41,    0xC00000, 0x400000,
+factory,  app,  factory, 0x10000,  0x480000,
+# 只读 UI 资源：novel-fonts.fpk（约 7.31MB / 7,664,734B）由 esp_partition_mmap 零拷贝映射。
+# tools/flash_assets.sh 写入（偏移 0x490000）；idf.py flash 不覆盖它。
+assets,   data, 0x40,    0x490000, 0x770000,
+# Pico Keys 密钥文件系统（type 0x40 / subtype 0x1，与 assets 的 data/0x40 不冲突）。
+# pico-keys-sdk 通过 esp_partition_find_first(0x40, 0x1, "part0") 定位并 mmap。
+part0,    0x40, 0x1,     0xC00000, 0x100000,
+# 播放列表数据结构分区：锚定末尾 3MB，mmap 后不占堆 RAM。
+pldata,   data, 0x41,    0xD00000, 0x300000,

@@ -179,3 +179,12 @@ CONFIG_UI_COVER_HW_JPEG=y
 # 封面压力测试（调试用）：连续解码 + 渲染 SD 卡全部封面。
 # 测试时改 y；正式固件保持 n。
 CONFIG_POD_COVER_STRESS=n
+
+# ==================== Pico Keys / TinyUSB ====================
+# FIDO/CCID 回调链较深，沿用 pico-keys-sdk 的 16KB 任务栈，并固定 Core0，
+# 避免与 Core1 的 LVGL 和 I2S 音频抢调度。
+CONFIG_TINYUSB_TASK_STACK_SIZE=12288
+CONFIG_TINYUSB_TASK_AFFINITY_CPU0=y
+# Pico Keys / FIDO 凭据与容器加密依赖 ChaCha20-Poly1305（PSA_ALG_CHACHA20_POLY1305）
+CONFIG_MBEDTLS_CHACHA20_C=y
+CONFIG_MBEDTLS_CHACHAPOLY_C=y

@@ -53,6 +53,7 @@ idf_component_register(
         "core/utils/fake_shutdown.c"
         "core/api/pod_audio.c"
         "core/api/pod_config.c"
+        "core/api/pod_fido.c"
         "core/api/pod_fs.c"
         "core/api/pod_power.c"
         "core/api/pod_time.c"
@@ -89,6 +90,7 @@ idf_component_register(
         "core/ui/apps/app_music.c"
         "core/ui/apps/app_wifi.c"
         "core/ui/apps/app_novel.c"
+        "core/ui/apps/app_keys.c"
         "core/ui/apps/app_novel_reader.c"
         "core/net/legado_client.c"
         "core/storage/novel_cache.c"
@@ -99,6 +101,12 @@ idf_component_register(
         esp_timer
         esp_lcd
         lvgl_pinyin_ime
+        pico-keys-sdk
+        fido
+        mbedtls4_compat
+        tinycbor
+        esp_tinyusb
+        efuse
         esp_driver_gpio
         esp_driver_i2c
         esp_driver_i2s

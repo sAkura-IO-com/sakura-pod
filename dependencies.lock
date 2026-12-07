@@ -53,6 +53,36 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 2.9.0
+  espressif/esp_tinyusb:
+    component_hash: 6a50305bc61c7a361da8c0833642be824e92dacb0a6001719a832a4e96e471bf
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    - name: espressif/tinyusb
+      registry_url: https://components.espressif.com
+      require: public
+      version: '>=0.14.2'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.7.6~2
+  espressif/tinyusb:
+    component_hash: 95e10bf67a64897daadb95681c032cfbbdc77240931fc23f47709a254a3db290
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    targets:
+    - esp32s2
+    - esp32s3
+    - esp32p4
+    - esp32h4
+    - esp32s31
+    version: 0.21.0~6
   idf:
     source:
       type: idf
@@ -64,14 +94,23 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 9.5.0
+  zorxx/neopixel:
+    component_hash: eb2457ac2b7fca04be1834cf3af7a901f72969918a30ce68a1c1b0c160306201
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.0.10
 direct_dependencies:
 - espressif/cjson
 - espressif/cmake_utilities
 - espressif/esp-dsp
 - espressif/esp_jpeg
 - espressif/esp_lvgl_port
+- espressif/esp_tinyusb
 - idf
 - lvgl/lvgl
-manifest_hash: 98e6e48ff01f9d94e4796f332aed4b5b00d47c06a6148f04314151fee4344547
+- zorxx/neopixel
+manifest_hash: 3057295a9e912afd56ca5a19036ba1548e03595d05bf36b43df21d9aab7e1fb8
 target: esp32s31
 version: 3.0.0

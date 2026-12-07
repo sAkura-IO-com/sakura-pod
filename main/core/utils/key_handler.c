@@ -3,6 +3,7 @@
 #include "core/hardware/power/button_service.h"
 #include "core/storage/config_store.h"
 #include "core/api/pod_audio.h"
+#include "core/api/pod_fido.h"
 #include "core/ui/lvgl_port.h"
 #include "core/ui/ui_status_bar.h"
 #include "core/utils/fake_shutdown.h"
@@ -82,6 +83,11 @@ static void on_button_event(button_event_t event, void *ctx)
         }
         break;
     case BUTTON_EVENT_DOWN_SHORT:
+        /* 密钥页在前台且有 UP 请求时：下键作为确认键 */
+        if (!sleeping && pod_fido_up_pending()) {
+            pod_fido_confirm();
+            break;
+        }
         if (sleeping) {
             /* 息屏：下一曲 */
             pod_audio_media_command(AUDIO_COMMAND_NEXT);
