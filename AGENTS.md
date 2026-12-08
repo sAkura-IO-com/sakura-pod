@@ -40,6 +40,7 @@ main/main.cpp         唯一装配入口
 | `ui_page` | 页面栈（screen + 内容容器 + 生命周期），push/pop 过渡 |
 | `ui_shell` | 主屏壳：音乐首页（系统唯一首页）+ 控制中心/应用列表抽屉 |
 | `ui_status_bar` | 旧全局状态栏（已不再创建；音量改用 toast） |
+| `ui_header` | **当前**统一标题栏：左上页面名，右上 WiFi/电量/时间（`ui_header_create`） |
 | `ui_app` | 应用入口注册表（id/名称/图标/渐变色/页面） |
 | `ui_widget` | card/tile/row/button/slider/switch/label/dots/渐变圆图标；`ui_clickable_bind` 统一点击入口 |
 | `ui_vlist` | 窗口化滚动列表（几千条也只用 ~10 个行对象） |
@@ -168,6 +169,9 @@ const ui_page_desc_t foo_page_desc = {
   **不要退回 `ui_font_body()`**；正文/副文本仍用 body/caption。
 - **页面标题栏**：高 56，左上页面名，右上时间（`ui_header_create`）。
   `ui_page_open` 会自动加；应用列表、控制中心也使用同一个组件。
+  标题栏右侧状态区从右往左依次为：电量（图标+百分比，≤20% 黄、≤10% 红）、
+  WiFi（仅连接时显示 `LV_SYMBOL_WIFI`）、时间；左侧标题宽度上限 236，
+  超长循环滚动。不要重新引入 `ui_top_bar`（已删除）。
 - **菜单行**：100 高、圆角 24、左右 16、间距 12；左侧 56 圆形图标 +
   32px 标题 + 右侧箭头（`ui_menu_row`）。
 - **配置行**：100 高、圆角 24；第一行 32px 标题，第二行 20px 数值

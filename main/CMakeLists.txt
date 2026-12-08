@@ -81,7 +81,6 @@ idf_component_register(
         "core/ui/ui_status_bar.c"
         "core/ui/charge_ui.c"
         "core/ui/ui_header.c"
-        "core/ui/ui_top_bar.c"
         "core/ui/ui_vlist.c"
         "core/ui/ui_shell.c"
         "core/ui/ui_core.c"
