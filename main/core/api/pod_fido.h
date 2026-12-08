@@ -8,7 +8,7 @@
  * 线程模型：
  *  - pod_fido_start() 只需调用一次（建议首帧后、SD 初始化附近）。
  *  - pod_fido_confirm() / pod_fido_led_mode() 可从任意任务调用。
- *  - UI 相关的弹窗在 LVGL 任务语义下由 platform_ui_task 轮询状态生成。
+ *  - UP 全局提示由 core/ui/ui_fido_prompt 轮询 pod_fido_up_pending() 生成。
  */
 #pragma once
 

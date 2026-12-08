@@ -76,6 +76,7 @@ idf_component_register(
         "core/ui/ui_app.c"
         "core/ui/ui_toast.c"
         "core/ui/ui_input.c"
+        "core/ui/ui_fido_prompt.c"
         "core/ui/ui_status_bar.c"
         "core/ui/charge_ui.c"
         "core/ui/ui_header.c"

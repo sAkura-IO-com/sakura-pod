@@ -24,6 +24,7 @@
 #include "core/ui/lvgl_mem.h"
 #include "core/ui/lvgl_port.h"
 #include "core/ui/ui.h"
+#include "core/ui/ui_fido_prompt.h"
 #include "core/ui/apps/app_music.h"
 #include "core/ui/apps/app_novel.h"
 #include "core/utils/deep_worker.h"
@@ -191,6 +192,9 @@ extern "C" void app_main(void)
         ESP_LOGW(TAG, "FIDO stack failed to start");
     }
     mem_log_mark("fido");
+
+    /* UP 全局提示：任何页面（含息屏）出现密钥确认请求时全屏提示并唤醒。 */
+    ui_fido_prompt_start();
 
 #if CONFIG_POD_COVER_STRESS
     cover_stress_start();
