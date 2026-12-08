@@ -168,6 +168,23 @@ menu "SakuraPod 应用配置"
             bool "80MHz（有黑线，不推荐）"
     endchoice
 
+    config POD_NETLOG_ENABLE
+        bool "网络日志：通过 WiFi/UDP 推送 ESP_LOG 到电脑"
+        default y
+        help
+            启用后设备端网络日志模块，把 ESP_LOG 通过 WiFi UDP 推到电脑。
+            运行期开关默认关闭，需要在设置页手动打开。
+
+    config POD_NETLOG_HOST
+        string "网络日志接收端 IP"
+        depends on POD_NETLOG_ENABLE
+        default "192.168.1.50"
+
+    config POD_NETLOG_PORT
+        int "网络日志接收端端口"
+        depends on POD_NETLOG_ENABLE
+        default 8765
+
     config AUDIO_ENABLE_AAC
         bool "启用 AAC-LC 播放（.m4a / .aac）"
         default y

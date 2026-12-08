@@ -29,6 +29,7 @@ idf_component_register(
         "core/audio_decoders/minimp3_impl.c"
         "core/audio_decoders/dr_flac_impl.c"
         "core/net/net_infra.c"
+        "core/net/net_log.c"
         "core/storage/assets.c"
         "core/storage/config_store.c"
         "core/storage/fat_fast.c"

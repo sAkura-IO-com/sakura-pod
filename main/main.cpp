@@ -16,6 +16,7 @@
 #include "core/hardware/rtc.h"
 #include "core/hardware/touch.h"
 #include "core/net/net_infra.h"
+#include "core/net/net_log.h"
 #include <stdio.h>
 #include <sys/stat.h>
 #include "core/storage/config_store.h"
@@ -74,6 +75,10 @@ extern "C" void app_main(void)
     /* 0.1 配置存储：音量/亮度/布局等；音频与 UI 都依赖它 */
     config_store_init();
     mem_log_mark("config_store");
+
+    /* 0.3 网络日志：安装在 config_store 之后，读取 NVS 开关。 */
+    net_log_init();
+    mem_log_mark("net_log");
 
     /* 0.2 深路径执行器：息屏/亮屏/关机等深调用链必须在内部大栈任务里跑。
            必须在内部 RAM 碎片化前创建。 */

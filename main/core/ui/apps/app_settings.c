@@ -17,6 +17,7 @@
 #include "core/ui/ui_theme.h"
 #include "core/ui/ui_toast.h"
 #include "core/ui/ui_widget.h"
+#include "core/net/net_log.h"
 
 typedef struct {
     lv_obj_t *bat_row;
@@ -26,6 +27,7 @@ typedef struct {
     lv_obj_t *sleep_row;
     lv_obj_t *blind_row;
     lv_obj_t *batt_row;
+    lv_obj_t *netlog_row;
 } settings_ctx_t;
 
 static void settings_screen_delete_cb(lv_event_t *e)
@@ -82,6 +84,16 @@ static void settings_refresh(settings_ctx_t *ctx)
         const bool con = pod_power_get_batt_care();
         ui_config_row_set_value(ctx->batt_row, con ? "充电上限约 4.1V" : "标准 4.2V");
         ui_toggle_row_set(lv_obj_get_child(ctx->batt_row, 1), con);
+    }
+    if (ctx->netlog_row != NULL) {
+        const bool on = net_log_get_enabled();
+        if (on) {
+            snprintf(buf, sizeof(buf), "推送至 %s", net_log_target_host());
+        } else {
+            snprintf(buf, sizeof(buf), "关闭");
+        }
+        ui_config_row_set_value(ctx->netlog_row, buf);
+        ui_toggle_row_set(lv_obj_get_child(ctx->netlog_row, 1), on);
     }
 }
 
@@ -142,6 +154,21 @@ static void batt_row_cb(lv_event_t *e)
     ui_toggle_row_set(lv_obj_get_child(row, 1), on);
 }
 
+static void netlog_row_cb(lv_event_t *e)
+{
+    lv_obj_t *row = (lv_obj_t *)lv_event_get_target(e);
+    const bool on = !net_log_get_enabled();
+    net_log_set_enabled(on);
+    char buf[64];
+    if (on) {
+        snprintf(buf, sizeof(buf), "推送至 %s", net_log_target_host());
+    } else {
+        snprintf(buf, sizeof(buf), "关闭");
+    }
+    ui_config_row_set_value(row, buf);
+    ui_toggle_row_set(lv_obj_get_child(row, 1), on);
+}
+
 static void wifi_row_cb(lv_event_t *e)
 {
     pod_ui_open_app("wifi");
@@ -190,6 +217,8 @@ static void settings_build(ui_page_t *page, void *arg)
                                         blind_row_cb, NULL);
     lv_obj_t *batt_row = ui_toggle_row(list, "电池保护", "标准 4.2V", false,
                                        batt_row_cb, NULL);
+    lv_obj_t *netlog_row = ui_toggle_row(list, "网络日志", "关闭", false,
+                                         netlog_row_cb, NULL);
     if (ctx != NULL) {
         ctx->bat_row = bat_row;
         ctx->bright_row = bright_row;
@@ -198,6 +227,7 @@ static void settings_build(ui_page_t *page, void *arg)
         ctx->sleep_row = sleep_row;
         ctx->blind_row = blind_row;
         ctx->batt_row = batt_row;
+        ctx->netlog_row = netlog_row;
         settings_refresh(ctx);
     }
 
