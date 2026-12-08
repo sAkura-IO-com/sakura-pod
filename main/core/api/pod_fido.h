@@ -32,6 +32,16 @@ int pod_fido_start(void);
 /** 是否已启动。 */
 bool pod_fido_is_started(void);
 
+/**
+ * 原地重启密钥栈（假死/挂起恢复用）。
+ *
+ * 强停卡工作线程、复位 HID/CCID/APDU/按键会话状态，然后软断开/重连 USB，
+ * 让主机重新枚举并重新发送 CTAPHID_INIT（等同拔插一次）。一次性初始化
+ * （PSA/分区 mmap/USB 驱动/core0 循环）保持不动，part0 里持久化的密钥不受影响。
+ * 可从任意普通任务调用；未启动时返回 -1。
+ */
+int pod_fido_restart(void);
+
 /** 是否有等待用户确认(UP)的请求。 */
 bool pod_fido_up_pending(void);
 

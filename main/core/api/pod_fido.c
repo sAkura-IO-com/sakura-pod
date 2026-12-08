@@ -50,6 +50,26 @@ bool pod_fido_is_started(void)
     return s_started;
 }
 
+int pod_fido_restart(void)
+{
+    if (!s_started) {
+        return -1;
+    }
+    /* picokeys_restart() force-stops the (possibly wedged) card worker and
+     * resets all HID/CCID/APDU/button session state, then soft
+     * USB-disconnects/reconnects so the host re-enumerates and re-sends
+     * CTAPHID_INIT -- the same path as a fresh plug-in. The one-time boot init
+     * (PSA, flash mmap, tinyusb driver, core0 loop) is left intact; persisted
+     * keys in part0 are untouched. Safe to call from any normal task. */
+    int ret = picokeys_restart();
+    if (ret != 0) {
+        ESP_LOGE(TAG, "picokeys_restart failed: %d", ret);
+        return ret;
+    }
+    ESP_LOGW(TAG, "FIDO stack restarted");
+    return 0;
+}
+
 bool pod_fido_up_pending(void)
 {
     return s_started && is_req_button_pending();
