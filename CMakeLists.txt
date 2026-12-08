@@ -51,27 +51,27 @@ set(EXTRA_COMPONENT_DIRS
     "${LVGL_PINYIN_IME_DIR}/src/third_party/libgooglepinyin"
 )
 
-# ---------------------------------------------------------------------------
-# zorxx/neopixel 1.0.10 declares only REQUIRES "driver" but includes
-# driver/i2s_std.h, which in ESP-IDF 6.x lives in the separate esp_driver_i2s
-# component. The managed component is re-extracted on a clean clone, so patch
-# its CMakeLists at configure time (idempotent, before component registration).
-# ---------------------------------------------------------------------------
-set(_neopixel_cmake "${CMAKE_CURRENT_LIST_DIR}/managed_components/zorxx__neopixel/CMakeLists.txt")
-if(EXISTS "${_neopixel_cmake}")
-    file(READ "${_neopixel_cmake}" _neopixel_content)
-    if(_neopixel_content MATCHES "REQUIRES \"driver\"\\)" AND
-       NOT _neopixel_content MATCHES "esp_driver_i2s")
-        string(REPLACE "\"driver\")" "\"driver\" \"esp_driver_i2s\")"
-               _neopixel_content "${_neopixel_content}")
-        file(WRITE "${_neopixel_cmake}" "${_neopixel_content}")
-        message(STATUS "patched zorxx__neopixel: +esp_driver_i2s")
-    endif()
-endif()
-
 # Pico Keys / FIDO stack, embedded as components (adds its own
 # EXTRA_COMPONENT_DIRS; does not define app_main).
 include("${PICO_FIDO_DIR}/embed.cmake")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(sakura-pod)
+
+# ---------------------------------------------------------------------------
+# zorxx/neopixel 1.0.10 declares only REQUIRES "driver" but includes
+# driver/i2s_std.h, which in ESP-IDF 6.x lives in the separate esp_driver_i2s
+# component. The managed component is (re)extracted by the component manager,
+# so its own CMakeLists can't be relied on after a clean clone. Fix it here,
+# after components are registered, by linking esp_driver_i2s onto the target.
+# Idempotent and independent of extraction timing.
+# ---------------------------------------------------------------------------
+idf_build_get_property(_build_components BUILD_COMPONENTS)
+if("zorxx__neopixel" IN_LIST _build_components)
+    idf_component_get_property(_neopixel_lib zorxx__neopixel COMPONENT_LIB)
+    idf_component_get_property(_i2s_lib esp_driver_i2s COMPONENT_LIB)
+    if(TARGET ${_neopixel_lib} AND TARGET ${_i2s_lib})
+        target_link_libraries(${_neopixel_lib} PUBLIC ${_i2s_lib})
+        message(STATUS "linked zorxx__neopixel -> esp_driver_i2s (IDF 6.x)")
+    endif()
+endif()
