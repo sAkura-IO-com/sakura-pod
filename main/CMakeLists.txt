@@ -228,7 +228,11 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "-Wno-error=format-truncation;-Wno-error=stringop-truncation")
 
 # 从 ~/legado-js-web/.my-token 读取默认服务器与 Token（不写入源码）
-set(_legado_token_file "/home/sakura/legado-js-web/.my-token")
+# 可选：没有该文件时跳过，不影响构建。可用环境变量 LEGADO_TOKEN_FILE 覆盖。
+set(_legado_token_file "$ENV{LEGADO_TOKEN_FILE}")
+if(NOT _legado_token_file)
+    set(_legado_token_file "${CMAKE_CURRENT_SOURCE_DIR}/../../legado-js-web/.my-token")
+endif()
 if(EXISTS "${_legado_token_file}")
     file(STRINGS "${_legado_token_file}" _legado_lines)
     foreach(_line IN LISTS _legado_lines)
