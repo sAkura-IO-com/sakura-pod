@@ -111,6 +111,6 @@ direct_dependencies:
 - idf
 - lvgl/lvgl
 - zorxx/neopixel
-manifest_hash: 3057295a9e912afd56ca5a19036ba1548e03595d05bf36b43df21d9aab7e1fb8
+manifest_hash: 92daafb24eab03a8ae3ad2c1b32ff01c8c95866348abf218948cf2f93ff57a1c
 target: esp32s31
 version: 3.0.0

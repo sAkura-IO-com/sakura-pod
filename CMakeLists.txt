@@ -51,6 +51,24 @@ set(EXTRA_COMPONENT_DIRS
     "${LVGL_PINYIN_IME_DIR}/src/third_party/libgooglepinyin"
 )
 
+# ---------------------------------------------------------------------------
+# zorxx/neopixel 1.0.10 declares only REQUIRES "driver" but includes
+# driver/i2s_std.h, which in ESP-IDF 6.x lives in the separate esp_driver_i2s
+# component. The managed component is re-extracted on a clean clone, so patch
+# its CMakeLists at configure time (idempotent, before component registration).
+# ---------------------------------------------------------------------------
+set(_neopixel_cmake "${CMAKE_CURRENT_LIST_DIR}/managed_components/zorxx__neopixel/CMakeLists.txt")
+if(EXISTS "${_neopixel_cmake}")
+    file(READ "${_neopixel_cmake}" _neopixel_content)
+    if(_neopixel_content MATCHES "REQUIRES \"driver\"\\)" AND
+       NOT _neopixel_content MATCHES "esp_driver_i2s")
+        string(REPLACE "\"driver\")" "\"driver\" \"esp_driver_i2s\")"
+               _neopixel_content "${_neopixel_content}")
+        file(WRITE "${_neopixel_cmake}" "${_neopixel_content}")
+        message(STATUS "patched zorxx__neopixel: +esp_driver_i2s")
+    endif()
+endif()
+
 # Pico Keys / FIDO stack, embedded as components (adds its own
 # EXTRA_COMPONENT_DIRS; does not define app_main).
 include("${PICO_FIDO_DIR}/embed.cmake")
