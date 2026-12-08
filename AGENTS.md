@@ -236,6 +236,58 @@ const ui_page_desc_t foo_page_desc = {
   48ms 余量），表现为开 WiFi 播放卡顿。
 - 上电恢复 WiFi 开关在 `net_infra_restore_saved()`，必须发生在 UI 首帧之后。
 
+## 网络日志使用指南（WiFi/UDP 推送）
+
+适用于不方便使用串口的时候（如调试FIDO通行密钥应用需要usb连接OTG的时候）
+
+设备把 `ESP_LOG` 经 WiFi UDP 推到电脑，`~/netlog-web` 接收后在浏览器或命令行查看。
+只读，不向设备发送控制指令。
+
+### 设备端
+
+1. 先连接 WiFi（网络日志不会自动开启 WiFi）。
+2. 设置页打开「网络日志」开关（位于「电池保护」之后、「WiFi」之前）。
+   - 关闭显示「关闭」；开启显示「推送至 192.168.1.50」。
+   - 状态写入 NVS（`netlog_on`），关机重启后保持；打开后无需重启。
+3. 仅当「开关开启 && WiFi 已连接 && IP 有效」时才发送。
+4. 设备空闲时约每 10 秒一条 `net_infra`，属正常。
+
+默认目标 `192.168.1.50:8765`。改目标：编辑 `sdkconfig.defaults` 的
+`CONFIG_POD_NETLOG_HOST` / `CONFIG_POD_NETLOG_PORT`，然后：
+
+```bash
+cd ~/sakura-pod
+rm -f sdkconfig sdkconfig.old
+idf.py reconfigure
+idf.py build
+idf.py -p /dev/ttyACM0 flash
+```
+
+### 接收端
+
+直接监听 UDP
+
+```bash
+nc -u -l -k 8765
+```
+
+### 故障排查
+
+- 接收端 `total` 不增长：检查设备 WiFi、开关是否显示「推送至 ...」、
+  目标 IP 是否为接收机、`CONFIG_POD_NETLOG_PORT` 与 `UDP_PORT` 是否一致、
+  Windows 防火墙是否放行 UDP 8765 / TCP 3000、WSL2 是否 mirrored。
+- 浏览器空白：`Ctrl+Shift+R` 强制刷新；F12 看 Console；
+  `/app.js` 的 Content-Type 应为 `application/javascript`。
+- `online:false` 但日志在增加：正常，`online` 只统计最近 5 秒。
+
+### 维护约束
+
+- 模块 `main/core/net/net_log.c/.h`；`esp_log_set_vprintf()` 捕获 `ESP_LOG`，
+  UART 原样保留；固定槽 32×256B 内部 RAM，Core0/prio 3/4KB 栈；
+  单包 ≤1200B、20ms 聚合；只转发 `ESP_LOG`，不转发裸 `printf`。
+- `sendto` 失败重试 4 次、仍失败计数丢弃，发送间隔 2ms；WiFi 断开关闭 socket。
+- 新增设置页文案后重跑 `bash tools/gen_ui_fonts.sh`。
+
 ## 定制输入键盘
 
 - `core/ui/ui_input.c`：460 全宽、按住滑动选键、右上角 112×112 白底黑字
