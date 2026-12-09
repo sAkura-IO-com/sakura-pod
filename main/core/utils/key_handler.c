@@ -1,6 +1,7 @@
 #include "core/utils/key_handler.h"
 
 #include "core/hardware/power/button_service.h"
+#include "core/hardware/uext/uext_screen.h"
 #include "core/storage/config_store.h"
 #include "core/api/pod_audio.h"
 #include "core/api/pod_fido.h"
@@ -69,6 +70,22 @@ static void on_button_event(button_event_t event, void *ctx)
 
     /* 任何按键事件都算一次用户活动（刷新自动息屏计时） */
     power_service_note_activity();
+
+    /* 副屏 App 独占屏幕期间：上键 = 退出副屏，屏蔽长按关机与双键息屏，
+       下键继续按音量映射走。 */
+    if (uext_screen_is_active()) {
+        switch (event) {
+        case BUTTON_EVENT_UP_SHORT:
+            ESP_LOGI(TAG, "UP key: leave secondary screen");
+            uext_screen_request_stop();
+            return;
+        case BUTTON_EVENT_UP_LONG:
+        case BUTTON_EVENT_BOTH:
+            return;
+        default:
+            break; /* DOWN_SHORT / DOWN_LONG 继续调音量 */
+        }
+    }
 
     const bool sleeping = power_service_is_screen_off();
     switch (event) {

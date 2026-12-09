@@ -159,6 +159,29 @@ void display_sleep_exit(void);
  */
 void display_power_off(void);
 
+/* ==================== 副屏（USB 扩展屏）直写接口 ====================
+ * 副屏 App 独占面板时绕过 LVGL：把 RGB565（已按面板要求做大端字节序）
+ * 整帧数据直接写进面板，并等本次 QSPI DMA 传输完成再返回。
+ *
+ * 使用前提：LVGL 任务已被 lvgl_port_suspend() 挂起，且再过 ~40ms 让
+ * 在途的 LVGL 刷屏 DMA 结束。调用方负责在结束后调用
+ * display_release_raw_cb() 把 panel io 回调还给 LVGL。 */
+
+/**
+ * @brief 整帧直写面板（阻塞到传输完成）
+ * @param buf RGB565 大端像素，尺寸 = width * height * 2
+ * @param x_start/y_start 面板 GRAM 起点（可为负，驱动内部会加上 X_GAP）
+ * @param width/height 写入窗口尺寸
+ * @note 副屏用 x_start=-10、width=480 把整幅 480 宽画面写进 480 宽 GRAM，
+ *       可见区自然取中间 460 列；480*460*2 是 64 的整数倍，PSRAM 直连 DMA
+ *       不需要额外的内部 bounce 缓冲。
+ */
+esp_err_t display_draw_frame_raw(const void *buf, int x_start, int y_start,
+                                 int width, int height);
+
+/** @brief 把 panel io 的 DMA 完成回调切回 LVGL（退出副屏时调用） */
+void display_release_raw_cb(void);
+
 #ifdef __cplusplus
 }
 #endif

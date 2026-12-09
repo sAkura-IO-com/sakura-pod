@@ -107,7 +107,7 @@ const ui_page_desc_t foo_page_desc = {
 - 音乐首页是系统唯一首页（无表盘），全屏、无 header：封面 240、标题 32px
   内容字体、作者 24px、进度条在按钮上方、左右时间、透明控制按钮。
 - 仅首页允许下拉控制中心/上滑应用列表；其他音乐子页上下滑不打开抽屉。
-- 应用列表只剩设置/关于/小说/密钥/文件（WiFi 入口已移除）。
+- 应用列表只剩设置/关于/小说/密钥/文件/副屏（WiFi 入口已移除）。
 - 文件夹/歌曲页均 100px 双行；歌曲第二行是内嵌 ARTIST，缺失时隐藏。
 - 歌曲显示顺序按首字母分组排序，只生成显示映射；播放/文件夹顺序不变。
 - 右侧索引栏仅歌曲页：A-Z/#，按下/拖动跳转；当前字母只高亮文字色。
@@ -221,6 +221,29 @@ const ui_page_desc_t foo_page_desc = {
   盲操、睡眠定时、自动息屏、电池保护、上次歌曲 + 播放秒数 + 是否在播。
 - 播放进度：每 30s、暂停/停止、关机前落盘；开机恢复歌曲并 seek 到上次位置。
 - `net_infra_restore_saved()` 在 UI 首帧后恢复 WiFi 开关。
+
+## 副屏 App（USB 扩展屏）
+
+- 应用列表「副屏」→ 启动后视频流独占屏幕：**不经过 LVGL**，硬件 JPEG 解码后
+  直接 `display_draw_frame_raw()` 写面板；同时暂停音乐，
+  `power_service_set_hold_awake(true)` 禁止自动息屏、暂定睡眠定时。
+- 上键（PMU 电源键短按）退出：`key_handler` 看到 `uext_screen_is_active()`
+  就把上键改成退出，屏蔽上键长按关机与双键息屏；下键仍调音量。
+- USB：设备伪装 VID 0x303A/PID 0x2987，Product 字符串
+  `R480x480_Ejpg6_Fps30_Bl128` 告诉 Windows IDD 驱动分辨率/质量/帧率/单帧上限。
+  驱动的模式表是固定的，460×460 不在表内，所以上报 480×480，再借面板
+  480×480 GRAM 的 X_GAP=10 居中裁成可见 460×460。固件只接受 480×480；
+  驱动会优先读服务级注册表覆盖值（`xfz1986_usb_graphic\Parameters\udisp`），
+  旧值若是别的分辨率会一直丢帧，需在 Windows 端删除该值。
+- FIDO 与本 App **共用唯一 USB OTG**：进入时卸掉 FIDO 的 TinyUSB 栈，退出时把
+  保存的 `tinyusb_config_t` 原样装回（Windows 重新枚举）。pico-keys-sdk 的
+  `tud_vendor_*` 回调在 main/CMakeLists.txt 里用编译宏改名成 `picokeys_*`，
+  TinyUSB 的调用落到 `uext_usb.c` 的同名强符号上做分流。
+- ESP32-S31 的 `TUD_OPT_HIGH_SPEED` 恒为 1，即使工程 Kconfig 选 FS 也必须
+  同时提供 FS/HS configuration descriptor + device qualifier。
+- 一帧 480×460×2 = 441600B 按 64 字节对齐，配合
+  `io_config.flags.psram_dma_direct` 让 SPI DMA 直读 PSRAM，避免内部 bounce。
+- 详见 `docs/uext-screen.md`。
 
 ## 无线连接页
 

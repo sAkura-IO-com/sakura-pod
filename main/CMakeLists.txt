@@ -6,6 +6,10 @@ idf_component_register(
         "core/diag/font_charset_dump.c"
         "core/diag/cover_stress.c"
         "core/hardware/display.c"
+        "core/hardware/uext/uext_frame.c"
+        "core/hardware/uext/uext_usb.c"
+        "core/hardware/uext/uext_lcd.c"
+        "core/hardware/uext/uext_screen.c"
         "core/hardware/touch.c"
         "core/hardware/rtc.c"
         "core/hardware/sd_card.c"
@@ -88,6 +92,7 @@ idf_component_register(
         "core/ui/pages/page_app_list.c"
         "core/ui/apps/app_settings.c"
         "core/ui/apps/app_about.c"
+        "core/ui/apps/app_screen.c"
         "core/ui/apps/app_music.c"
         "core/ui/apps/app_wifi.c"
         "core/ui/apps/app_novel.c"
@@ -141,6 +146,20 @@ idf_component_register(
 # 第二遍 liblvgl 才产生该未定义符号但已不回看 libmain → undefined reference。
 # -u 提前把符号标为未定义，强制扫 libmain 时拉入 lvgl_mem.o。
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,-u,lv_malloc_core")
+
+# 副屏 USB：pico-keys-sdk 的 ccid.c / usb_descriptors.c 里定义了
+# tud_vendor_rx_cb / tud_vendor_tx_cb / tud_vendor_control_xfer_cb 三个
+# TinyUSB 类回调强符号，main 里不能再定义同名函数。这里给 pico 组件加
+# 编译宏把它的实现改名成 picokeys_*，TinyUSB 内部对原始符号的调用就会
+# 落到 main 里的强符号上（副屏模式下自己收帧，非副屏状态转发回 pico）。
+idf_component_get_property(_picokeys_lib pico-keys-sdk COMPONENT_LIB)
+if(TARGET ${_picokeys_lib})
+    target_compile_definitions(${_picokeys_lib} PRIVATE
+        tud_vendor_rx_cb=picokeys_vendor_rx_cb
+        tud_vendor_tx_cb=picokeys_vendor_tx_cb
+        tud_vendor_control_xfer_cb=picokeys_vendor_control_xfer_cb)
+    message(STATUS "pico-keys-sdk: vendor 回调已改名，供副屏分流")
+endif()
 
 # LVGL perf monitor 的 CPU% 取 idle 钩子：IDF FreeRTOS 未接 LVGL 的 trace 钩子，
 # 默认 lv_os_get_idle_percent 恒 0（CPU 恒 100%）。把宏指到 lvgl_port.c 里

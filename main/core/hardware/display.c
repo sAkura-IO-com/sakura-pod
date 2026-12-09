@@ -1,18 +1,39 @@
 #include "core/hardware/display.h"
 #include "core/ui/lvgl_port.h"
 
+#include "esp_check.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
 #include "driver/spi_master.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG = "display";
 
 static esp_lcd_panel_handle_t s_panel_handle = NULL;
+static esp_lcd_panel_io_handle_t s_io_handle = NULL;
 static uint8_t s_brightness = 0xFF;  // 当前亮度，默认最亮
 static bool s_display_asleep = false; /* 面板是否处于 SLEEP IN（息屏）状态 */
+
+/* 副屏直写：DMA 完成中断给出二值信号量，draw 调用方阻塞等待 */
+static SemaphoreHandle_t s_raw_done_sem = NULL;
+static bool s_raw_cb_active = false;
+
+static bool display_raw_done_cb(esp_lcd_panel_io_handle_t io,
+                                esp_lcd_panel_io_event_data_t *edata,
+                                void *user_ctx)
+{
+    (void)io;
+    (void)edata;
+    (void)user_ctx;
+    BaseType_t woken = pdFALSE;
+    if (s_raw_done_sem != NULL) {
+        xSemaphoreGiveFromISR(s_raw_done_sem, &woken);
+    }
+    return woken == pdTRUE;
+}
 
 #if CURRENT_SCREEN_SIZE == AM196Q410502LK_196_410x502
   static const qspi_amoled_lcd_init_cmd_t lcd_init_cmds[] = {
@@ -143,7 +164,7 @@ esp_lcd_panel_handle_t display_init(void)
                                                                  EXAMPLE_PIN_NUM_LCD_DATA1,
                                                                  EXAMPLE_PIN_NUM_LCD_DATA2,
                                                                  EXAMPLE_PIN_NUM_LCD_DATA3,
-                                                                 EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES * LCD_BIT_PER_PIXEL / 8);
+                                                                 480 * 480 * 2);
     /* 与 lvgl_port_task 同核（Core 1），避免双核下 spi_intr 与下一帧 SPI 发送竞争 spi_bus_lock */
     buscfg.isr_cpu_id = ESP_INTR_CPU_AFFINITY_1;
     ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &buscfg, SPI_DMA_CH_AUTO));
@@ -156,6 +177,9 @@ esp_lcd_panel_handle_t display_init(void)
                                                                                 lvgl_port_get_flush_ctx());
 
     io_config.pclk_hz = (unsigned int)AMOLED_QSPI_MAX_PCLK;
+    /* 副屏整帧缓冲在 PSRAM：允许 SPI DMA 直接读外部 RAM（省掉 441KB 的
+       内部 bounce 缓冲）。LVGL 自己的绘制缓冲在内部 RAM，不受影响。 */
+    io_config.flags.psram_dma_direct = 1;
     qspi_amoled_vendor_config_t vendor_config = {
         .init_cmds = lcd_init_cmds,
         .init_cmds_size = sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0]),
@@ -165,6 +189,7 @@ esp_lcd_panel_handle_t display_init(void)
     };
     // Attach the LCD to the SPI bus
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &io_config, &io_handle));
+    s_io_handle = io_handle;
 
     esp_lcd_panel_handle_t panel_handle = NULL;
     const esp_lcd_panel_dev_config_t panel_config = {
@@ -185,6 +210,9 @@ esp_lcd_panel_handle_t display_init(void)
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
     // 记录面板句柄，并同步亮度状态为 0（全黑启动，防白屏）
     s_panel_handle = panel_handle;
+    if (s_raw_done_sem == NULL) {
+        s_raw_done_sem = xSemaphoreCreateBinary();
+    }
     ESP_ERROR_CHECK(display_set_brightness(0));
 
     return panel_handle;
@@ -253,4 +281,51 @@ void display_power_off(void)
        唤醒即系统重启，display_init() 会重新走完整初始化，无需恢复 */
     display_sleep_enter();
     ESP_LOGI(TAG, "display powered off (DISPOFF + SLEEP IN)");
+}
+
+esp_err_t display_draw_frame_raw(const void *buf, int x_start, int y_start,
+                                 int width, int height)
+{
+    if (s_panel_handle == NULL || s_io_handle == NULL || buf == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_raw_done_sem == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (!s_raw_cb_active) {
+        const esp_lcd_panel_io_callbacks_t cbs = {
+            .on_color_trans_done = display_raw_done_cb,
+        };
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_register_event_callbacks(
+                                s_io_handle, &cbs, NULL),
+                            TAG, "register raw flush cb failed");
+        s_raw_cb_active = true;
+    }
+    /* 清掉上一次残留（正常不会有） */
+    xSemaphoreTake(s_raw_done_sem, 0);
+    esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel_handle, x_start, y_start,
+                                              x_start + width, y_start + height,
+                                              buf);
+    if (err != ESP_OK) {
+        return err;
+    }
+    /* 480x460x2B @40MHz 约 18ms；200ms 足够覆盖最坏情况 */
+    if (xSemaphoreTake(s_raw_done_sem, pdMS_TO_TICKS(200)) != pdTRUE) {
+        ESP_LOGW(TAG, "raw frame dma timeout");
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
+}
+
+void display_release_raw_cb(void)
+{
+    if (s_io_handle == NULL || !s_raw_cb_active) {
+        return;
+    }
+    const esp_lcd_panel_io_callbacks_t cbs = {
+        .on_color_trans_done = lvgl_port_notify_flush_ready,
+    };
+    esp_lcd_panel_io_register_event_callbacks(s_io_handle, &cbs,
+                                              lvgl_port_get_flush_ctx());
+    s_raw_cb_active = false;
 }
