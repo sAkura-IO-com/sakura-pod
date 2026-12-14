@@ -31,6 +31,13 @@ struct Bullet {
     float curve;    // degrees per frame
     float accel;    // px per frame^2 along the current angle
     const Sprite *spr;
+    // ECL "extra" transform (speed/angle change after a delay).
+    float extra_speed;
+    float extra_angle;
+    uint16_t extra_delay;
+    uint16_t extra_repeat;
+    uint16_t extra_timer;
+    uint8_t extra_mode;  // 0 none, 1 angle+delta, 2 aim+delta
     uint8_t r;      // collision radius
     uint8_t flags;
     uint8_t life;   // 0 = infinite
@@ -57,6 +64,7 @@ struct Enemy {
     int score;
     uint8_t hit_r;
     uint8_t alive;
+    int16_t ecl_slot;   // >= 0 when driven by a compiled ECL script
 };
 
 struct Shot {
@@ -90,7 +98,15 @@ struct Player {
     bool focus;
 };
 
-enum class Mode : uint8_t { Title, Playing, Paused, GameOver, Clear };
+enum class Mode : uint8_t { Title, Playing, Paused, GameOver, Clear, Settings };
+
+struct Settings {
+    uint8_t difficulty = 1;   // 0 easy, 1 normal, 2 hard, 3 lunatic
+    uint8_t bgm_volume = 70;  // 0..100
+    uint8_t sfx_volume = 85;  // 0..100
+    uint8_t touch_speed = 100;  // percent
+    bool show_fps = false;
+};
 
 enum SfxId : int {
     SFX_SHOT = 0,
@@ -112,10 +128,12 @@ struct Input {
     float x = 0;
     float y = 0;
     bool pause_pressed = false;
+    bool bomb_pressed = false;
 };
 
 struct Assets {
-    Sprite b8[8], b16[8], br[8], bo[8], bg[8], bk[6];
+    Sprite b8[16], b16[16], br[16], bo[16], bd[16], be[16], bf[16], bs[16];
+    Sprite bg[8], bh[8], bi[8], bk[6];
     Sprite pl[4];
     Sprite fairy_blue[8], fairy_red[8], fairy_yel[8];
     Sprite boss[9];
@@ -159,6 +177,7 @@ struct Game {
     bool exit_requested = false;
     bool autoplay = false;
     bool demo = false;
+    int stage_variant = 0;   // 0 = authored stage, 1 = original ECL stage
     int autoplay_t = 0;
 
     float touch_x = 0, touch_y = 0;
@@ -171,16 +190,23 @@ struct Game {
     int gameover_frame = 0;
     int clear_frame = 0;
     int fps_display = 0;
+    Settings settings;
+    bool settings_dirty = false;
+    int settings_from = 0;   // 0 = title, 1 = pause
+    const char *boss_name = nullptr;
+    int spell_index = 0;
 };
 
 bool game_init(const uint8_t *pack, size_t pack_size);
 Game &game();
 void game_set_high_score(uint32_t value);
 void game_reset_to_title();
-void game_start_stage();
+void game_start_stage(int variant = 0);
 void game_update(const Input &input);
 void game_render(uint16_t *framebuffer);
 void game_set_autoplay(bool on);
+Settings &game_settings();
+void game_settings_changed(bool mark_dirty);
 const char *game_debug_summary(char *buffer, size_t size);
 bool game_exit_requested();
 

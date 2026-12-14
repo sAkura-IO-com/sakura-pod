@@ -5,6 +5,7 @@ idf_component_register(
         "src/dm_gfx.cpp"
         "src/dm_game.cpp"
         "src/dm_stage1.cpp"
+        "src/dm_ecl.cpp"
         "src/dm_pack.cpp"
     INCLUDE_DIRS
         "include"

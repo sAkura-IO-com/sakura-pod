@@ -43,6 +43,8 @@ std::atomic<bool> s_running{false};
 std::atomic<bool> s_task_done{true};
 bool s_started = false;
 std::atomic<bool> s_music{true};
+std::atomic<int> s_bgm_volume{70};
+std::atomic<int> s_sfx_volume{85};
 
 Voice s_voices[kSfxCount];
 uint32_t s_seen[kSfxCount] = {};
@@ -186,8 +188,9 @@ void mix_sfx(float *mix, int frames)
             }
             const int16_t *src =
                 reinterpret_cast<const int16_t *>(voice.pcm) + pos * 2;
-            mix[f * 2 + 0] += float(src[0]) * (kSfxGain / 32768.0f);
-            mix[f * 2 + 1] += float(src[1]) * (kSfxGain / 32768.0f);
+            const float gain = kSfxGain * float(s_sfx_volume.load()) / 100.0f;
+            mix[f * 2 + 0] += float(src[0]) * (gain / 32768.0f);
+            mix[f * 2 + 1] += float(src[1]) * (gain / 32768.0f);
             voice.pos += 4;
         }
     }
@@ -207,8 +210,9 @@ void mix_music(float *mix, int frames)
         const int16_t left = int16_t(uint16_t(p[0] | (p[1] << 8)));
         const int16_t right =
             stereo ? int16_t(uint16_t(p[2] | (p[3] << 8))) : left;
-        mix[f * 2 + 0] += float(left) * (kMusicGain / 32768.0f);
-        mix[f * 2 + 1] += float(right) * (kMusicGain / 32768.0f);
+        const float gain = kMusicGain * float(s_bgm_volume.load()) / 100.0f;
+        mix[f * 2 + 0] += float(left) * (gain / 32768.0f);
+        mix[f * 2 + 1] += float(right) * (gain / 32768.0f);
         s_bgm_offset += bytes_per_frame;
     }
 }
@@ -336,5 +340,15 @@ void trigger(int effect)
 }
 
 void set_music(bool on) { s_music.store(on); }
+
+void set_volumes(int bgm_percent, int sfx_percent)
+{
+    if (bgm_percent < 0) bgm_percent = 0;
+    if (bgm_percent > 100) bgm_percent = 100;
+    if (sfx_percent < 0) sfx_percent = 0;
+    if (sfx_percent > 100) sfx_percent = 100;
+    s_bgm_volume.store(bgm_percent);
+    s_sfx_volume.store(sfx_percent);
+}
 
 }  // namespace dm_audio

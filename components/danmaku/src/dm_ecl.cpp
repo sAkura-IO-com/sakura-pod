@@ -1,0 +1,1874 @@
+/**
+ * @file dm_ecl.cpp
+ * @brief Runtime for the compiled TH08 stage scripts.
+ *
+ * The original ECL bytecode is compiled offline (tools/th08_ecl.py compile)
+ * into fixed 44-byte records with resolved jump targets. This file implements
+ * the subset of the ECL virtual machine that stage 1 uses: locals/arithmetic,
+ * jumps/calls/waits, interpolation, movement natives, the bullet emitter and
+ * the timeline spawner.
+ */
+#include "dm_ecl.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "dm_game_internal.h"
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+
+namespace dm {
+namespace {
+
+constexpr const char *TAG = "dm_ecl";
+constexpr int kMaxEcl = kMaxEnemies;
+constexpr int kMaxExtras = 4;
+constexpr float kPi = 3.14159265358979f;
+constexpr float kEclW = 384.0f;
+constexpr float kEclH = 448.0f;
+constexpr float kScale = float(kScreenW) / kEclH;
+constexpr float kOffX = (float(kScreenW) - kEclW * kScale) * 0.5f;
+constexpr float kRadToDeg = 180.0f / kPi;
+
+struct EInsn {
+    int32_t time;
+    uint16_t op;
+    uint8_t diff;
+    uint8_t argc;
+    uint16_t mask;
+    uint16_t pad;
+    uint32_t args[8];
+};
+struct ETL {
+    int32_t time;
+    uint16_t op;
+    uint8_t diff;
+    uint8_t argc;
+    uint32_t args[6];
+};
+
+struct Stage {
+    const EInsn *insns = nullptr;
+    int insn_count = 0;
+    const uint32_t *sub_start = nullptr;
+    int sub_count = 0;
+    const ETL *timeline = nullptr;
+    int timeline_insn_count = 0;
+    const uint32_t *timeline_start = nullptr;
+    int timeline_count = 0;
+    const uint8_t *base = nullptr;
+    bool valid = false;
+};
+
+struct Interp {
+    uint8_t active = 0;
+    int32_t time = 0;
+    int32_t duration = 1;
+    int32_t curve = 0;
+    int32_t easing = 0;
+    float values[4] = {};
+    float target = 0;
+};
+
+struct SavedCtx {
+    int32_t pc, sub, timer, wait;
+    int32_t vi[8];
+    int32_t vc[4];
+    int32_t via[4];
+    float vf[8];
+    float vfa[4];
+    float ve[2];
+    Interp interp[8];
+};
+
+struct Ctx {
+    int32_t pc = -1;
+    int32_t sub = -1;
+    int32_t timer = 0;
+    int32_t wait = 0;
+    int32_t depth = 0;
+    int32_t vi[8] = {};
+    int32_t vc[4] = {};
+    int32_t via[4] = {};
+    float vf[8] = {};
+    float vfa[4] = {};
+    float ve[2] = {};
+    Interp interp[8] = {};
+    SavedCtx stack[8] = {};
+    bool finished = false;
+};
+
+struct Extra {
+    uint32_t flags = 0;
+    int32_t mode = 0;
+    int32_t ia = 0;
+    int32_t ib = 0;
+    float fa = 0;
+    float fb = 0;
+};
+
+struct EState {
+    bool used = false;
+    int16_t enemy_slot = -1;
+    int16_t parent = -1;
+    Ctx ctx;
+    float x = 0, y = 0;
+    float vx = 0, vy = 0;
+    float dir = 0;  // radians
+    float speed = 0, accel = 0, av = 0;
+    int move_mode = 0, move_time = 0, move_dur = 0;
+    uint32_t move_ease = 0;
+    float ox = 0, oy = 0, tx = 0, ty = 0;
+    float orbit_a = 0, orbit_v = 0, orbit_r = 0, orbit_g = 0, orbit_ox = 0, orbit_oy = 0;
+    uint32_t flags = 0;
+    int flags2 = 0;
+    int32_t life = 0, initial_life = 1;
+    int32_t lifetime = 0;
+    int timeout = 0, timeout_sub = -1, timeout_timer = 0;
+    int thresholds[4] = {-1, -1, -1, -1};
+    int threshold_subs[4] = {-1, -1, -1, -1};
+    int32_t score = 0, item = 0, point_items = 0, power_items = 0;
+    int32_t death_sub = -1;
+    int32_t boss_id = -1;
+    uint8_t boss = 0;
+    float hitbox_x = 24, hitbox_y = 24;
+    int anim_timer = 0;
+    int emitter_period = 0, emitter_time = 0;
+    bool repeat_valid = false;
+    EInsn repeat{};
+    int sprite = 0, color = 0, count = 1, layers = 1, pattern = 0;
+    float em_angle = 0, em_speed = 0, em_end = 0, em_spread = 0;
+    uint32_t em_flags = 0;
+    float em_ox = 0, em_oy = 0;
+    Extra extras[kMaxExtras] = {};
+    float protect = 0;
+    int last_damage = 0;
+    float last_dx = 0, last_dy = 0;
+    int phase_timer = 0;
+    bool pending_phase = false;
+};
+
+struct Runtime {
+    Stage stage;
+    EState ents[kMaxEcl];
+    EState *boss_slots[8] = {};
+    int tl_pc = 0;
+    int tl_timer = 0;
+    bool tl_done = false;
+    int done_timer = 0;
+    bool started = false;
+    uint32_t unsupported = 0;
+    int item_power = 0;
+    float player_x = 0, player_y = 0;  // ECL coordinates
+    bool waiting = false;
+    uint32_t diff_mask = 2;
+};
+
+Runtime *s_rt = nullptr;
+uint32_t s_rng = 0x12345678u;
+
+inline uint32_t rnd()
+{
+    s_rng ^= s_rng << 13;
+    s_rng ^= s_rng >> 17;
+    s_rng ^= s_rng << 5;
+    return s_rng;
+}
+
+inline float rnd_unit() { return float(rnd() & 0xFFFFFF) / float(0xFFFFFF); }
+inline float rnd_range(float limit) { return rnd_unit() * limit; }
+inline float rnd_signed(float limit) { return rnd_unit() * limit * 2.0f - limit; }
+
+inline float read_f32(uint32_t bits)
+{
+    float value;
+    memcpy(&value, &bits, 4);
+    return value;
+}
+inline uint32_t f32_bits(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, 4);
+    return bits;
+}
+
+inline float screen_x(float ecl_x) { return kOffX + ecl_x * kScale; }
+inline float screen_y(float ecl_y) { return ecl_y * kScale; }
+
+/* ------------------------------------------------------------------ */
+/* Variable access                                                    */
+/* ------------------------------------------------------------------ */
+
+struct Access {
+    Ctx &ctx;
+    EState &st;
+};
+
+bool int_field(Access a, int32_t id, int32_t **out)
+{
+    if (id >= 10000 && id <= 10007) { *out = &a.ctx.vi[id - 10000]; return true; }
+    if (id >= 10036 && id <= 10039) { *out = &a.ctx.vc[id - 10036]; return true; }
+    if (id >= 10053 && id <= 10056) { *out = &a.ctx.via[id - 10053]; return true; }
+    switch (id) {
+        case 10049: *out = &a.st.lifetime; return true;
+        case 10051: *out = &a.st.life; return true;
+        case 10092: *out = &a.st.item; return true;
+        case 10093: *out = &a.st.score; return true;
+        case 10084: *out = &a.st.boss_id; return true;
+        case 10040: { static int32_t diff; diff = 1; *out = &diff; return true; }
+        default: return false;
+    }
+}
+
+bool float_field(Access a, int32_t id, float **out)
+{
+    if (id >= 10016 && id <= 10023) { *out = &a.ctx.vf[id - 10016]; return true; }
+    if (id >= 10057 && id <= 10060) { *out = &a.ctx.vfa[id - 10057]; return true; }
+    if (id >= 10094 && id <= 10095) { *out = &a.ctx.ve[id - 10094]; return true; }
+    switch (id) {
+        case 10042: *out = &a.st.x; return true;
+        case 10043: *out = &a.st.y; return true;
+        case 10044: { static float z; z = 0; *out = &z; return true; }
+        case 10045: *out = &s_rt->player_x; return true;
+        case 10046: *out = &s_rt->player_y; return true;
+        case 10047: { static float z; z = 0; *out = &z; return true; }
+        case 10069: *out = &a.st.dir; return true;
+        case 10070: *out = &a.st.av; return true;
+        case 10071: *out = &a.st.speed; return true;
+        case 10072: *out = &a.st.accel; return true;
+        case 10073: *out = &a.st.orbit_r; return true;
+        case 10074: *out = &a.st.ox; return true;
+        case 10075: *out = &a.st.oy; return true;
+        case 10076: { static float z; z = 0; *out = &z; return true; }
+        case 10077: *out = &a.st.orbit_a; return true;
+        case 10078: *out = &a.st.orbit_v; return true;
+        case 10079: *out = &a.st.tx; return true;
+        case 10080: *out = &a.st.ty; return true;
+        case 10081: { static float z; z = 0; *out = &z; return true; }
+        default: return false;
+    }
+}
+
+int32_t read_int(Access a, int32_t id)
+{
+    if (int32_t *p = nullptr; int_field(a, id, &p)) return *p;
+    if (float *f = nullptr; float_field(a, id, &f)) return int32_t(*f);
+    switch (id) {
+        case 10032: return int32_t(rnd() & 0x7FFFFFFF);
+        case 10033: return int32_t(rnd_unit());
+        case 10034: return int32_t(rnd());
+        case 10035: return int32_t(rnd_signed(1.0f));
+        case 10048: return int32_t(atan2f(s_rt->player_y - a.st.y,
+                                         s_rt->player_x - a.st.x));
+        case 10050: {
+            const float dx = s_rt->player_x - a.st.x;
+            const float dy = s_rt->player_y - a.st.y;
+            return int32_t(sqrtf(dx * dx + dy * dy));
+        }
+        case 10096: return 0;
+        case 10097: return 0;
+        default: return id;
+    }
+}
+
+float read_float(Access a, int32_t id)
+{
+    if (float *f = nullptr; float_field(a, id, &f)) return *f;
+    if (int32_t *p = nullptr; int_field(a, id, &p)) return float(*p);
+    switch (id) {
+        case 10032: return float(int32_t(rnd() & 0x7FFFFFFF));
+        case 10033: return rnd_unit();
+        case 10034: return float(int32_t(rnd()));
+        case 10035: return rnd_signed(1.0f);
+        case 10048: return atan2f(s_rt->player_y - a.st.y, s_rt->player_x - a.st.x);
+        case 10050: {
+            const float dx = s_rt->player_x - a.st.x;
+            const float dy = s_rt->player_y - a.st.y;
+            return sqrtf(dx * dx + dy * dy);
+        }
+        case 10082: return rnd_signed(kPi);
+        case 10083: return float(a.st.last_damage);
+        case 10084: return float(a.st.boss_id);
+        case 10085: return a.st.last_dx;
+        case 10086: return a.st.last_dy;
+        case 10096: return 0;
+        case 10097: return 0;
+        default: return float(id);
+    }
+}
+
+void write_int(Access a, int32_t id, int32_t value)
+{
+    if (int32_t *p = nullptr; int_field(a, id, &p)) { *p = value; return; }
+    if (float *f = nullptr; float_field(a, id, &f)) { *f = float(value); }
+}
+
+void write_float(Access a, int32_t id, float value)
+{
+    if (float *f = nullptr; float_field(a, id, &f)) {
+        *f = value;
+        if (id == 10042 && a.st.used) {
+            // Keep the linked game enemy in sync (position lives in ECL units).
+        }
+        return;
+    }
+    if (int32_t *p = nullptr; int_field(a, id, &p)) { *p = int32_t(value); }
+}
+
+/* Instruction operand helpers ---------------------------------------- */
+
+uint32_t raw_arg(const EInsn &i, uint32_t n) { return n < i.argc ? i.args[n] : 0; }
+bool is_var(const EInsn &i, uint32_t n) { return n < 16 && (i.mask & (uint16_t(1) << n)); }
+int32_t int_operand(Access a, const EInsn &i, uint32_t n)
+{
+    const int32_t raw = int32_t(raw_arg(i, n));
+    return is_var(i, n) ? read_int(a, raw) : raw;
+}
+float float_operand(Access a, const EInsn &i, uint32_t n)
+{
+    const float raw = read_f32(raw_arg(i, n));
+    return is_var(i, n) ? read_float(a, int32_t(raw)) : raw;
+}
+int32_t *int_target(Access a, const EInsn &i, uint32_t n)
+{
+    if (n >= i.argc || !is_var(i, n)) return nullptr;
+    int32_t *p = nullptr;
+    if (int_field(a, int32_t(raw_arg(i, n)), &p)) return p;
+    return nullptr;
+}
+float *float_target(Access a, const EInsn &i, uint32_t n)
+{
+    if (n >= i.argc || !is_var(i, n)) return nullptr;
+    const int32_t id = int32_t(read_f32(raw_arg(i, n)));
+    float *p = nullptr;
+    if (float_field(a, id, &p)) return p;
+    return nullptr;
+}
+
+/* ------------------------------------------------------------------ */
+/* Motion                                                             */
+/* ------------------------------------------------------------------ */
+
+float ease(float t, uint32_t mode)
+{
+    if (mode >= 1 && mode <= 3) {
+        float v = t * t;
+        for (uint32_t n = 1; n < mode; ++n) v *= t;
+        return v;
+    }
+    if (mode >= 4 && mode <= 6) {
+        const float inv = 1.0f - t;
+        float v = inv * inv;
+        for (uint32_t n = 4; n < mode; ++n) v *= inv;
+        return 1.0f - v;
+    }
+    return t;
+}
+
+void update_motion(EState &e)
+{
+    const uint32_t mode = (e.flags >> 12) & 3;
+    if (mode == 1) {
+        e.dir += e.av;
+        e.speed += e.accel;
+        e.vx = cosf(e.dir) * e.speed;
+        e.vy = sinf(e.dir) * e.speed;
+    } else if (mode == 2) {
+        if (e.move_time > 0) e.move_time--;
+        float fraction = 1.0f - float(e.move_time) / float(e.move_dur > 0 ? e.move_dur : 1);
+        if (fraction < 0) fraction = 0;
+        fraction = ease(fraction, (e.flags >> 14) & 7);
+        const float nx = e.ox + e.tx * fraction;
+        const float ny = e.oy + e.ty * fraction;
+        e.vx = nx - e.x;
+        e.vy = ny - e.y;
+        if ((e.flags & 0x40000) != 0) e.vx = -e.vx;
+        e.dir = atan2f(e.vy, e.vx);
+        if (e.move_time <= 0) {
+            e.flags &= ~0x3000u;
+            e.x = e.ox + e.tx;
+            e.y = e.oy + e.ty;
+            e.vx = e.vy = 0;
+        }
+    } else if (mode == 3) {
+        e.orbit_a += e.orbit_v;
+        e.orbit_r += e.orbit_g;
+        e.vx = e.orbit_ox + cosf(e.orbit_a) * e.orbit_r - e.x;
+        e.vy = e.orbit_oy + sinf(e.orbit_a) * e.orbit_r - e.y;
+        e.dir = atan2f(e.vy, e.vx);
+    }
+    if ((mode == 1 || mode == 3) && e.move_dur > 0) {
+        if (e.move_time > 0) e.move_time--;
+        if (e.move_time <= 0) e.flags &= ~0x3000u;
+    }
+    e.x += e.vx;
+    e.y += e.vy;
+}
+
+/* ------------------------------------------------------------------ */
+/* Emitter                                                            */
+/* ------------------------------------------------------------------ */
+
+const Sprite *bullet_sprite(Game &g, int type, int color)
+{
+    const Sprite *arr = nullptr;
+    int count = 16;
+    switch (type) {
+        case 0: arr = g.assets.b8; break;
+        case 1: arr = g.assets.b16; break;
+        case 2: arr = g.assets.br; break;
+        case 3: arr = g.assets.bo; break;
+        case 4: arr = g.assets.bd; break;
+        case 5: arr = g.assets.be; break;
+        case 6: arr = g.assets.bf; break;
+        case 7: arr = g.assets.bg; count = 8; break;
+        case 8: arr = g.assets.bh; count = 8; break;
+        case 9: arr = g.assets.bi; count = 8; break;
+        case 10: arr = g.assets.bk; count = 6; break;
+        default: arr = g.assets.bg; count = 8; break;
+    }
+    if (color < 0) color = 0;
+    return &arr[color % count];
+}
+
+uint8_t bullet_radius(int type)
+{
+    if (type >= 7) return 8;
+    return 4;
+}
+
+void apply_extras(const EState &e, Bullet &b)
+{
+    for (const Extra &ex : e.extras) {
+        if (ex.flags == 0) continue;
+        if (ex.flags & 0x40) {
+            b.extra_mode = 1;
+            b.extra_delay = uint16_t(ex.ia < 0 ? 0 : ex.ia);
+            b.extra_repeat = uint16_t(ex.ib < 0 ? 0 : ex.ib);
+            b.extra_speed = ex.fa;
+            b.extra_angle = ex.fb;
+            return;
+        }
+        if (ex.flags & 0x100) {
+            b.extra_mode = 2;
+            b.extra_delay = uint16_t(ex.ia < 0 ? 0 : ex.ia);
+            b.extra_repeat = uint16_t(ex.ib < 0 ? 0 : ex.ib);
+            b.extra_speed = ex.fa;
+            b.extra_angle = ex.fb;
+            return;
+        }
+    }
+}
+
+void emit_bullets(Game &g, EState &e, const EInsn &ins)
+{
+    Access a{e.ctx, e};
+    const uint32_t packed = raw_arg(ins, 0);
+    const int type = int16_t(packed & 0xFFFF);
+    const int color = int16_t((packed >> 16) & 0xFFFF);
+    const int count = int_operand(a, ins, 1);
+    const int layers = int_operand(a, ins, 2);
+    const float speed = float_operand(a, ins, 3);
+    const float end_speed = float_operand(a, ins, 4);
+    const float angle = float_operand(a, ins, 5);
+    const float spread = float_operand(a, ins, 6);
+    const uint32_t flags = raw_arg(ins, 7);
+    if (count <= 0 || count > 256) return;
+    const int use_layers = layers < 1 ? 1 : (layers > 8 ? 8 : layers);
+    const float aim = atan2f(s_rt->player_y - e.y, s_rt->player_x - e.x);
+    const float ex = e.x + e.em_ox;
+    const float ey = e.y + e.em_oy;
+    const Sprite *spr = bullet_sprite(g, type, color);
+    const uint8_t radius = bullet_radius(type);
+    for (int layer = 0; layer < use_layers; ++layer) {
+        float layer_speed = speed;
+        if (use_layers >= 2 && layers > 0) {
+            layer_speed = speed - (speed - end_speed) * float(layer) / float(use_layers);
+        }
+        for (int index = 0; index < count; ++index) {
+            float a_deg = 0;
+            float out_speed = layer_speed;
+            const float ring = float(index) * 2.0f * kPi / float(count);
+            switch (int(ins.op) - 96) {
+                case 0:
+                case 1: {
+                    float v = (count & 1)
+                                  ? float((index + 1) / 2) * spread
+                                  : spread * 0.5f + float(index / 2) * spread;
+                    if (index & 1) v = -v;
+                    if (int(ins.op) - 96 == 0) v += aim;
+                    a_deg = v + angle;
+                    break;
+                }
+                case 2:
+                case 3: {
+                    const float base = (int(ins.op) - 96 == 2) ? aim : 0.0f;
+                    a_deg = base + float(layer) * spread + angle +
+                            float(index) * 2.0f * kPi / float(count);
+                    break;
+                }
+                case 4:
+                case 5: {
+                    const float base = (int(ins.op) - 96 == 4) ? aim : 0.0f;
+                    a_deg = base + kPi / float(count) +
+                            float(index) * 2.0f * kPi / float(count) + angle;
+                    break;
+                }
+                case 6:
+                    a_deg = rnd_range(angle - spread) + spread;
+                    break;
+                case 7:
+                    out_speed = rnd_range(speed - end_speed) + end_speed;
+                    a_deg = float(layer) * spread + angle + ring;
+                    break;
+                default:
+                    a_deg = rnd_range(angle - spread) + spread;
+                    out_speed = rnd_range(speed - end_speed) + end_speed;
+                    break;
+            }
+            const float rad = a_deg;
+            const float sx = screen_x(ex);
+            const float sy = screen_y(ey);
+            Bullet *b = nullptr;
+            const int before = g.bullet_count;
+            add_bullet_ex(g, sx, sy, rad * kRadToDeg, out_speed * kScale, 0, 0,
+                          spr, radius, BF_GRAZE, 0);
+            if (g.bullet_count > before) {
+                b = &g.bullets[before];
+                apply_extras(e, *b);
+                if (flags & 0x100) {
+                    // bullet is cancelled on bomb / off-field: keep default.
+                }
+            }
+        }
+    }
+}
+
+void repeat_shot(Game &g, EState &e)
+{
+    if (e.emitter_period > 0) {
+        e.emitter_time++;
+        if (e.emitter_time >= e.emitter_period) {
+            e.emitter_time = 0;
+            if (e.repeat_valid) emit_bullets(g, e, e.repeat);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Entity helpers                                                     */
+/* ------------------------------------------------------------------ */
+
+EState *alloc_state()
+{
+    for (int i = 0; i < kMaxEcl; ++i) {
+        if (!s_rt->ents[i].used) {
+            EState &e = s_rt->ents[i];
+            e = EState{};
+            e.used = true;
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+void clear_ctx(Ctx &ctx)
+{
+    ctx = Ctx{};
+}
+
+void start_sub(Ctx &ctx, int sub)
+{
+    if (sub < 0 || sub >= s_rt->stage.sub_count) return;
+    ctx.sub = sub;
+    ctx.pc = int32_t(s_rt->stage.sub_start[size_t(sub) * 2]);
+    ctx.timer = 0;
+    ctx.wait = 0;
+}
+
+Enemy *spawn_ecl_enemy(Game &g, EState &st, int sub, float x, float y, int life,
+                       int item, int score)
+{
+    (void)item;
+    (void)score;
+    const Sprite *frames = g.assets.fairy_blue;
+    int frame_count = 8;
+    if (sub == 0x0b) {
+        // Stage 1 midboss uses the boss sheet with a smaller hitbox.
+        frames = g.assets.boss;
+        frame_count = 9;
+    } else {
+        int variant = (sub * 7 + int(x)) % 3;
+        if (variant == 1) frames = g.assets.fairy_red;
+        else if (variant == 2) frames = g.assets.fairy_yel;
+    }
+    Enemy *e = spawn_enemy(g, frames, frame_count, screen_x(x), screen_y(y),
+                           0, 0, life < 1 ? 1 : life, P_ECL, screen_y(y),
+                           score < 0 ? 0 : score);
+    if (e == nullptr) {
+        st.used = false;
+        return nullptr;
+    }
+    e->state = 1;
+    e->hit_r = sub == 0x0b ? 20 : 14;
+    e->ecl_slot = int16_t(&st - &s_rt->ents[0]);
+    st.enemy_slot = int16_t(e - &g.enemies[0]);
+    e->boss = 0;
+    start_sub(st.ctx, sub);
+    st.x = x;
+    st.y = y;
+    st.life = life < 1 ? 1 : life;
+    st.initial_life = st.life;
+    st.score = score < 0 ? 0 : score;
+    st.item = item;
+    st.death_sub = -1;
+    return e;
+}
+
+void despawn(Game &g, EState &st)
+{
+    const int16_t index = int16_t(&st - &s_rt->ents[0]);
+    for (int i = 0; i < kMaxEcl; ++i) {
+        EState &child = s_rt->ents[i];
+        if (child.used && child.parent == index) {
+            child.parent = -1;
+            despawn(g, child);
+        }
+    }
+    if (st.enemy_slot >= 0) {
+        Enemy &e = g.enemies[st.enemy_slot];
+        e.alive = 0;
+        e.ecl_slot = -1;
+    }
+    if (st.boss_id >= 0 && st.boss_id < 8) s_rt->boss_slots[st.boss_id] = nullptr;
+    if (st.boss) {
+        st.boss = 0;
+        g.boss_alive = 0;
+        g.boss_name = nullptr;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (s_rt->boss_slots[i] == &st) s_rt->boss_slots[i] = nullptr;
+    }
+    st.used = false;
+}
+
+void sync_enemy(Game &g, EState &st)
+{
+    if (st.enemy_slot < 0) return;
+    Enemy &e = g.enemies[st.enemy_slot];
+    if (!e.alive) return;
+    e.x = screen_x(st.x);
+    e.y = screen_y(st.y);
+    e.hp = st.life;
+    e.maxhp = st.initial_life;
+}
+
+/* ------------------------------------------------------------------ */
+/* Timeline                                                           */
+/* ------------------------------------------------------------------ */
+
+void timeline_spawn(Game &g, const ETL &ins)
+{
+    const bool familiar = ins.op == 0 || ins.op == 1 || ins.op == 2 ||
+                          ins.op == 3 || ins.op == 4 || ins.op == 5 ||
+                          ins.op == 11 || ins.op == 12;
+    const int sub = int16_t(ins.args[0]);
+    float x = 0, y = 0;
+    int life = 10, item = 0, score = 0;
+    if (ins.op == 2 || ins.op == 4) {
+        const float low = read_f32(ins.args[1]);
+        const float high = read_f32(ins.args[2]);
+        x = rnd_range(high - low) + low;
+        y = read_f32(ins.args[3]);
+        life = int32_t(ins.args[4]);
+        item = int8_t(ins.args[5]);
+        score = int32_t(ins.args[6]);
+    } else if (ins.op == 3 || ins.op == 5) {
+        x = rnd_range(384.0f);
+        y = read_f32(ins.args[1]);
+        life = int32_t(ins.args[2]);
+        item = int8_t(ins.args[3]);
+        score = int32_t(ins.args[4]);
+    } else {
+        x = read_f32(ins.args[1]);
+        y = read_f32(ins.args[2]);
+        life = int32_t(ins.args[3]);
+        item = int8_t(ins.args[4]);
+        score = int32_t(ins.args[5]);
+        if (ins.op == 11 || ins.op == 12) {
+            item = -1;
+        }
+    }
+    if (ins.op == 1 || ins.op == 4 || ins.op == 5 || ins.op == 12) {
+        x = kEclW - x;
+    }
+    EState *st = alloc_state();
+    if (st == nullptr) return;
+    spawn_ecl_enemy(g, *st, sub, x, y, life, item, score);
+    if (ins.op == 15) {
+        // Boss spawn also sets up the fight timer.
+    }
+    (void)familiar;
+}
+
+void step_timeline(Game &g)
+{
+    Runtime &rt = *s_rt;
+    if (rt.tl_done) return;
+    const int count = rt.stage.timeline_insn_count;
+    const ETL *tl = rt.stage.timeline;
+    int budget = 512;
+    while (rt.tl_pc < count && budget-- > 0) {
+        const ETL &ins = tl[rt.tl_pc];
+        if (ins.time < 0) {
+            rt.tl_done = true;
+            break;
+        }
+        if (ins.time > rt.tl_timer) break;
+        bool wait = false;
+        if (ins.time == rt.tl_timer && (ins.diff & rt.diff_mask)) {
+            switch (ins.op) {
+                case 0: case 1: case 2: case 3: case 4: case 5:
+                case 11: case 12:
+                    timeline_spawn(g, ins);
+                    break;
+                case 6:
+                    set_banner(g, "WRIGGLE NIGHTBUG", "STAGE 1 BOSS", 120);
+                    break;
+                case 7:
+                    // dialogue wait: ignored (no dialogue system yet)
+                    break;
+                case 8:
+                    if (ins.args[0] < 8) {
+                        EState *boss = rt.boss_slots[ins.args[0]];
+                        (void)boss;
+                    }
+                    break;
+                case 9:
+                    rt.item_power = int32_t(ins.args[0]);
+                    break;
+                case 10:
+                    wait = false;
+                    break;
+                case 13:
+                    wait = false;
+                    break;
+                case 14:
+                    break;
+                case 16:
+                    rt.tl_done = true;
+                    break;
+                default:
+                    break;
+            }
+        }
+        rt.tl_pc++;
+        if (wait) {
+            if (rt.tl_timer > 0) rt.tl_timer--;
+            return;
+        }
+    }
+    rt.tl_timer++;
+}
+
+/* ------------------------------------------------------------------ */
+/* Interpolation                                                      */
+/* ------------------------------------------------------------------ */
+
+void update_interpolation(Ctx &ctx, EState &st)
+{
+    Access a{ctx, st};
+    for (Interp &slot : ctx.interp) {
+        if (!slot.active) continue;
+        slot.time++;
+        if (slot.time >= slot.duration) slot.time = slot.duration;
+        float fraction = slot.duration > 0 ? float(slot.time) / float(slot.duration) : 1.0f;
+        fraction = ease(fraction, uint32_t(slot.easing));
+        float result;
+        if (slot.curve != 7) {
+            const float from = read_float(a, int32_t(slot.values[0]));
+            const float to = read_float(a, int32_t(slot.values[1]));
+            result = (to - from) * fraction + from;
+        } else {
+            float v[4];
+            for (int i = 0; i < 4; ++i) v[i] = read_float(a, int32_t(slot.values[i]));
+            const float t = fraction, one = 1.0f;
+            const float wa = (t - one) * (t - one) * (2 * t + one);
+            const float wb = t * t * (3 - 2 * t);
+            const float wc = (one - t) * (one - t) * t;
+            const float wd = (t - one) * t * t;
+            result = wa * v[0] + wb * v[1] + wc * v[2] + wd * v[3];
+        }
+        write_float(a, int32_t(slot.target), result);
+        if (slot.time >= slot.duration) slot.active = 0;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Instruction execution                                              */
+/* ------------------------------------------------------------------ */
+
+void unsupported(uint16_t op)
+{
+    if (op < 32) {
+        const uint32_t bit = 1u << op;
+        if ((s_rt->unsupported & bit) == 0) {
+            s_rt->unsupported |= bit;
+            ESP_LOGW(TAG, "unsupported ECL op %u", unsigned(op));
+        }
+    } else {
+        ESP_LOGW(TAG, "unsupported ECL op %u (first hit)", unsigned(op));
+        s_rt->unsupported |= 0x80000000u;
+    }
+}
+
+bool jump_to(Ctx &ctx, uint32_t target, int32_t time)
+{
+    if (target >= uint32_t(s_rt->stage.insn_count)) return false;
+    ctx.pc = int32_t(target);
+    ctx.timer = time;
+    return true;
+}
+
+void exec_motion(Access a, EState &st, const EInsn &ins)
+{
+    Ctx &ctx = a.ctx;
+    const auto f = [&](uint32_t n) { return float_operand(a, ins, n); };
+    const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
+    const auto set_duration = [&](int32_t duration) {
+        st.move_dur = duration;
+        st.move_time = duration;
+    };
+    const auto set_mode = [&](uint32_t mode) {
+        st.flags = (st.flags & ~0x3000u) | (mode << 12);
+    };
+    const auto aim = [&]() {
+        const float dx = s_rt->player_x - st.x;
+        const float dy = s_rt->player_y - st.y;
+        return (dx == 0 && dy == 0) ? kPi * 0.5f : atan2f(dy, dx);
+    };
+    const auto setup_velocity = [&](float direction, uint32_t speed_arg, bool mirror) {
+        const float s = f(speed_arg);
+        const int32_t tx = n(0);
+        st.tx = cosf(direction) * s * float(tx);
+        st.ty = sinf(direction) * s * float(tx);
+        st.ox = st.x;
+        st.oy = st.y;
+        set_duration(n(0));
+        st.flags = (st.flags & ~0x1C000u) | (uint32_t(n(1)) & 7) << 14;
+        set_mode(2);
+        if (mirror && (st.flags & 0x40000)) st.tx = -st.tx;
+    };
+    switch (ins.op) {
+        case 63:
+            st.x = f(0);
+            st.y = f(1);
+            break;
+        case 64: {
+            const float dx = f(2) - st.x;
+            const float dy = f(3) - st.y;
+            st.tx = dx;
+            st.ty = dy;
+            st.ox = st.x;
+            st.oy = st.y;
+            set_duration(n(0));
+            st.flags = (st.flags & ~0x1C000u) | (uint32_t(n(1)) & 7) << 14;
+            set_mode(2);
+            st.vx = st.vy = 0;
+            if (st.flags & 0x40000) st.tx = -st.tx;
+            break;
+        }
+        case 65:
+            st.dir = f(0);
+            st.speed = f(1);
+            set_mode(1);
+            set_duration(0);
+            break;
+        case 66:
+        case 69:
+            if (n(0) < 1) {
+                const float offset = f(2);
+                st.dir = offset + (ins.op == 69 ? aim() : 0.0f);
+                st.speed = f(3);
+                set_mode(1);
+                set_duration(ins.op == 69 ? n(0) : 0);
+            } else {
+                setup_velocity(f(2), 3, true);
+            }
+            break;
+        case 68:
+            st.dir = f(0) + aim();
+            st.speed = f(1);
+            break;
+        case 70:
+            st.av = f(0);
+            set_mode(1);
+            break;
+        case 71:
+            st.accel = f(0);
+            set_mode(1);
+            break;
+        case 72:
+            set_duration(n(0));
+            st.ox = f(1);
+            st.oy = f(2);
+            st.orbit_a = f(3);
+            st.orbit_v = f(4);
+            st.orbit_r = f(5);
+            st.orbit_g = f(6);
+            st.orbit_ox = st.ox;
+            st.orbit_oy = st.oy;
+            set_mode(3);
+            break;
+        case 73:
+            set_duration(n(0));
+            st.ox = st.x;
+            st.oy = st.y;
+            st.orbit_ox = st.ox;
+            st.orbit_oy = st.oy;
+            st.orbit_a = f(1);
+            st.orbit_v = f(2);
+            st.orbit_r = 0;
+            st.orbit_g = f(3);
+            set_mode(3);
+            break;
+        case 74:
+            set_duration(n(0));
+            st.orbit_v = f(1);
+            st.orbit_g = f(2);
+            set_mode(3);
+            break;
+        case 75:
+            st.protect = f(0);
+            st.flags |= 0x80000;
+            break;
+        case 76:
+            st.flags &= ~0x80000u;
+            break;
+        case 67:
+        case 178: {
+            const float px = s_rt->player_x;
+            float direction;
+            if (ins.op == 178) {
+                if ((rnd() & 3) == 0) {
+                    direction = rnd_signed(kPi);
+                } else if (st.x <= px) {
+                    direction = rnd_range(kPi * 0.5f) - 0.785398f;
+                } else {
+                    direction = rnd_range(kPi * 0.5f) + 2.356194f;
+                }
+            } else {
+                direction = st.x <= px ? rnd_range(kPi * 0.5f) - 0.785398f
+                                       : rnd_range(kPi * 0.5f) + 2.356194f;
+                if (st.x < 96.0f) {
+                    if (direction > kPi * 0.5f) direction = kPi - direction;
+                    else if (direction < -kPi * 0.5f) direction = -kPi - direction;
+                }
+                if (st.x > 288.0f) {
+                    if (direction >= kPi * 0.5f || direction < 0) {
+                        if (direction > -kPi * 0.5f && direction <= 0)
+                            direction = -kPi - direction;
+                    } else {
+                        direction = kPi - st.dir;
+                    }
+                }
+            }
+            if (st.y < 48.0f && direction < 0) direction = -direction;
+            if (st.y > 400.0f && direction > 0) direction = -direction;
+            if (n(0) < 1) {
+                st.dir = direction;
+                st.speed = f(2);
+                set_mode(1);
+                set_duration(0);
+            } else {
+                setup_velocity(direction, 2, false);
+            }
+            break;
+        }
+        default:
+            unsupported(ins.op);
+            break;
+    }
+    (void)ctx;
+}
+
+void exec_lifecycle(Access a, EState &st, const EInsn &ins, Game &g)
+{
+    const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
+    switch (ins.op) {
+        case 127: {
+            const int32_t slot = n(0);
+            if (slot < 0) {
+                const int32_t index = n(0) == -1 ? st.boss_id : st.boss_id;
+                if (index >= 0 && index < 8) s_rt->boss_slots[index] = nullptr;
+                st.boss = 0;
+                st.flags &= ~2u;
+            } else if (slot < 8) {
+                s_rt->boss_slots[slot] = &st;
+                st.boss = 1;
+                st.boss_id = int8_t(slot);
+                st.flags |= 2;
+                if (st.enemy_slot >= 0) {
+                    Enemy &en = g.enemies[st.enemy_slot];
+                    en.boss = 1;
+                    en.frames = g.assets.boss;
+                    en.frame_count = 9;
+                    en.hit_r = 26;
+                    en.score = 100000;
+                }
+                g.boss_alive = 1;
+                g.boss_name = "WRIGGLE NIGHTBUG";
+                // The original clears the field when the boss enters.
+                for (int i = 0; i < kMaxEcl; ++i) {
+                    EState &other = s_rt->ents[i];
+                    if (&other != &st && other.used && !other.boss) {
+                        despawn(g, other);
+                    }
+                }
+            }
+            break;
+        }
+        case 129:
+            break;
+        case 130:
+            st.death_sub = int16_t(n(0));
+            break;
+        case 131:
+            st.life = n(0);
+            st.initial_life = st.life > 0 ? st.life : 1;
+            break;
+        case 132:
+            st.lifetime = n(0);
+            break;
+        case 133: {
+            const int idx = n(0);
+            if (idx >= 0 && idx < 4) {
+                st.thresholds[idx] = n(1);
+                st.threshold_subs[idx] = int16_t(n(2));
+            }
+            break;
+        }
+        case 134:
+            st.lifetime = 0;
+            st.timeout = n(0);
+            st.timeout_sub = int16_t(n(1));
+            st.timeout_timer = 0;
+            break;
+        case 138:
+            break;
+        case 160:
+            break;
+        case 175:
+            break;
+        case 177:
+            break;
+        default:
+            unsupported(ins.op);
+            break;
+    }
+}
+
+void exec_control(Access a, EState &st, const EInsn &ins)
+{
+    const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
+    const auto f = [&](uint32_t x) { return float_operand(a, ins, x); };
+    switch (ins.op) {
+        case 143: st.item = n(0); break;
+        case 144:
+            st.point_items = n(0);
+            st.power_items = n(1);
+            break;
+        case 145: break;
+        case 149: case 150: break;
+        case 151: break;
+        case 152: break;
+        case 153:
+            st.timeout_sub = st.death_sub;
+            st.lifetime = 0;
+            break;
+        case 155: case 156: break;
+        case 159: break;
+        case 165: break;
+        case 166: {
+            const float angle = f(2);
+            const float scale = f(3);
+            if (float *py = float_target(a, ins, 1)) *py = sinf(angle) * scale;
+            if (float *px = float_target(a, ins, 0)) *px = cosf(angle) * scale;
+            break;
+        }
+        case 169: {
+            const bool left = (s_rt->player_x < st.x && 96.0f < st.x) || 288.0f < st.x;
+            const float r = rnd_range(kPi * 0.5f);
+            const float angle = left ? r + 2.356194f : r - 0.785398f;
+            if (float *target = float_target(a, ins, 0)) *target = angle;
+            break;
+        }
+        case 173: break;
+        default: unsupported(ins.op); break;
+    }
+}
+
+void exec_scene(Access a, EState &st, const EInsn &ins, Game &g)
+{
+    const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
+    const auto f = [&](uint32_t x) { return float_operand(a, ins, x); };
+    switch (ins.op) {
+        case 95:
+            break;
+        case 124:
+            break;
+        case 128:
+            break;
+        case 139:
+        case 140:
+            break;
+        case 141:
+            spawn_item(g, screen_x(st.x), screen_y(st.y), 0);
+            break;
+        case 142:
+        case 168: {
+            const int count = n(0);
+            for (int i = 0; i < count; ++i) {
+                const float px = st.x + rnd_unit() * 128.0f - 64.0f;
+                const float py = st.y + rnd_unit() * 128.0f - 64.0f;
+                spawn_item(g, screen_x(px), screen_y(py), i == 0 ? 2 : 0);
+            }
+            break;
+        }
+        case 146:
+            st.lifetime += n(0);
+            break;
+        case 147:
+            break;
+        case 148:
+            break;
+        case 158:
+            break;
+        case 161:
+            if (f(0) > 0) clear_enemy_bullets(g, true);
+            break;
+        case 162:
+            clear_enemy_bullets(g, true);
+            break;
+        case 163:
+            break;
+        case 164:
+            break;
+        case 174:
+            break;
+        case 176:
+            break;
+        case 179: case 180: case 181:
+            break;
+        case 184:
+            break;
+        default:
+            unsupported(ins.op);
+            break;
+    }
+}
+
+void exec_emitter(Access a, EState &st, const EInsn &ins, Game &g)
+{
+    const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
+    const auto f = [&](uint32_t x) { return float_operand(a, ins, x); };
+    if (ins.op >= 96 && ins.op <= 104) {
+        st.repeat = ins;
+        st.repeat_valid = true;
+        emit_bullets(g, st, ins);
+        return;
+    }
+    switch (ins.op) {
+        case 105:
+        case 106:
+            st.emitter_period = n(0);
+            st.emitter_time = 0;
+            break;
+        case 107:
+            st.flags |= 0x20000;
+            break;
+        case 108:
+            st.flags &= ~0x20000u;
+            break;
+        case 109:
+            emit_bullets(g, st, ins);
+            break;
+        case 110:
+            st.em_ox = f(0);
+            st.em_oy = f(1);
+            break;
+        case 111: {
+            const int slot = n(0);
+            if (slot >= 0 && slot < kMaxExtras) {
+                Extra &ex = st.extras[slot];
+                ex.flags = uint32_t(n(1));
+                ex.mode = n(2);
+                ex.ia = n(3);
+                ex.ib = n(4);
+                ex.fa = f(5);
+                ex.fb = f(6);
+            }
+            break;
+        }
+        case 112:
+            clear_enemy_bullets(g, true);
+            break;
+        case 113:
+            break;
+        default:
+            unsupported(ins.op);
+            break;
+    }
+}
+
+/* Interrupts and boss communication are approximated: the boss scripts use
+ * them for phase transitions, which we drive from life thresholds instead. */
+void exec_boss(Access a, EState &st, const EInsn &ins)
+{
+    switch (ins.op) {
+        case 86: {
+            const int32_t slot = int_operand(a, ins, 2);
+            EState *boss = (slot >= 0 && slot < 8) ? s_rt->boss_slots[slot] : nullptr;
+            int32_t value = int32_t(raw_arg(ins, 1));
+            if (is_var(ins, 1) && boss != nullptr) {
+                Access ba{boss->ctx, *boss};
+                value = read_int(ba, value);
+            }
+            if (int32_t *p = int_target(a, ins, 0)) *p = value;
+            break;
+        }
+        case 87: {
+            const int32_t slot = int_operand(a, ins, 2);
+            EState *boss = (slot >= 0 && slot < 8) ? s_rt->boss_slots[slot] : nullptr;
+            if (boss != nullptr) {
+                float value = read_f32(raw_arg(ins, 1));
+                if (is_var(ins, 1)) {
+                    Access ba{boss->ctx, *boss};
+                    value = read_float(ba, int32_t(value));
+                }
+                if (float *p = float_target(a, ins, 0)) *p = value;
+            }
+            break;
+        }
+        case 88:
+            break;
+        case 89:
+            break;
+        case 125:
+        case 126:
+            break;
+        case 135:
+            break;
+        default:
+            unsupported(ins.op);
+            break;
+    }
+    (void)st;
+}
+
+void exec_anim(Access a, EState &st, const EInsn &ins)
+{
+    // Animation scripts select sprite sets. The runtime currently maps ECL
+    // enemies onto the extracted fairy/boss sprite sheets, so only the timer
+    // and pose bookkeeping is kept.
+    (void)a;
+    st.anim_timer = 0;
+    (void)ins;
+}
+
+bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
+{
+    Access a{ctx, st};
+    const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
+    const auto f = [&](uint32_t x) { return float_operand(a, ins, x); };
+    switch (ins.op) {
+        case 0:
+        case 3:
+            return true;
+        case 65535:
+        case 1:
+            ctx.finished = true;
+            return true;
+        case 2:
+            ctx.wait = n(0);
+            return true;
+        case 4:
+            jump_to(ctx, raw_arg(ins, 1), int32_t(raw_arg(ins, 0)));
+            return false;
+        case 5: {
+            int32_t *counter = int_target(a, ins, 2);
+            if (counter == nullptr) return true;
+            *counter -= 1;
+            if (*counter > 0) {
+                jump_to(ctx, raw_arg(ins, 1), int32_t(raw_arg(ins, 0)));
+                return false;
+            }
+            return true;
+        }
+        case 6: {
+            if (int32_t *p = int_target(a, ins, 0)) *p = n(1);
+            return true;
+        }
+        case 7: {
+            if (float *p = float_target(a, ins, 0)) *p = f(1);
+            return true;
+        }
+        case 8: {
+            if (int32_t *p = int_target(a, ins, 0)) *p = (rnd() & 1) ? n(1) : -n(1);
+            return true;
+        }
+        case 9: {
+            if (float *p = float_target(a, ins, 0)) *p = (rnd() & 1) ? f(1) : -f(1);
+            return true;
+        }
+        case 10: if (int32_t *p = int_target(a, ins, 0)) *p += n(1); return true;
+        case 11: if (int32_t *p = int_target(a, ins, 0)) *p -= n(1); return true;
+        case 12: if (int32_t *p = int_target(a, ins, 0)) *p *= n(1); return true;
+        case 13: if (int32_t *p = int_target(a, ins, 0)) { int32_t d = n(1); if (d) *p /= d; } return true;
+        case 14: if (int32_t *p = int_target(a, ins, 0)) { int32_t d = n(1); if (d) *p %= d; } return true;
+        case 15: if (float *p = float_target(a, ins, 0)) *p += f(1); return true;
+        case 16: if (float *p = float_target(a, ins, 0)) *p -= f(1); return true;
+        case 17: if (float *p = float_target(a, ins, 0)) *p *= f(1); return true;
+        case 18: if (float *p = float_target(a, ins, 0)) { float d = f(1); if (d != 0) *p /= d; } return true;
+        case 19: if (float *p = float_target(a, ins, 0)) { float d = f(1); if (d != 0) *p = fmodf(*p, d); } return true;
+        case 20: if (int32_t *p = int_target(a, ins, 0)) *p = n(1) + n(2); return true;
+        case 21: if (int32_t *p = int_target(a, ins, 0)) *p = n(1) - n(2); return true;
+        case 22: if (int32_t *p = int_target(a, ins, 0)) *p = n(1) * n(2); return true;
+        case 23: { int32_t *p = int_target(a, ins, 0); int32_t d = n(2); if (p) *p = d ? n(1) / d : 0; return true; }
+        case 24: { int32_t *p = int_target(a, ins, 0); int32_t d = n(2); if (p) *p = d ? n(1) % d : 0; return true; }
+        case 25: if (float *p = float_target(a, ins, 0)) *p = f(1) + f(2); return true;
+        case 26: if (float *p = float_target(a, ins, 0)) *p = f(1) - f(2); return true;
+        case 27: if (float *p = float_target(a, ins, 0)) *p = f(1) * f(2); return true;
+        case 28: if (float *p = float_target(a, ins, 0)) *p = f(1) / f(2); return true;
+        case 29: if (float *p = float_target(a, ins, 0)) *p = fmodf(f(1), f(2)); return true;
+        case 30: if (int32_t *p = int_target(a, ins, 0)) *p += 1; return true;
+        case 31: if (int32_t *p = int_target(a, ins, 0)) *p -= 1; return true;
+        case 32: if (float *p = float_target(a, ins, 0)) *p = sinf(f(1)); return true;
+        case 33: if (float *p = float_target(a, ins, 0)) *p = cosf(f(1)); return true;
+        case 34: {
+            const float y = f(3) - f(2);
+            const float x = f(2) - f(1);
+            (void)x;
+            (void)y;
+            if (float *p = float_target(a, ins, 0)) *p = atan2f(f(4) - f(2), f(3) - f(1));
+            return true;
+        }
+        case 35: {
+            if (float *p = float_target(a, ins, 0)) *p = (f(1) - f(2)) * f(3) + f(2);
+            return true;
+        }
+        case 36: {
+            const float target = read_f32(raw_arg(ins, 0));
+            for (Interp &slot : ctx.interp) {
+                if (!slot.active || slot.target == target) {
+                    slot.active = 1;
+                    slot.time = 0;
+                    slot.target = target;
+                    slot.duration = n(1);
+                    slot.curve = n(2);
+                    slot.easing = n(3);
+                    for (int k = 0; k < 4; ++k) slot.values[k] = f(uint32_t(4 + k));
+                    break;
+                }
+            }
+            return true;
+        }
+        case 37:
+            return true;
+        case 38: {
+            const float angle = f(2);
+            const float radius = f(3);
+            if (float *x = float_target(a, ins, 0)) *x = cosf(angle) * radius;
+            if (float *y = float_target(a, ins, 1)) *y = sinf(angle) * radius;
+            return true;
+        }
+        case 39: {
+            const float dx = f(1) - f(3);
+            const float dy = f(2) - f(4);
+            if (float *p = float_target(a, ins, 0)) *p = sqrtf(dx * dx + dy * dy);
+            return true;
+        }
+        case 40: case 41: case 42: case 43: case 44: case 45:
+        case 46: case 47: case 48: case 49: case 50: case 51: {
+            bool cond = false;
+            if (ins.op & 1) {
+                const float x = f(0), y = f(1);
+                switch (ins.op) {
+                    case 41: cond = x == y; break;
+                    case 43: cond = x != y; break;
+                    case 45: cond = x < y; break;
+                    case 47: cond = x <= y; break;
+                    case 49: cond = x > y; break;
+                    case 51: cond = x >= y; break;
+                    default: break;
+                }
+            } else {
+                const int32_t x = n(0), y = n(1);
+                switch (ins.op) {
+                    case 40: cond = x == y; break;
+                    case 42: cond = x != y; break;
+                    case 44: cond = x < y; break;
+                    case 46: cond = x <= y; break;
+                    case 48: cond = x > y; break;
+                    case 50: cond = x >= y; break;
+                    default: break;
+                }
+            }
+            if (cond) {
+                jump_to(ctx, raw_arg(ins, 3), int32_t(raw_arg(ins, 2)));
+                return false;
+            }
+            return true;
+        }
+        case 52: {
+            const int sub = int32_t(raw_arg(ins, 0));
+            if (sub < 0 || sub >= s_rt->stage.sub_count || ctx.depth >= 8) return true;
+            SavedCtx &saved = ctx.stack[ctx.depth++];
+            saved.pc = ctx.pc;
+            saved.sub = ctx.sub;
+            saved.timer = ctx.timer;
+            saved.wait = ctx.wait;
+            memcpy(saved.vi, ctx.vi, sizeof(ctx.vi));
+            memcpy(saved.vc, ctx.vc, sizeof(ctx.vc));
+            memcpy(saved.via, ctx.via, sizeof(ctx.via));
+            memcpy(saved.vf, ctx.vf, sizeof(ctx.vf));
+            memcpy(saved.vfa, ctx.vfa, sizeof(ctx.vfa));
+            memcpy(saved.ve, ctx.ve, sizeof(ctx.ve));
+            memcpy(saved.interp, ctx.interp, sizeof(ctx.interp));
+            start_sub(ctx, sub);
+            return false;
+        }
+        case 53: {
+            if (ctx.depth == 0) {
+                ctx.finished = true;
+                return true;
+            }
+            SavedCtx &saved = ctx.stack[--ctx.depth];
+            const int32_t resume = ctx.pc;
+            ctx.pc = saved.pc;
+            ctx.sub = saved.sub;
+            ctx.timer = saved.timer;
+            ctx.wait = saved.wait;
+            memcpy(ctx.vi, saved.vi, sizeof(ctx.vi));
+            memcpy(ctx.vc, saved.vc, sizeof(ctx.vc));
+            memcpy(ctx.via, saved.via, sizeof(ctx.via));
+            memcpy(ctx.vf, saved.vf, sizeof(ctx.vf));
+            memcpy(ctx.vfa, saved.vfa, sizeof(ctx.vfa));
+            memcpy(ctx.ve, saved.ve, sizeof(ctx.ve));
+            memcpy(ctx.interp, saved.interp, sizeof(ctx.interp));
+            ctx.pc = resume;
+            return false;
+        }
+        case 54: case 55: case 56: case 57: case 58: case 59:
+        case 60: case 61: case 62:
+            exec_anim(a, st, ins);
+            return true;
+        case 63: case 64: case 65: case 66: case 67: case 68:
+        case 69: case 70: case 71: case 72: case 73: case 74:
+        case 75: case 76: case 178:
+            exec_motion(a, st, ins);
+            return true;
+        case 77:
+            st.hitbox_x = f(0);
+            st.hitbox_y = f(1);
+            st.protect = 0;
+            if (st.enemy_slot >= 0) {
+                Enemy &en = g.enemies[st.enemy_slot];
+                int32_t r = int32_t(st.hitbox_x * kScale);
+                if (r < 8) r = 8;
+                en.hit_r = uint8_t(r > 60 ? 60 : r);
+            }
+            return true;
+        case 78:
+            return true;
+        case 79: case 80: case 81: case 82: case 83:
+            return true;
+        case 86: case 87: case 88: case 89:
+        case 124: case 125: case 126: case 135:
+            exec_boss(a, st, ins);
+            return true;
+        case 90: case 91: case 92: case 93: case 94: {
+            const bool familiar = ins.op <= 92;
+            const int sub = int32_t(raw_arg(ins, 0));
+            float x, y;
+            const float base_x = f(1);
+            const float base_y = f(2);
+            if (ins.op == 91 || ins.op == 92) {
+                x = st.x + base_x;
+                y = st.y + base_y;
+            } else {
+                x = base_x;
+                y = base_y;
+            }
+            const int life = n(familiar ? 3 : 4);
+            const int item = n(familiar ? 4 : 5);
+            const int score = n(familiar ? 5 : 6);
+            EState *child = alloc_state();
+            if (child != nullptr) {
+                spawn_ecl_enemy(g, *child, sub, x, y, life, item, score);
+                child->parent = int16_t(&st - &s_rt->ents[0]);
+            }
+            return true;
+        }
+        case 96: case 97: case 98: case 99: case 100: case 101:
+        case 102: case 103: case 104:
+        case 105: case 106: case 107: case 108: case 109:
+        case 110: case 111: case 112: case 113:
+            exec_emitter(a, st, ins, g);
+            return true;
+        case 122: {
+            static const char *const kSpells[] = {
+                "FIREFLY SIGN \"COMET ON EARTH\"",
+                "WRIGGLE SIGN \"NIGHTBUG TORNADO\"",
+                "INSECT SIGN \"FLY OF THE NIGHT\"",
+                "LAST SPELL",
+            };
+            if (g.spell_index < 0 || g.spell_index >= 4) g.spell_index = 0;
+            g.spell_name = kSpells[g.spell_index++];
+            g.spell_timer = 300;
+            g.flash_timer = 6;
+            g.sfx_seq[SFX_SPELL]++;
+            break;
+        }
+        case 123:
+            g.spell_name = nullptr;
+            g.spell_timer = 0;
+            break;
+        case 127: case 129: case 130: case 131: case 132: case 133:
+        case 134: case 138: case 160: case 175: case 177:
+        case 182: case 183:
+            exec_lifecycle(a, st, ins, g);
+            return true;
+        case 136:
+        case 137:
+            return true;
+        case 143: case 144: case 145: case 149: case 150: case 151:
+        case 152: case 153: case 155: case 156: case 159: case 165:
+        case 166: case 169: case 173:
+            exec_control(a, st, ins);
+            return true;
+        case 139: case 140: case 141: case 142: case 146: case 147:
+        case 148: case 158: case 161: case 162: case 163: case 164:
+        case 168: case 174: case 176: case 179: case 180: case 181:
+        case 184:
+            exec_scene(a, st, ins, g);
+            return true;
+        default:
+            unsupported(ins.op);
+            return true;
+    }
+    return true;
+}
+
+void step_ctx(Game &g, EState &st, Ctx &ctx)
+{
+    if (ctx.pc < 0 || ctx.finished) return;
+    if (ctx.wait > 0) {
+        ctx.wait--;
+        return;
+    }
+    int budget = 256;
+    while (budget-- > 0) {
+        if (ctx.pc < 0 || ctx.pc >= s_rt->stage.insn_count) {
+            ctx.finished = true;
+            break;
+        }
+        const EInsn &ins = s_rt->stage.insns[ctx.pc];
+        if (ins.time > ctx.timer) break;
+        if (ins.time < ctx.timer) {
+            ctx.pc++;
+            continue;
+        }
+        bool advance = true;
+        if ((ins.diff & s_rt->diff_mask) == s_rt->diff_mask) {
+            advance = exec_one(g, st, ins, ctx);
+        }
+        if (ctx.finished) break;
+        if (ctx.wait > 0) {
+            if (advance) ctx.pc++;
+            return;
+        }
+        if (advance) ctx.pc++;
+    }
+    ctx.timer++;
+}
+
+void apply_life_changes(Game &g, EState &st)
+{
+    // Life thresholds spawn their subroutine when crossed.
+    for (int i = 0; i < 4; ++i) {
+        if (st.thresholds[i] >= 0 && st.life < st.thresholds[i] &&
+            st.threshold_subs[i] >= 0) {
+            const int sub = st.threshold_subs[i];
+            st.thresholds[i] = -1;
+            clear_enemy_bullets(g, true);
+            clear_ctx(st.ctx);
+            start_sub(st.ctx, sub);
+        }
+    }
+    if (st.timeout > 0) {
+        st.timeout_timer++;
+        if (st.timeout_timer >= st.timeout) {
+            const int sub = st.timeout_sub;
+            st.timeout = 0;
+            st.timeout_timer = 0;
+            clear_enemy_bullets(g, true);
+            clear_ctx(st.ctx);
+            if (sub >= 0) start_sub(st.ctx, sub);
+        }
+    }
+    if (st.enemy_slot >= 0) {
+        Enemy &e = g.enemies[st.enemy_slot];
+        if (!e.alive) {
+            st.used = false;
+        }
+    }
+}
+
+}  // namespace
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                         */
+/* ------------------------------------------------------------------ */
+
+bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
+{
+    if (s_rt != nullptr) return s_rt->stage.valid;
+    // Find the `ecl_stage1` blob entry (w == 0xFFFF).
+    const uint16_t count = uint16_t(pack[6] | (pack[7] << 8));
+    const uint8_t *entry = nullptr;
+    for (uint16_t i = 0; i < count; ++i) {
+        const uint8_t *candidate = pack + 24 + size_t(i) * 32;
+        if (strncmp(reinterpret_cast<const char *>(candidate), "ecl_stage1", 16) == 0 &&
+            uint16_t(candidate[16] | (candidate[17] << 8)) == 0xFFFF) {
+            entry = candidate;
+            break;
+        }
+    }
+    if (entry == nullptr) return false;
+    const uint32_t offset = uint32_t(entry[20]) | (uint32_t(entry[21]) << 8) |
+                            (uint32_t(entry[22]) << 16) |
+                            (uint32_t(entry[23]) << 24);
+    const uint32_t size = uint32_t(entry[24]) | (uint32_t(entry[25]) << 8) |
+                          (uint32_t(entry[26]) << 16) |
+                          (uint32_t(entry[27]) << 24);
+    if (offset + size > pack_size || size < 64) return false;
+    const uint8_t *blob = pack + offset;
+    Stage stage;
+    if (memcmp(blob, "ECL1", 4) != 0) return false;
+    const uint32_t *words = reinterpret_cast<const uint32_t *>(blob);
+    const uint32_t sub_count = words[2];
+    const uint32_t insn_count = words[3];
+    const uint32_t tl_count = words[4];
+    const uint32_t tl_insns = words[5];
+    const size_t header = 32 + size_t(sub_count) * 8;
+    const size_t insn_bytes = size_t(insn_count) * 44;
+    const size_t tl_table = (size_t(tl_count) + 1) * 4;
+    const size_t tl_bytes = size_t(tl_insns) * 32;
+    if (sub_count == 0 || sub_count > 256 || insn_count == 0 ||
+        insn_count > 20000 || header + insn_bytes + tl_table + tl_bytes > size) {
+        return false;
+    }
+    stage.base = blob;
+    stage.sub_count = int(sub_count);
+    stage.sub_start = words + 8;
+    stage.sub_count = int(sub_count);
+    // sub_start points at {start,count} pairs; keep separate arrays by reading
+    // through helpers instead of a struct.
+    stage.insns = reinterpret_cast<const EInsn *>(blob + header);
+    stage.insn_count = int(insn_count);
+    stage.timeline = reinterpret_cast<const ETL *>(blob + header + insn_bytes + tl_table);
+    stage.timeline_insn_count = int(tl_insns);
+    stage.timeline_start = reinterpret_cast<const uint32_t *>(blob + header + insn_bytes);
+    stage.timeline_count = int(tl_count);
+    stage.valid = true;
+
+    s_rt = static_cast<Runtime *>(heap_caps_calloc(1, sizeof(Runtime), MALLOC_CAP_SPIRAM));
+    if (s_rt == nullptr) return false;
+    s_rt->stage = stage;
+    ESP_LOGI(TAG, "stage loaded: %u subs, %u insns, %u timeline insns",
+             unsigned(sub_count), unsigned(insn_count), unsigned(tl_insns));
+    return true;
+}
+
+bool ecl_stage_start(Game &g)
+{
+    if (s_rt == nullptr || !s_rt->stage.valid) return false;
+    memset(s_rt->ents, 0, sizeof(s_rt->ents));
+    memset(s_rt->boss_slots, 0, sizeof(s_rt->boss_slots));
+    s_rt->tl_pc = 0;
+    s_rt->tl_timer = 0;
+    s_rt->tl_done = false;
+    s_rt->done_timer = 0;
+    s_rt->started = true;
+    s_rt->unsupported = 0;
+    s_rt->item_power = 0;
+    s_rt->diff_mask = 1u << (g.settings.difficulty & 3);
+    s_rng = 0x12345678u;
+    g.spell_index = 0;
+    g.spell_name = nullptr;
+    g.boss_name = nullptr;
+    set_banner(g, "STAGE 1", "SONG OF THE NIGHT SPARROW", 150);
+    ESP_LOGI(TAG, "ECL stage start");
+    return true;
+}
+
+void ecl_stage_tick(Game &g)
+{
+    if (s_rt == nullptr || !s_rt->started) return;
+    s_rt->player_x = g.player.x;
+    s_rt->player_y = g.player.y;
+    step_timeline(g);
+
+    for (int i = 0; i < kMaxEcl; ++i) {
+        EState &st = s_rt->ents[i];
+        if (!st.used) continue;
+        if (st.enemy_slot < 0) {
+            // Locate the linked enemy slot (spawn order can shuffle slots).
+            for (int k = 0; k < kMaxEnemies; ++k) {
+                if (g.enemies[k].alive && g.enemies[k].ecl_slot == i) {
+                    st.enemy_slot = int16_t(k);
+                    break;
+                }
+            }
+        }
+        st.phase_timer++;
+        if (st.enemy_slot >= 0) {
+            Enemy &en = g.enemies[st.enemy_slot];
+            if (en.alive) st.life = en.hp;
+        }
+        step_ctx(g, st, st.ctx);
+        update_interpolation(st.ctx, st);
+        update_motion(st);
+        repeat_shot(g, st);
+        apply_life_changes(g, st);
+        if (st.enemy_slot >= 0) sync_enemy(g, st);
+        if (!st.used) continue;
+        if (st.ctx.finished || (!st.boss && st.phase_timer > 1200)) {
+            if (st.boss && st.enemy_slot >= 0) {
+                Enemy &boss_enemy = g.enemies[st.enemy_slot];
+                ecl_enemy_defeated(g, boss_enemy);
+            } else {
+                despawn(g, st);
+            }
+        }
+    }
+
+    // Root enemy slots own the ECL state via ecl_slot.
+    for (int k = 0; k < kMaxEnemies; ++k) {
+        Enemy &e = g.enemies[k];
+        if (e.alive && e.ecl_slot >= 0) {
+            EState &st = s_rt->ents[e.ecl_slot];
+            st.enemy_slot = int16_t(k);
+            e.x = screen_x(st.x);
+            e.y = screen_y(st.y);
+            e.hp = st.life;
+            e.maxhp = st.initial_life;
+        }
+    }
+
+    if (g.frame > 60 * 200 && g.mode == Mode::Playing) {
+        for (int i = 0; i < kMaxEcl; ++i) {
+            if (s_rt->ents[i].used) despawn(g, s_rt->ents[i]);
+        }
+    }
+    if (s_rt->tl_done && g.mode == Mode::Playing) {
+        bool any = false;
+        for (int i = 0; i < kMaxEcl; ++i) any |= s_rt->ents[i].used;
+        if (any) s_rt->done_timer++;
+        if (!any || s_rt->done_timer > 300) {
+            for (int i = 0; i < kMaxEcl; ++i) {
+                if (s_rt->ents[i].used) despawn(g, s_rt->ents[i]);
+            }
+            g.boss_alive = 0;
+            g.boss_name = nullptr;
+            g.spell_name = nullptr;
+            g.spell_timer = 0;
+            g.mode = Mode::Clear;
+            g.clear_frame = 0;
+        }
+    }
+}
+
+void ecl_enemy_tick(Game &g, Enemy &e)
+{
+    (void)g;
+    (void)e;
+    // The ECL state is advanced once per frame from ecl_stage_tick.
+}
+
+void ecl_enemy_defeated(Game &g, Enemy &e)
+{
+    EState *st = nullptr;
+    if (e.ecl_slot >= 0 && e.ecl_slot < kMaxEcl && s_rt != nullptr) {
+        st = &s_rt->ents[e.ecl_slot];
+    }
+    spawn_burst(g, e.x, e.y, e.boss ? rgb(240, 110, 220) : rgb(255, 160, 60),
+                e.boss ? 30 : 6,
+                e.boss ? 7.0f : 3.2f);
+    g.sfx_seq[SFX_ENEMY_DEATH]++;
+    g.score += uint32_t(e.score > 0 ? e.score : 100);
+    if (e.boss) {
+        clear_enemy_bullets(g, true);
+        g.boss_alive = 0;
+        for (int i = 0; i < 14; ++i) {
+            spawn_item(g, e.x, e.y, i % 3 == 0 ? 1 : 0);
+        }
+        set_banner(g, "BOSS DOWN", nullptr, 120);
+        g.score += 200000;
+    } else {
+        for (int i = 0; i < 2; ++i) spawn_item(g, e.x, e.y, i == 0 ? 0 : 1);
+    }
+    if (st != nullptr) {
+        st->life = 0;
+        st->used = false;
+        if (st->boss_id >= 0 && st->boss_id < 8) {
+            s_rt->boss_slots[st->boss_id] = nullptr;
+        }
+    }
+    e.alive = 0;
+    e.ecl_slot = -1;
+}
+
+void ecl_debug_summary(char *out, size_t size)
+{
+    if (s_rt == nullptr) {
+        snprintf(out, size, "no runtime");
+        return;
+    }
+    int written = 0;
+    int shown = 0;
+    const ETL *cur = (s_rt->tl_pc < s_rt->stage.timeline_insn_count)
+                         ? &s_rt->stage.timeline[s_rt->tl_pc]
+                         : nullptr;
+    written += snprintf(out + written, size - written,
+                        "tl=%d/%d t=%d cur=(t%d op%d) done=%d |",
+                        s_rt->tl_pc, s_rt->stage.timeline_insn_count,
+                        s_rt->tl_timer, cur ? cur->time : -99,
+                        cur ? cur->op : -1, s_rt->tl_done ? 1 : 0);
+    for (int i = 0; i < kMaxEcl && shown < 5; ++i) {
+        EState &st = s_rt->ents[i];
+        if (!st.used) continue;
+        written += snprintf(out + written, size - written,
+                            " #%d sub=%d t=%d pc=%d (%.1f,%.1f) sp=%.2f mode=%u "
+                            "life=%d",
+                            i, st.ctx.sub, st.ctx.timer, st.ctx.pc, st.x, st.y,
+                            st.speed, (st.flags >> 12) & 3, st.life);
+        shown++;
+    }
+    if (written <= 0) out[0] = '\0';
+}
+
+bool ecl_stage_complete(const Game &g)
+{
+    (void)g;
+    if (s_rt == nullptr || !s_rt->tl_done) return false;
+    for (int i = 0; i < kMaxEcl; ++i) {
+        if (s_rt->ents[i].used) return false;
+    }
+    return true;
+}
+
+}  // namespace dm

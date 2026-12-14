@@ -5,6 +5,7 @@
 #include <string.h>
 #include <new>
 
+#include "dm_ecl.h"
 #include "dm_game_internal.h"
 
 #include "esp_heap_caps.h"
@@ -138,7 +139,7 @@ bool game_init(const uint8_t *pack, size_t pack_size)
     Assets &a = g.assets;
 
     bool ok = true;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 16; ++i) {
         char name[16];
         snprintf(name, sizeof(name), "b8_%d", i);
         ok &= load_sprite(g, pack, entries, count, name, a.b8[i]);
@@ -148,14 +149,30 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         ok &= load_sprite(g, pack, entries, count, name, a.br[i]);
         snprintf(name, sizeof(name), "bo_%d", i);
         ok &= load_sprite(g, pack, entries, count, name, a.bo[i]);
-        snprintf(name, sizeof(name), "bg_%d", i);
-        ok &= load_sprite(g, pack, entries, count, name, a.bg[i]);
-        snprintf(name, sizeof(name), "fairy_blue%d", i);
-        ok &= load_sprite(g, pack, entries, count, name, a.fairy_blue[i]);
-        snprintf(name, sizeof(name), "fairy_red%d", i);
-        ok &= load_sprite(g, pack, entries, count, name, a.fairy_red[i]);
-        snprintf(name, sizeof(name), "fairy_yel%d", i);
-        ok &= load_sprite(g, pack, entries, count, name, a.fairy_yel[i]);
+        snprintf(name, sizeof(name), "bd_%d", i);
+        ok &= load_sprite(g, pack, entries, count, name, a.bd[i]);
+        snprintf(name, sizeof(name), "be_%d", i);
+        ok &= load_sprite(g, pack, entries, count, name, a.be[i]);
+        snprintf(name, sizeof(name), "bf_%d", i);
+        ok &= load_sprite(g, pack, entries, count, name, a.bf[i]);
+        snprintf(name, sizeof(name), "bs_%d", i);
+        ok &= load_sprite(g, pack, entries, count, name, a.bs[i]);
+        if (i < 8) {
+            snprintf(name, sizeof(name), "bg_%d", i);
+            ok &= load_sprite(g, pack, entries, count, name, a.bg[i]);
+            snprintf(name, sizeof(name), "bh_%d", i);
+            ok &= load_sprite(g, pack, entries, count, name, a.bh[i]);
+            snprintf(name, sizeof(name), "bi_%d", i);
+            ok &= load_sprite(g, pack, entries, count, name, a.bi[i]);
+        }
+        if (i < 8) {
+            snprintf(name, sizeof(name), "fairy_blue%d", i);
+            ok &= load_sprite(g, pack, entries, count, name, a.fairy_blue[i]);
+            snprintf(name, sizeof(name), "fairy_red%d", i);
+            ok &= load_sprite(g, pack, entries, count, name, a.fairy_red[i]);
+            snprintf(name, sizeof(name), "fairy_yel%d", i);
+            ok &= load_sprite(g, pack, entries, count, name, a.fairy_yel[i]);
+        }
     }
     for (int i = 0; i < 6; ++i) {
         char name[16];
@@ -244,6 +261,9 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         a.hud_bottom.h = bottom_rows;
         gfx_bind(nullptr);
     }
+    if (!ecl_pack_load(pack, pack_size)) {
+        ESP_LOGW(TAG, "no compiled ECL stage in pack");
+    }
     s_game->high_score = 0;
     game_reset_to_title();
     ESP_LOGI(TAG, "pack ready: %u sprites, font %ux%u", unsigned(count),
@@ -252,6 +272,13 @@ bool game_init(const uint8_t *pack, size_t pack_size)
 }
 
 Game &game() { return *s_game; }
+
+Settings &game_settings() { return s_game->settings; }
+
+void game_settings_changed(bool mark_dirty)
+{
+    if (s_game != nullptr) s_game->settings_dirty = mark_dirty;
+}
 
 void game_set_high_score(uint32_t value) { s_game->high_score = value; }
 
@@ -269,7 +296,6 @@ void game_set_autoplay(bool on)
 {
     if (s_game == nullptr) return;
     s_game->autoplay = on;
-    if (on) game_start_stage();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -348,6 +374,7 @@ Enemy *spawn_enemy(Game &g, const Sprite *frames, int frame_count,
         e.state = stop_y > y ? 0 : 1;
         e.alive = 1;
         e.hit_r = 15;
+        e.ecl_slot = -1;
         return &e;
     }
     return nullptr;
@@ -465,11 +492,12 @@ void game_reset_to_title()
     g.player.focus = false;
 }
 
-void game_start_stage()
+void game_start_stage(int variant)
 {
     Game &g = *s_game;
     game_reset_to_title();
     g.mode = Mode::Playing;
+    g.stage_variant = variant;
     g.score = 0;
     g.frame = 0;
     g.stage_phase = 0;
@@ -484,9 +512,17 @@ void game_start_stage()
     g.player.shot_timer = 0;
     g.player.anim_timer = 0;
     g.player.death_timer = 0;
-    const StageSegment &seg = kStage1Segments[0];
-    set_banner(g, seg.banner_top, seg.banner_bottom, 150);
-    ESP_LOGI(TAG, "stage start");
+    if (variant == 1) {
+        if (!ecl_stage_start(g)) {
+            ESP_LOGE(TAG, "ECL stage unavailable");
+            g.stage_variant = 0;
+        }
+    }
+    if (g.stage_variant == 0) {
+        const StageSegment &seg = kStage1Segments[0];
+        set_banner(g, seg.banner_top, seg.banner_bottom, 150);
+    }
+    ESP_LOGI(TAG, "stage start variant=%d", variant);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -749,7 +785,9 @@ void update_enemies(Game &g)
                 e.vy = 0;
             }
         } else if (e.state == 1) {
-            if (e.boss) {
+            if (e.pattern == P_ECL) {
+                // Position and behaviour are driven by the ECL runtime.
+            } else if (e.boss) {
                 update_boss(g, e);
             } else {
                 if (e.amp != 0.0f) {
@@ -774,7 +812,9 @@ void update_enemies(Game &g)
             e.alive = 0;
         }
         if (e.hp <= 0 && e.alive) {
-            if (e.boss) {
+            if (e.pattern == P_ECL) {
+                ecl_enemy_defeated(g, e);
+            } else if (e.boss) {
                 boss_advance(g, e);
             } else {
                 spawn_burst(g, e.x, e.y, C_ORANGE, 6, 3.2f);
@@ -796,7 +836,27 @@ void update_bullets(Game &g)
     Player &p = g.player;
     for (int i = 0; i < g.bullet_count;) {
         Bullet &b = g.bullets[i];
-        if (b.curve != 0.0f) {
+        if (b.extra_mode != 0) {
+            if (b.extra_timer < b.extra_delay) {
+                b.extra_timer++;
+            } else {
+                if (b.extra_mode == 2) {
+                    b.angle = aim_at(g, b.x, b.y) + b.extra_angle;
+                } else {
+                    b.angle += b.extra_angle;
+                }
+                b.speed = b.extra_speed;
+                b.vx = fcos(b.angle) * b.speed;
+                b.vy = fsin(b.angle) * b.speed;
+                b.extra_timer = 0;
+                if (b.extra_repeat > 0) {
+                    b.extra_repeat--;
+                    if (b.extra_repeat == 0) b.extra_mode = 0;
+                } else {
+                    b.extra_mode = 0;
+                }
+            }
+        } else if (b.curve != 0.0f) {
             b.angle += b.curve;
             b.vx = fcos(b.angle) * b.speed;
             b.vy = fsin(b.angle) * b.speed;
@@ -925,6 +985,10 @@ void update_particles(Game &g)
 
 void advance_stage(Game &g)
 {
+    if (g.stage_variant == 1) {
+        ecl_stage_tick(g);
+        return;
+    }
     if (g.stage_phase >= kStage1SegmentCount) {
         if (g.mode == Mode::Playing) {
             g.mode = Mode::Clear;
@@ -967,16 +1031,72 @@ inline bool on_button(float x, float y, float bx, float by)
     return length2(x - bx, y - by) < kBtnR * kBtnR;
 }
 
+constexpr int kRowDifficulty = 0;
+constexpr int kRowBgm = 1;
+constexpr int kRowSfx = 2;
+constexpr int kRowTouch = 3;
+constexpr int kRowFps = 4;
+
+void handle_settings(Game &g, const Input &in)
+{
+    if (!in.pressed) return;
+    const float y = in.y;
+    const bool plus = in.x >= 230.0f;
+    int row = -1;
+    if (y >= 96.0f && y < 142.0f) row = kRowDifficulty;
+    else if (y >= 152.0f && y < 198.0f) row = kRowBgm;
+    else if (y >= 208.0f && y < 254.0f) row = kRowSfx;
+    else if (y >= 264.0f && y < 310.0f) row = kRowTouch;
+    else if (y >= 320.0f && y < 366.0f) row = kRowFps;
+    if (y >= 388.0f) {
+        g.mode = g.settings_from ? Mode::Paused : Mode::Title;
+        return;
+    }
+    if (row < 0) return;
+    Settings &st = g.settings;
+    switch (row) {
+        case kRowDifficulty:
+            st.difficulty = uint8_t(plus ? (st.difficulty + 1) & 3
+                                         : (st.difficulty + 3) & 3);
+            break;
+        case kRowBgm:
+            st.bgm_volume = uint8_t(plus ? (st.bgm_volume >= 100 ? 100 : st.bgm_volume + 10)
+                                         : (st.bgm_volume < 10 ? 0 : st.bgm_volume - 10));
+            break;
+        case kRowSfx:
+            st.sfx_volume = uint8_t(plus ? (st.sfx_volume >= 100 ? 100 : st.sfx_volume + 10)
+                                         : (st.sfx_volume < 10 ? 0 : st.sfx_volume - 10));
+            break;
+        case kRowTouch:
+            st.touch_speed = uint8_t(plus ? (st.touch_speed >= 160 ? 160 : st.touch_speed + 10)
+                                          : (st.touch_speed <= 60 ? 60 : st.touch_speed - 10));
+            break;
+        default:
+            st.show_fps = plus ? !st.show_fps : !st.show_fps;
+            break;
+    }
+    g.settings_dirty = true;
+}
+
 void handle_input(Game &g, const Input &in)
 {
     if (g.mode == Mode::Title) {
-        if (in.pressed) game_start_stage();
+        if (in.pressed) {
+            if (in.y >= 290.0f && in.y < 342.0f) {
+                game_start_stage(0);
+            } else if (in.y >= 348.0f && in.y < 400.0f) {
+                game_start_stage(1);
+            } else if (in.y >= 406.0f) {
+                g.settings_from = 0;
+                g.mode = Mode::Settings;
+            }
+        }
         return;
     }
     if (g.mode == Mode::GameOver) {
         g.gameover_frame++;
         if (in.pressed && g.gameover_frame > 40) {
-            game_start_stage();
+            game_start_stage(g.stage_variant);
         }
         return;
     }
@@ -985,11 +1105,18 @@ void handle_input(Game &g, const Input &in)
         if (in.pressed && g.clear_frame > 60) game_reset_to_title();
         return;
     }
+    if (g.mode == Mode::Settings) {
+        handle_settings(g, in);
+        return;
+    }
     if (g.mode == Mode::Paused) {
         if (in.pressed) {
-            if (length2(in.x - 230.0f, in.y - 280.0f) < 100.0f * 28.0f) {
+            if (in.y >= 240.0f && in.y < 300.0f) {
                 g.mode = Mode::Playing;
-            } else if (length2(in.x - 230.0f, in.y - 350.0f) < 100.0f * 28.0f) {
+            } else if (in.y >= 306.0f && in.y < 366.0f) {
+                g.settings_from = 1;
+                g.mode = Mode::Settings;
+            } else if (in.y >= 372.0f && in.y < 432.0f) {
                 g.exit_requested = true;
             }
         }
@@ -997,6 +1124,7 @@ void handle_input(Game &g, const Input &in)
     }
 
     // Playing
+    if (in.bomb_pressed) player_bomb(g);
     if (in.pause_pressed || (in.pressed && in.y < 44.0f && in.x > 380.0f)) {
         g.mode = Mode::Paused;
         g.dragging = false;
@@ -1018,7 +1146,8 @@ void handle_input(Game &g, const Input &in)
         g.touch_y = in.y;
     }
     if (in.touch_down && g.dragging && !g.autoplay) {
-        const float scale = g.player.focus ? 0.45f : 1.0f;
+        const float scale = (g.player.focus ? 0.45f : 1.0f) *
+                            (float(g.settings.touch_speed) / 100.0f);
         g.player.x += (in.x - g.touch_x) * scale;
         g.player.y += (in.y - g.touch_y) * scale;
         g.touch_x = in.x;
@@ -1076,6 +1205,15 @@ void game_update(const Input &input)
 
 namespace {
 
+void draw_button(int x, int y, int w, int h, const char *label, uint16_t color,
+                 int scale)
+{
+    gfx_fill_blend(x, y, w, h, COL(34, 34, 40), 225);
+    gfx_fill_blend(x, y, w, 2, COL(90, 90, 100), 200);
+    const int text_y = y + (h - 14 * scale) / 2;
+    gfx_text_center(s_game->assets.font, label, x + w / 2, text_y, color, scale);
+}
+
 void draw_hud(Game &g)
 {
     const Font &font = g.assets.font;
@@ -1101,9 +1239,11 @@ void draw_hud(Game &g)
         gfx_text(font, buffer, 8, kScreenH - 22, C_YELLOW);
         snprintf(buffer, sizeof(buffer), "GRAZE %d", g.player.graze);
         gfx_text(font, buffer, 150, kScreenH - 22, C_PURPLE);
-        snprintf(buffer, sizeof(buffer), "%d FPS", g.fps_display);
-        gfx_text(font, buffer, kScreenW - 8 - 6 * 8, kScreenH - 22,
-                 g.fps_display >= 30 ? C_GREEN : C_RED);
+        if (g.settings.show_fps) {
+            snprintf(buffer, sizeof(buffer), "%d FPS", g.fps_display);
+            gfx_text(font, buffer, kScreenW - 8 - 6 * 8, kScreenH - 22,
+                     g.fps_display >= 30 ? C_GREEN : C_RED);
+        }
     }
 
     if (g.mode == Mode::Playing) {
@@ -1126,8 +1266,13 @@ void draw_hud(Game &g)
         int fill = int(float(w) * float(boss->hp) / float(boss->maxhp));
         fill = fill < 0 ? 0 : (fill > w ? w : fill);
         gfx_fill(x, y, fill, h, C_RED);
-        const char *name = kBossSpell[boss->phase < 4 ? boss->phase : 0];
+        const char *name = g.boss_name != nullptr
+                               ? g.boss_name
+                               : kBossSpell[boss->phase < 4 ? boss->phase : 0];
         gfx_text_center(font, name, kScreenW / 2, y + 14, C_WHITE);
+        if (g.spell_name != nullptr && g.spell_timer > 0) {
+            gfx_text_center(font, g.spell_name, kScreenW / 2, y + 30, C_MAGENTA);
+        }
     }
     if (g.spell_timer > 0 && g.spell_name != nullptr) {
         gfx_text_center(font, g.spell_name, kScreenW / 2, 120, C_MAGENTA, 1);
@@ -1166,19 +1311,50 @@ void draw_player(Game &g)
 
 void draw_title(Game &g)
 {
+    gfx_blit(g.assets.bg_screen, 0, 0);
+    gfx_fill_blend(0, 0, kScreenW, kScreenH, C_BLACK, 135);
+    const Sprite &logo = g.assets.logo;
+    gfx_blit_dim(logo, (kScreenW - logo.w) / 2, 8, 235);
+    char buffer[48];
+    snprintf(buffer, sizeof(buffer), "HI SCORE  %08u", unsigned(g.high_score));
+    gfx_text_center(g.assets.font, buffer, kScreenW / 2, 270, C_GRAY, 1);
+    draw_button(80, 292, 300, 52, "SAKURA STAGE", C_WHITE, 2);
+    draw_button(80, 352, 300, 52, "ORIGINAL STAGE 1", C_CYAN, 2);
+    draw_button(80, 414, 300, 36, "SETTINGS", C_GRAY, 1);
+}
+
+void draw_settings(Game &g)
+{
     const Font &font = g.assets.font;
     gfx_blit(g.assets.bg_screen, 0, 0);
-    gfx_fill_blend(0, 0, kScreenW, kScreenH, C_BLACK, 120);
-    const Sprite &logo = g.assets.logo;
-    gfx_blit_dim(logo, (kScreenW - logo.w) / 2, 40, 235);
-    gfx_text_center(font, "TH08 TOUHOU EIYASHO", kScreenW / 2, 320, C_WHITE, 1);
-    gfx_text_center(font, "SAKURA ENGINE", kScreenW / 2, 340, C_GRAY, 1);
-    if ((g.title_frame / 30) % 2 == 0) {
-        gfx_text_center(font, "TOUCH TO START", kScreenW / 2, 390, C_YELLOW, 2);
+    gfx_fill_blend(0, 0, kScreenW, kScreenH, C_BLACK, 195);
+    gfx_text_center(font, "SETTINGS", kScreenW / 2, 34, C_WHITE, 2);
+
+    static const char *const kDifficulty[] = {"EASY", "NORMAL", "HARD", "LUNATIC"};
+    char value[32];
+    const Settings &st = g.settings;
+    struct Row { const char *label; const char *value; };
+    Row rows[5];
+    rows[0] = {"DIFFICULTY", kDifficulty[st.difficulty & 3]};
+    snprintf(value, sizeof(value), "%d%%", st.bgm_volume);
+    rows[1] = {"BGM VOLUME", value};
+    char value2[32];
+    snprintf(value2, sizeof(value2), "%d%%", st.sfx_volume);
+    rows[2] = {"SFX VOLUME", value2};
+    char value3[32];
+    snprintf(value3, sizeof(value3), "%d%%", st.touch_speed);
+    rows[3] = {"TOUCH SPEED", value3};
+    rows[4] = {"SHOW FPS", st.show_fps ? "ON" : "OFF"};
+
+    for (int i = 0; i < 5; ++i) {
+        const int y = 96 + i * 56;
+        gfx_fill_blend(36, y, kScreenW - 72, 46, COL(30, 30, 36), 220);
+        gfx_text(font, "<", 46, y + 16, C_GRAY);
+        gfx_text(font, rows[i].label, 66, y + 16, C_WHITE);
+        gfx_text_center(font, rows[i].value, kScreenW - 138, y + 16, C_YELLOW);
+        gfx_text(font, ">", kScreenW - 56, y + 16, C_GRAY);
     }
-    char buffer[48];
-    snprintf(buffer, sizeof(buffer), "HI SCORE %08u", unsigned(g.high_score));
-    gfx_text_center(font, buffer, kScreenW / 2, 430, C_GRAY, 1);
+    draw_button(80, 396, 300, 44, "BACK", C_WHITE, 2);
 }
 
 void draw_overlay_text(Game &g, const char *title, const char *hint)
@@ -1200,6 +1376,10 @@ void game_render(uint16_t *framebuffer)
 
     if (g.mode == Mode::Title) {
         draw_title(g);
+        return;
+    }
+    if (g.mode == Mode::Settings) {
+        draw_settings(g);
         return;
     }
 
@@ -1231,16 +1411,33 @@ void game_render(uint16_t *framebuffer)
 
     draw_player(g);
 
-    // Enemy bullets, drawn in horizontal bands. Grouping by y keeps the
-    // destination rows hot in cache even when hundreds of sprites overlap.
-    constexpr int kBandH = 10;
-    constexpr int kBands = (kScreenH + kBandH - 1) / kBandH;
-    for (int band = 0; band < kBands; ++band) {
-        const int y0 = band * kBandH;
-        const int y1 = y0 + kBandH;
+    // Enemy bullets, drawn back-to-front in Y order. Sorting by the sprite
+    // centre keeps the framebuffer cache lines hot: neighbouring bullets hit
+    // the same rows instead of jumping around the 460x460 surface.
+    if (g.bullet_count > 0) {
+        static uint16_t order[kMaxBullets];
+        static uint16_t buckets[kScreenH + 1];
+        memset(buckets, 0, sizeof(buckets));
         for (int i = 0; i < g.bullet_count; ++i) {
-            const Bullet &b = g.bullets[i];
-            if (int(b.y) < y0 || int(b.y) >= y1) continue;
+            int y = int(g.bullets[i].y);
+            if (y < 0) y = 0;
+            else if (y > kScreenH - 1) y = kScreenH - 1;
+            buckets[y]++;
+        }
+        int total = 0;
+        for (int y = 0; y < kScreenH; ++y) {
+            const int count = buckets[y];
+            buckets[y] = uint16_t(total);
+            total += count;
+        }
+        for (int i = 0; i < g.bullet_count; ++i) {
+            int y = int(g.bullets[i].y);
+            if (y < 0) y = 0;
+            else if (y > kScreenH - 1) y = kScreenH - 1;
+            order[buckets[y]++] = uint16_t(i);
+        }
+        for (int k = 0; k < g.bullet_count; ++k) {
+            const Bullet &b = g.bullets[order[k]];
             const int x = int(b.x) - b.spr->w / 2;
             const int y = int(b.y) - b.spr->h / 2;
             if (b.flags & BF_ADD) {
@@ -1282,10 +1479,9 @@ void game_render(uint16_t *framebuffer)
 
     if (g.mode == Mode::Paused) {
         draw_overlay_text(g, "PAUSED", nullptr);
-        gfx_fill_blend(130, 270, 200, 40, COL(40, 40, 48), 220);
-        gfx_text_center(g.assets.font, "RESUME", kScreenW / 2, 281, C_WHITE, 2);
-        gfx_fill_blend(130, 340, 200, 40, COL(48, 30, 30), 220);
-        gfx_text_center(g.assets.font, "QUIT", kScreenW / 2, 351, C_RED, 2);
+        draw_button(130, 240, 200, 56, "RESUME", C_WHITE, 2);
+        draw_button(130, 306, 200, 56, "SETTINGS", C_GRAY, 2);
+        draw_button(130, 372, 200, 56, "QUIT", C_RED, 2);
     } else if (g.mode == Mode::GameOver) {
         draw_overlay_text(g, "GAME OVER", "TOUCH TO RETRY");
         char buffer[48];
@@ -1324,6 +1520,15 @@ const char *game_debug_summary(char *buffer, size_t size)
              g.phase_frame, boss != nullptr ? boss->hp : 0,
              boss != nullptr ? int(boss->phase) : -1,
              boss != nullptr ? boss->phase_timer : 0);
+    if (g.stage_variant == 1) {
+        const size_t used = strlen(buffer);
+        if (used + 3 < size) {
+            buffer[used] = ' ';
+            buffer[used + 1] = '|';
+            buffer[used + 2] = '\0';
+            ecl_debug_summary(buffer + used + 2, size - used - 2);
+        }
+    }
     return buffer;
 }
 

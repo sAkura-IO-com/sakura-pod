@@ -2,6 +2,7 @@
 
 #include "core/hardware/power/button_service.h"
 #include "core/hardware/uext/uext_screen.h"
+#include "danmaku.h"
 #include "core/storage/config_store.h"
 #include "core/api/pod_audio.h"
 #include "core/api/pod_fido.h"
@@ -70,6 +71,11 @@ static void on_button_event(button_event_t event, void *ctx)
 
     /* 任何按键事件都算一次用户活动（刷新自动息屏计时） */
     power_service_note_activity();
+
+    /* TH08 弹幕游戏独占屏幕期间：按键交给游戏（暂停/炸弹/退出）。 */
+    if (danmaku_session_is_active()) {
+        if (danmaku_session_button_event(event)) return;
+    }
 
     /* 副屏 App 独占屏幕期间：上键 = 退出副屏，屏蔽长按关机与双键息屏，
        下键继续按音量映射走。 */

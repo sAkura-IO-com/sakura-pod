@@ -46,6 +46,9 @@ constexpr const char *kHighScoreKey = "dm_hi";
 
 std::atomic_bool s_active{false};
 std::atomic_bool s_stop{false};
+std::atomic_bool s_key_pause{false};
+std::atomic_bool s_key_bomb{false};
+std::atomic_bool s_key_quit{false};
 char s_error[192] = {};
 
 void set_error(const char *text)
@@ -180,6 +183,30 @@ extern "C" void danmaku_session_request_stop(void)
     s_stop.store(true, std::memory_order_release);
 }
 
+extern "C" bool danmaku_session_button_event(int event)
+{
+    if (!s_active.load(std::memory_order_acquire)) return false;
+    switch (event) {
+        case 0:  // up short
+            s_key_pause.store(true, std::memory_order_release);
+            return true;
+        case 2:  // down short
+            s_key_bomb.store(true, std::memory_order_release);
+            return true;
+        case 1:  // up long
+            s_key_quit.store(true, std::memory_order_release);
+            return true;
+        case 3:  // down long
+            s_key_bomb.store(true, std::memory_order_release);
+            return true;
+        case 4:  // both
+            s_key_pause.store(true, std::memory_order_release);
+            return true;
+        default:
+            return false;
+    }
+}
+
 extern "C" bool danmaku_session_run(void)
 {
     if (s_active.exchange(true, std::memory_order_acq_rel)) return false;
@@ -231,8 +258,22 @@ extern "C" bool danmaku_session_run(void)
         if (saved_high > 0) {
             dm::game_set_high_score(uint32_t(saved_high));
         }
+        {
+            dm::Settings &st = dm::game_settings();
+            const int32_t diff = pod_config_get_int("dm_diff", 1);
+            st.difficulty = uint8_t(diff < 0 ? 0 : (diff > 3 ? 3 : diff));
+            const int32_t bgm = pod_config_get_int("dm_bgm", 70);
+            st.bgm_volume = uint8_t(bgm < 0 ? 0 : (bgm > 100 ? 100 : bgm));
+            const int32_t sfx = pod_config_get_int("dm_sfx", 85);
+            st.sfx_volume = uint8_t(sfx < 0 ? 0 : (sfx > 100 ? 100 : sfx));
+            const int32_t touch = pod_config_get_int("dm_touch", 100);
+            st.touch_speed = uint8_t(touch < 60 ? 60 : (touch > 160 ? 160 : touch));
+            st.show_fps = pod_config_get_bool("dm_fps", false);
+            dm_audio::set_volumes(st.bgm_volume, st.sfx_volume);
+        }
 #if CONFIG_TH08_AUTOSTART
         dm::game_set_autoplay(true);
+        dm::game_start_stage(1);  // exercise the original ECL stage
 #endif
 #if CONFIG_TH08_AUTOSTART
         // One-off micro benchmark to attribute frame time on this board.
@@ -290,6 +331,7 @@ extern "C" bool danmaku_session_run(void)
         int dump_serial = 0;
         const int64_t loop_start = next_logic;
         uint32_t sfx_seen[dm::SFX_COUNT] = {};
+        uint32_t high_saved = uint32_t(saved_high);
 
         while (!s_stop.load(std::memory_order_acquire)) {
             const int64_t now = esp_timer_get_time();
@@ -301,7 +343,9 @@ extern "C" bool danmaku_session_run(void)
             input.released = !touch.down && prev_down;
             input.x = touch.x;
             input.y = touch.y;
-            input.pause_pressed = false;
+            input.pause_pressed = s_key_pause.exchange(false);
+            input.bomb_pressed = s_key_bomb.exchange(false);
+            if (s_key_quit.exchange(false)) s_stop.store(true);
 #if CONFIG_TH08_AUTOSTART
             if (input.pressed || input.released) {
                 ESP_LOGI(TAG, "touch %s %d,%d", input.pressed ? "down" : "up",
@@ -378,7 +422,7 @@ extern "C" bool danmaku_session_run(void)
                 frames_since = 0;
                 fps_window = after;
                 dm::game().fps_display = fps;
-                char summary[192];
+                char summary[512];
                 dm::game_debug_summary(summary, sizeof(summary));
                 ESP_LOGI(TAG,
                          "fps=%d render=%lldus wait=%lldus steps=%u %s",
@@ -390,6 +434,10 @@ extern "C" bool danmaku_session_run(void)
                 wait_us_sum = 0;
                 stat_frames = 0;
                 total_steps = 0;
+                if (dm::game().high_score > high_saved) {
+                    high_saved = dm::game().high_score;
+                    pod_config_set_int(kHighScoreKey, int32_t(high_saved));
+                }
             }
 
             next_render += kTickUs;

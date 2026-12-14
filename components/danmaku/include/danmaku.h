@@ -17,6 +17,10 @@ bool danmaku_session_run(void);
 void danmaku_session_request_stop(void);
 bool danmaku_session_is_active(void);
 
+/* Hardware key routing while the game owns the screen.
+ * 0 = up short, 1 = up long, 2 = down short, 3 = down long, 4 = both. */
+bool danmaku_session_button_event(int event);
+
 /** True when a sprite pack is available (SD override or built-in). */
 bool danmaku_data_available(char *reason, unsigned reason_size);
 

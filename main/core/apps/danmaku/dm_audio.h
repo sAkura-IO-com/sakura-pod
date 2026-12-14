@@ -18,5 +18,6 @@ void stop();
 void trigger(int effect);
 /** Music keeps playing when false is only used for hard pauses. */
 void set_music(bool on);
+void set_volumes(int bgm_percent, int sfx_percent);
 
 }  // namespace dm_audio

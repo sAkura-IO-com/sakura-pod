@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "dm_game.h"
+#include "dm_ecl.h"
 
 namespace {
 
@@ -109,6 +110,8 @@ int main(int argc, char **argv)
     const char *shot_list = nullptr;
     bool title = false;
     bool autoplay = getenv("DM_AUTOPLAY") != nullptr;
+    int variant = 0;
+    int difficulty = -1;
     std::vector<Tap> taps;
     std::vector<Drag> drags;
 
@@ -123,6 +126,10 @@ int main(int argc, char **argv)
             title = true;
         } else if (strcmp(argv[i], "--autoplay") == 0) {
             autoplay = true;
+        } else if (strcmp(argv[i], "--ecl") == 0) {
+            variant = 1;
+        } else if (strcmp(argv[i], "--diff") == 0 && i + 1 < argc) {
+            difficulty = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--tap") == 0 && i + 1 < argc) {
             Tap tap{};
             sscanf(argv[++i], "%d,%f,%f", &tap.frame, &tap.x, &tap.y);
@@ -154,8 +161,9 @@ int main(int argc, char **argv)
         malloc(size_t(dm::kScreenW) * dm::kScreenH * 2));
     if (fb == nullptr) return 1;
 
+    if (difficulty >= 0) dm::game_settings().difficulty = uint8_t(difficulty & 3);
     if (!title) {
-        dm::game_start_stage();
+        dm::game_start_stage(variant);
     }
     if (autoplay) dm::game_set_autoplay(true);
 
@@ -200,6 +208,11 @@ int main(int argc, char **argv)
             char summary[320];
             dm::game_debug_summary(summary, sizeof(summary));
             printf("frame=%d %s\n", frame, summary);
+            if (getenv("DM_ECL_DEBUG") != nullptr) {
+                char dbg[512];
+                dm::ecl_debug_summary(dbg, sizeof(dbg));
+                printf("  ecl %s\n", dbg);
+            }
         }
         if (dm::game_exit_requested()) {
             printf("quit at frame %d\n", frame);

@@ -325,13 +325,21 @@ def main() -> None:
     stage_bg = Anm(archive, "stg1bg.anm")
 
     # --- bullets -----------------------------------------------------------
-    # 8x8 small, 16x16 round, 14x16 rice, 16x16 orb, 32x32 large
-    for i in range(8):
+    # 16 colour variants for the <=16px templates (ECL sprite + colour index),
+    # 8 variants for the 32px spheres, 6 for the 30px kunai.
+    for i in range(16):
         pack.add(f"b8_{i}", etama.sprite(i))
         pack.add(f"b16_{i}", etama.sprite(16 + i))
         pack.add(f"br_{i}", etama.sprite(32 + i))
         pack.add(f"bo_{i}", etama.sprite(48 + i))
+        pack.add(f"bd_{i}", etama.sprite(64 + i))
+        pack.add(f"be_{i}", etama.sprite(80 + i))
+        pack.add(f"bf_{i}", etama.sprite(96 + i))
+        pack.add(f"bs_{i}", etama.sprite(152 + i))
+    for i in range(8):
         pack.add(f"bg_{i}", etama.sprite(112 + i))
+        pack.add(f"bh_{i}", etama.sprite(120 + i))
+        pack.add(f"bi_{i}", etama.sprite(128 + i))
     for i in range(6):
         pack.add(f"bk_{i}", etama.sprite(146 + i))
 
@@ -381,6 +389,17 @@ def main() -> None:
             pack.add_blob(runtime_name, resample_sfx(archive.read(archive_name)))
         except Exception as exc:  # noqa: BLE001 - keep the pack build usable
             print(f"sfx skipped {archive_name}: {exc}")
+
+    # --- compiled stage script --------------------------------------------
+    try:
+        from th08_ecl import compile_stage, load as load_ecl
+        ecl = load_ecl(args.archive, "ecldata1.ecl")
+        blob, notes = compile_stage(ecl)
+        for note in notes[:4]:
+            print("ecl note:", note)
+        pack.add_blob("ecl_stage1", blob)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ecl stage skipped: {exc}")
 
     # --- font --------------------------------------------------------------
     font_block = bake_font(args.font, 8, 14, 12)

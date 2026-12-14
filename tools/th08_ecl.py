@@ -115,10 +115,89 @@ def load(archive_path: Path, name: str) -> Ecl:
     return Ecl(archive.read(name))
 
 
+# ---------------------------------------------------------------------------
+# Compiler: emit the engine's compact stage blob
+# ---------------------------------------------------------------------------
+
+STAGE_MAGIC = 0x314C4345  # "ECL1"
+JUMP_OPS = {4, 5}
+COND_JUMP_OPS = set(range(40, 52))
+
+
+def compile_stage(ecl: Ecl, stage_index: int = 1) -> tuple[bytes, list[str]]:
+    """Flatten the ECL into fixed-size instruction records with resolved jumps."""
+    notes: list[str] = []
+    flat: list[Insn] = []
+    sub_start: list[int] = []
+    for insns in ecl.subs:
+        sub_start.append(len(flat))
+        flat.extend(insns)
+    offset_to_index = {insn.offset: index for index, insn in enumerate(flat)}
+
+    insn_bytes = bytearray()
+    for index, insn in enumerate(flat):
+        args = list(insn.args) + [0] * (8 - len(insn.args))
+        if len(insn.args) > 8:
+            notes.append(f"op {insn.opcode} has {len(insn.args)} args (truncated)")
+            args = args[:8]
+        if insn.opcode in JUMP_OPS or insn.opcode in COND_JUMP_OPS:
+            rel_index = 1 if insn.opcode in JUMP_OPS else 3
+            relative = struct.unpack("<i", struct.pack("<I", insn.args[rel_index]))[0]
+            target_offset = insn.offset + relative
+            target = offset_to_index.get(target_offset)
+            if target is None:
+                notes.append(f"unresolved jump at {insn.offset:#x} -> {target_offset:#x}")
+                target = index + 1
+            args[rel_index] = target & 0xFFFFFFFF
+        insn_bytes += struct.pack("<iHBBHH", insn.time, insn.opcode & 0xFFFF,
+                                  insn.difficulties, len(insn.args) & 0xFF,
+                                  insn.variable_mask & 0xFFFF, 0)
+        insn_bytes += struct.pack("<8I", *[a & 0xFFFFFFFF for a in args])
+
+    timeline_flat: list[TimelineInsn] = []
+    timeline_start: list[int] = []
+    for insns in ecl.timelines:
+        timeline_start.append(len(timeline_flat))
+        timeline_flat.extend(insns)
+    timeline_start.append(len(timeline_flat))
+    tl_bytes = bytearray()
+    for insn in timeline_flat:
+        args = list(insn.args) + [0] * (6 - len(insn.args))
+        if len(insn.args) > 6:
+            notes.append(f"timeline op {insn.opcode} has {len(insn.args)} args")
+            args = args[:6]
+        tl_bytes += struct.pack("<iHBB", insn.time, insn.opcode & 0xFFFF,
+                                insn.difficulties, len(insn.args) & 0xFF)
+        tl_bytes += struct.pack("<6I", *[a & 0xFFFFFFFF for a in args])
+
+    header = bytearray()
+    header += struct.pack("<8I", STAGE_MAGIC, 1, len(ecl.subs), len(flat),
+                          len(ecl.timelines), len(timeline_flat), stage_index, 0)
+    for start, insns in zip(sub_start, ecl.subs):
+        header += struct.pack("<II", start, len(insns))
+    timeline_header = struct.pack("<%dI" % len(timeline_start), *timeline_start)
+    return (bytes(header) + bytes(insn_bytes) + timeline_header + bytes(tl_bytes),
+            notes)
+
+
+def disassemble(ecl: Ecl) -> str:
+    lines = []
+    for i, insns in enumerate(ecl.subs):
+        lines.append(f";; sub {i} ({len(insns)} instructions)")
+        for insn in insns:
+            lines.append(str(insn))
+    for i, insns in enumerate(ecl.timelines):
+        lines.append(f";; timeline {i} ({len(insns)} instructions)")
+        for insn in insns:
+            lines.append(str(insn))
+    return "\n".join(lines)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["list", "hist", "timeline", "sub",
-                                            "dump", "sums"])
+                                            "dump", "sums", "compile",
+                                            "disasm"])
     parser.add_argument("archive", type=Path)
     parser.add_argument("ecl", nargs="?")
     parser.add_argument("args", nargs="*")
@@ -132,6 +211,19 @@ def main() -> None:
         return
 
     ecl = load(ns.archive, ns.ecl)
+
+    if ns.command == "compile":
+        blob, notes = compile_stage(ecl)
+        out = Path(ns.args[0]) if ns.args else Path("/tmp/ecl_stage1.bin")
+        out.write_bytes(blob)
+        for note in notes:
+            print("note:", note)
+        print(f"compiled {ns.ecl}: {len(blob)} bytes -> {out}")
+        return
+
+    if ns.command == "disasm":
+        print(disassemble(ecl))
+        return
 
     if ns.command == "sums":
         print(f"subs={ecl.sub_count} timelines={ecl.timeline_count}")
