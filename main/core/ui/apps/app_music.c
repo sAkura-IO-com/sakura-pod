@@ -415,6 +415,28 @@ void music_background_resume(void)
     portEXIT_CRITICAL(&s_bg_mux);
 }
 
+static void cover_frame_release(cover_frame_t *frame);
+
+void music_release_covers(void)
+{
+    if (music_background_quiesce(1500) != ESP_OK) {
+        ESP_LOGW("music", "cover background did not quiesce");
+    }
+    if (s_cover_lock == NULL || s_cover_cache_storage == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_cover_lock, portMAX_DELAY);
+    for (unsigned i = 0; i < COVER_CACHE_SIZE; i++) {
+        cover_frame_release(s_cover_cache[i].frame);
+        memset(&s_cover_cache[i], 0, sizeof(s_cover_cache[i]));
+    }
+    cover_frame_release(s_cover_pending_frame);
+    s_cover_pending_frame = NULL;
+    s_cover_pending = false;
+    xSemaphoreGive(s_cover_lock);
+    ESP_LOGI("music", "cover cache released");
+}
+
 /* ------------------------------------------------------------------ */
 /* 封面                                                                */
 /* ------------------------------------------------------------------ */

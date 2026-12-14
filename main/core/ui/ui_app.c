@@ -10,6 +10,7 @@
 #include "core/ui/apps/app_settings.h"
 #include "core/ui/apps/app_novel.h"
 #include "core/ui/apps/app_keys.h"
+#include "core/ui/apps/app_th08.h"
 #include "core/storage/config_store.h"
 
 #include <string.h>
@@ -27,6 +28,8 @@ static const ui_app_entry_t k_apps[] = {
     { "keys", "密钥", LV_SYMBOL_DRIVE, 0x10B981, 0x06B6D4,
       &app_keys_page_desc },
     { "files", "文件", LV_SYMBOL_DIRECTORY, 0x6366F1, 0x3B82F6, NULL },
+    { "th08", "TH08", LV_SYMBOL_PLAY, 0xEF4444, 0xF59E0B,
+      &app_th08_page_desc },
 };
 
 static ui_app_layout_t s_layout = UI_APP_LAYOUT_GRID;

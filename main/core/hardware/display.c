@@ -283,8 +283,8 @@ void display_power_off(void)
     ESP_LOGI(TAG, "display powered off (DISPOFF + SLEEP IN)");
 }
 
-esp_err_t display_draw_frame_raw(const void *buf, int x_start, int y_start,
-                                 int width, int height)
+esp_err_t display_draw_frame_raw_async(const void *buf, int x_start, int y_start,
+                                       int width, int height)
 {
     if (s_panel_handle == NULL || s_io_handle == NULL || buf == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -303,18 +303,29 @@ esp_err_t display_draw_frame_raw(const void *buf, int x_start, int y_start,
     }
     /* 清掉上一次残留（正常不会有） */
     xSemaphoreTake(s_raw_done_sem, 0);
-    esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel_handle, x_start, y_start,
-                                              x_start + width, y_start + height,
-                                              buf);
-    if (err != ESP_OK) {
-        return err;
-    }
+    return esp_lcd_panel_draw_bitmap(s_panel_handle, x_start, y_start,
+                                     x_start + width, y_start + height, buf);
+}
+
+esp_err_t display_wait_frame_raw(void)
+{
     /* 480x460x2B @40MHz 约 18ms；200ms 足够覆盖最坏情况 */
     if (xSemaphoreTake(s_raw_done_sem, pdMS_TO_TICKS(200)) != pdTRUE) {
         ESP_LOGW(TAG, "raw frame dma timeout");
         return ESP_ERR_TIMEOUT;
     }
     return ESP_OK;
+}
+
+esp_err_t display_draw_frame_raw(const void *buf, int x_start, int y_start,
+                                 int width, int height)
+{
+    const esp_err_t err = display_draw_frame_raw_async(buf, x_start, y_start,
+                                                       width, height);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return display_wait_frame_raw();
 }
 
 void display_release_raw_cb(void)

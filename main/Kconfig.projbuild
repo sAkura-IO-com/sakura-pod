@@ -194,3 +194,9 @@ menu "SakuraPod 应用配置"
             （32/44.1/48kHz、单/双声道）；HE-AAC/SBR/PS 明确拒绝。
 
 endmenu
+    config TH08_AUTOSTART
+        bool "开机自动进入 TH08（仅调试）"
+        default n
+        help
+            上电 4 秒后自动运行 TH08 会话，用于无人值守移植验证。
+            正式固件必须关闭。

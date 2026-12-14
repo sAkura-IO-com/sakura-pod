@@ -17,6 +17,10 @@ extern "C" {
 void ui_font_init(void);
 void ui_font_init_fallback(void);
 
+/* TH08 等独占内存的应用启动前释放小说专用 14/16px 字体；退出后恢复。 */
+void ui_font_release_novel(void);
+void ui_font_restore_novel(void);
+
 lv_font_t *ui_font_display(void);   /* 112px：表盘时间 */
 lv_font_t *ui_font_title(void);     /* 32px：页面标题/瓷砖主文字 */
 

@@ -96,10 +96,14 @@ idf_component_register(
         "core/ui/apps/app_music.c"
         "core/ui/apps/app_wifi.c"
         "core/ui/apps/app_novel.c"
+        "core/ui/apps/app_th08.c"
         "core/ui/apps/app_keys.c"
         "core/ui/apps/app_novel_reader.c"
         "core/net/legado_client.c"
         "core/storage/novel_cache.c"
+        "core/apps/th08/esp_session.cpp"
+        "core/apps/th08/esp_display.cpp"
+        "core/apps/th08/esp_input.cpp"
     INCLUDE_DIRS 
         "."
     REQUIRES 
@@ -139,6 +143,7 @@ idf_component_register(
         esp_http_client
         mbedtls
         cjson
+        th08
 )
 
 # CUSTOM 分配器链接顺序修正（搬自上游）：链接顺序是 liblvgl → libmain → liblvgl，
@@ -214,6 +219,12 @@ foreach(_set ${_patch_sets})
         message(STATUS "构建期补丁：已是最新，无需回写（${_set_name}）")
     endif()
 endforeach()
+
+set_source_files_properties(
+    "core/apps/th08/esp_session.cpp"
+    "core/apps/th08/esp_display.cpp"
+    "core/apps/th08/esp_input.cpp"
+    PROPERTIES COMPILE_OPTIONS "-std=c++17;-fno-exceptions;-fno-rtti;-Wno-error;-DTH_ESP32=1;-DTH_NATIVE_PLATFORM=1;-DTH_ENABLE_THCRAP=1")
 
 set_source_files_properties(
     "core/audio/audio_mixer.c"

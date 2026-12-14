@@ -27,6 +27,9 @@ esp_err_t music_background_quiesce(uint32_t timeout_ms);
 /* 取消关机时解除后台读取屏障 */
 void music_background_resume(void);
 
+/* 释放封面缓存（保留当前显示帧）；TH08 启动前调用。 */
+void music_release_covers(void);
+
 #ifdef __cplusplus
 }
 #endif

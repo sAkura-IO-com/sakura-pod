@@ -89,6 +89,55 @@ void ui_font_init_fallback(void)
                                       : (lv_font_t *)&lv_font_montserrat_20;
 }
 
+void ui_font_release_novel(void)
+{
+    if (s_bin_14 != NULL) {
+        lv_binfont_destroy(s_bin_14);
+        s_bin_14 = NULL;
+    }
+    if (s_bin_16 != NULL) {
+        lv_binfont_destroy(s_bin_16);
+        s_bin_16 = NULL;
+    }
+    if (s_bin_20 != NULL) {
+        lv_binfont_destroy(s_bin_20);
+        s_bin_20 = NULL;
+    }
+    if (s_bin_24 != NULL) {
+        lv_binfont_destroy(s_bin_24);
+        s_bin_24 = NULL;
+    }
+    s_content_baked.fallback = (lv_font_t *)&lv_font_montserrat_24;
+    s_content_baked_20.fallback = (lv_font_t *)&lv_font_montserrat_20;
+    ESP_LOGI(TAG, "content fonts released for TH08");
+}
+
+void ui_font_restore_novel(void)
+{
+    if (!s_fallback_inited) {
+        return;
+    }
+    if (s_bin_14 == NULL) {
+        s_bin_14 = load_bin_font(14, &lv_font_montserrat_14);
+    }
+    if (s_bin_16 == NULL) {
+        s_bin_16 = load_bin_font(16, &lv_font_montserrat_16);
+    }
+    if (s_bin_20 == NULL) {
+        s_bin_20 = load_bin_font(20, &lv_font_montserrat_20);
+    }
+    if (s_bin_24 == NULL) {
+        s_bin_24 = load_bin_font(24, &lv_font_montserrat_24);
+    }
+    s_content_baked.fallback = (s_bin_24 != NULL) ? s_bin_24
+                                                   : (lv_font_t *)&lv_font_montserrat_24;
+    s_content_baked_20.fallback = (s_bin_20 != NULL) ? s_bin_20
+                                                      : (lv_font_t *)&lv_font_montserrat_20;
+    ESP_LOGI(TAG, "content fonts restored: 14=%d 16=%d 20=%d 24=%d",
+             s_bin_14 != NULL, s_bin_16 != NULL, s_bin_20 != NULL,
+             s_bin_24 != NULL);
+}
+
 lv_font_t *ui_font_display(void)
 {
     return (lv_font_t *)&font_ui_display;

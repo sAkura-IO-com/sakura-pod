@@ -141,6 +141,13 @@ static void build_content(void)
              s_layout == UI_APP_LAYOUT_GRID ? "grid" : "list");
 }
 
+void page_app_list_reset(void)
+{
+    s_built = false;
+    s_scroll = NULL;
+    s_content = NULL;
+}
+
 void page_app_list_ensure(lv_obj_t *page)
 {
     if (s_built) {

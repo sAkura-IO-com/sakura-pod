@@ -35,6 +35,9 @@
 #if CONFIG_POD_POWER_SELFTEST
 #include "core/utils/blind_op.h"
 #endif
+#include "th08_port.h"
+#include "core/utils/task_psram.h"
+#include "freertos/FreeRTOS.h"
 
 static const char *TAG = "main";
 
@@ -190,6 +193,21 @@ extern "C" void app_main(void)
 
     music_library_start();
     mem_log_mark("music_boot");
+
+#if CONFIG_TH08_AUTOSTART
+    task_create_psram_stack(
+        [](void *) {
+            vTaskDelay(pdMS_TO_TICKS(12000));
+            char reason[160] = {0};
+            ESP_LOGW("th08_auto", "autostart: %s",
+                     th08_data_available(reason, sizeof(reason)) ? "data ok"
+                                                                 : reason);
+            th08_session_run();
+            ESP_LOGW("th08_auto", "session returned: %s", th08_last_error());
+            task_psram_exit();
+        },
+        "th08_auto", 512 * 1024, NULL, 5, NULL, 1);
+#endif
 
     /* Pico Keys / FIDO 密钥栈：首帧、音频、SD 之后启动，避免与 DMA/显示初始化
      * 争抢内部内存。它使用独立 part0 分区，不触碰 SD。 */

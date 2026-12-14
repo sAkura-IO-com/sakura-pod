@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 
 PORT="${PORT:-/dev/ttyACM0}"
 FONT="${FONT:-assets/fonts/novel-fonts.fpk}"
-OFFSET="${OFFSET:-0x490000}"
+OFFSET="${OFFSET:-0x790000}"
 IDF_ACTIVATE="${IDF_ACTIVATE:-/home/sakura/.espressif/tools/activate_idf_v6.1.sh}"
 
 if [[ ! -f "$FONT" ]]; then

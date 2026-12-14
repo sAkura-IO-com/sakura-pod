@@ -9,6 +9,7 @@
 #include "core/ui/ui_gesture.h"
 #include "core/ui/ui_page.h"
 #include "core/ui/ui_shell.h"
+#include "core/ui/pages/page_app_list.h"
 #include "core/ui/apps/app_music.h"
 #include "core/player/player_controller.h"
 #include "core/ui/ui_theme.h"
@@ -109,6 +110,7 @@ void ui_init(void)
 
     ui_gesture_init(screen);
     ui_page_init(screen);
+    page_app_list_reset();
     ui_shell_create(screen);
     ui_gesture_attach_click_guard(screen);
     /* 音乐首页全屏显示，不再叠加全局状态栏；时间在控制中心/页面 header */

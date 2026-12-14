@@ -179,6 +179,13 @@ void display_power_off(void);
 esp_err_t display_draw_frame_raw(const void *buf, int x_start, int y_start,
                                  int width, int height);
 
+/** @brief 启动整帧直写但不等待 DMA 完成（双缓冲调用方使用） */
+esp_err_t display_draw_frame_raw_async(const void *buf, int x_start, int y_start,
+                                       int width, int height);
+
+/** @brief 等待上一次直写 DMA 完成 */
+esp_err_t display_wait_frame_raw(void);
+
 /** @brief 把 panel io 的 DMA 完成回调切回 LVGL（退出副屏时调用） */
 void display_release_raw_cb(void);
 

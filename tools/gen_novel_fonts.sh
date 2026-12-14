@@ -80,7 +80,7 @@ print(f"生成字符集：{len(filtered)} 个非 ASCII 字符 -> {sys.argv[1]}")
 PY
 
 SYMS="$(cat "$CHARSET_OUT")"
-SIZES=(14 16 18 20 24 32)
+SIZES=(14 16 20 24)
 
 for sz in "${SIZES[@]}"; do
     out_bin="$OUT_DIR/font_${sz}.bin"
