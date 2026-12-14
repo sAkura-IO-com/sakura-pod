@@ -1306,7 +1306,7 @@ void draw_hud(Game &g)
 
 void draw_banner(Game &g)
 {
-    if (g.banner_timer <= 0) return;
+    if (g.banner_timer <= 0 || g.mode != Mode::Playing) return;
     if (g.banner_top != nullptr) {
         gfx_text_center(g.assets.font, g.banner_top, kScreenW / 2, 150, C_WHITE,
                         2);

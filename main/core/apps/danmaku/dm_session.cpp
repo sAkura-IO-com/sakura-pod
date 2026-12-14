@@ -32,6 +32,7 @@
 #include "core/ui/apps/app_music.h"
 #include "core/ui/lvgl_port.h"
 #include "core/ui/ui.h"
+#include "core/utils/deep_worker.h"
 #include "core/utils/power_service.h"
 
 namespace {
@@ -62,6 +63,44 @@ struct PackView {
     size_t size = 0;
     void *owned = nullptr;
 };
+
+struct StoredConfig {
+    int32_t high_score = 0;
+    int32_t difficulty = 1;
+    int32_t bgm = 70;
+    int32_t sfx = 85;
+    int32_t touch = 100;
+    bool show_fps = false;
+};
+
+/* NVS touches flash, and flash writes are illegal from a PSRAM-backed task
+ * stack. All config access therefore runs on the internal-stack worker. */
+void load_config_worker(void *arg)
+{
+    StoredConfig *cfg = static_cast<StoredConfig *>(arg);
+    cfg->high_score = pod_config_get_int(kHighScoreKey, 0);
+    cfg->difficulty = pod_config_get_int("dm_diff", 1);
+    cfg->bgm = pod_config_get_int("dm_bgm", 70);
+    cfg->sfx = pod_config_get_int("dm_sfx", 85);
+    cfg->touch = pod_config_get_int("dm_touch", 100);
+    cfg->show_fps = pod_config_get_bool("dm_fps", false);
+}
+
+void save_settings_worker(void *arg)
+{
+    const dm::Settings *st = static_cast<const dm::Settings *>(arg);
+    pod_config_set_int("dm_diff", st->difficulty);
+    pod_config_set_int("dm_bgm", st->bgm_volume);
+    pod_config_set_int("dm_sfx", st->sfx_volume);
+    pod_config_set_int("dm_touch", st->touch_speed);
+    pod_config_set_bool("dm_fps", st->show_fps);
+}
+
+void save_high_worker(void *arg)
+{
+    const uint32_t value = *static_cast<const uint32_t *>(arg);
+    pod_config_set_int(kHighScoreKey, int32_t(value));
+}
 
 bool load_pack(PackView &out)
 {
@@ -254,21 +293,20 @@ extern "C" bool danmaku_session_run(void)
 
     if (frames[0] != nullptr && frames[1] != nullptr &&
         dm::game_init(pack.data, pack.size)) {
-        const int32_t saved_high = pod_config_get_int(kHighScoreKey, 0);
-        if (saved_high > 0) {
-            dm::game_set_high_score(uint32_t(saved_high));
-        }
-        {
+        StoredConfig cfg;
+        if (deep_worker_call(load_config_worker, &cfg)) {
+            const int32_t saved_high = cfg.high_score;
+            if (saved_high > 0) {
+                dm::game_set_high_score(uint32_t(saved_high));
+            }
             dm::Settings &st = dm::game_settings();
-            const int32_t diff = pod_config_get_int("dm_diff", 1);
-            st.difficulty = uint8_t(diff < 0 ? 0 : (diff > 3 ? 3 : diff));
-            const int32_t bgm = pod_config_get_int("dm_bgm", 70);
-            st.bgm_volume = uint8_t(bgm < 0 ? 0 : (bgm > 100 ? 100 : bgm));
-            const int32_t sfx = pod_config_get_int("dm_sfx", 85);
-            st.sfx_volume = uint8_t(sfx < 0 ? 0 : (sfx > 100 ? 100 : sfx));
-            const int32_t touch = pod_config_get_int("dm_touch", 100);
-            st.touch_speed = uint8_t(touch < 60 ? 60 : (touch > 160 ? 160 : touch));
-            st.show_fps = pod_config_get_bool("dm_fps", false);
+            st.difficulty = uint8_t(cfg.difficulty < 0 ? 0
+                                    : (cfg.difficulty > 3 ? 3 : cfg.difficulty));
+            st.bgm_volume = uint8_t(cfg.bgm < 0 ? 0 : (cfg.bgm > 100 ? 100 : cfg.bgm));
+            st.sfx_volume = uint8_t(cfg.sfx < 0 ? 0 : (cfg.sfx > 100 ? 100 : cfg.sfx));
+            st.touch_speed = uint8_t(cfg.touch < 60 ? 60
+                                     : (cfg.touch > 160 ? 160 : cfg.touch));
+            st.show_fps = cfg.show_fps;
             dm_audio::set_volumes(st.bgm_volume, st.sfx_volume);
         }
 #if CONFIG_TH08_AUTOSTART
@@ -331,7 +369,8 @@ extern "C" bool danmaku_session_run(void)
         int dump_serial = 0;
         const int64_t loop_start = next_logic;
         uint32_t sfx_seen[dm::SFX_COUNT] = {};
-        uint32_t high_saved = uint32_t(saved_high);
+        uint32_t high_saved = dm::game().high_score;
+        dm::Mode last_mode = dm::game().mode;
 
         while (!s_stop.load(std::memory_order_acquire)) {
             const int64_t now = esp_timer_get_time();
@@ -411,6 +450,17 @@ extern "C" bool danmaku_session_run(void)
             stat_frames++;
             frames_since++;
 
+            const dm::Mode mode = dm::game().mode;
+            if (mode != last_mode &&
+                (mode == dm::Mode::Paused || mode == dm::Mode::GameOver ||
+                 mode == dm::Mode::Clear || mode == dm::Mode::Title)) {
+                if (dm::game().high_score > high_saved) {
+                    high_saved = dm::game().high_score;
+                    deep_worker_call(save_high_worker, &high_saved);
+                }
+            }
+            last_mode = mode;
+
             if (dm::game_exit_requested()) {
                 ESP_LOGI(TAG, "quit requested");
                 break;
@@ -434,10 +484,7 @@ extern "C" bool danmaku_session_run(void)
                 wait_us_sum = 0;
                 stat_frames = 0;
                 total_steps = 0;
-                if (dm::game().high_score > high_saved) {
-                    high_saved = dm::game().high_score;
-                    pod_config_set_int(kHighScoreKey, int32_t(high_saved));
-                }
+
             }
 
             next_render += kTickUs;
@@ -454,8 +501,9 @@ extern "C" bool danmaku_session_run(void)
         if (pending) {
             display_wait_frame_raw();
         }
-        if (dm::game().high_score > uint32_t(saved_high)) {
-            pod_config_set_int(kHighScoreKey, int32_t(dm::game().high_score));
+        if (dm::game().high_score > high_saved) {
+            high_saved = dm::game().high_score;
+            deep_worker_call(save_high_worker, &high_saved);
         }
         dm_audio::stop();
         (void)audio_ok;
