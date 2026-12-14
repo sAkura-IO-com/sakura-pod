@@ -1,0 +1,62 @@
+/**
+ * @file dm_game_internal.h
+ * @brief Shared helpers between the engine core and the stage scripts.
+ */
+#pragma once
+
+#include "dm_game.h"
+
+namespace dm {
+
+struct StageSegment {
+    const char *banner_top;
+    const char *banner_bottom;
+    /** Called once per 60 Hz tick with the local segment time. */
+    bool (*tick)(Game &g, int t);
+};
+
+extern const StageSegment kStage1Segments[];
+extern const int kStage1SegmentCount;
+
+/* Bullet helpers ---------------------------------------------------------- */
+void add_bullet(Game &g, float x, float y, float angle, float speed,
+                const Sprite *spr, uint8_t radius, uint8_t flags);
+void add_bullet_ex(Game &g, float x, float y, float angle, float speed,
+                   float curve, float accel, const Sprite *spr, uint8_t radius,
+                   uint8_t flags, uint8_t life);
+void ring_bullets(Game &g, float x, float y, int count, float speed, float offset,
+                  const Sprite *spr, uint8_t radius);
+void fan_bullets(Game &g, float x, float y, float aim, int count, float spread,
+                 float speed, const Sprite *spr, uint8_t radius);
+void clear_enemy_bullets(Game &g, bool into_items);
+
+/* Entity helpers ---------------------------------------------------------- */
+Enemy *spawn_enemy(Game &g, const Sprite *frames, int frame_count,
+                   float x, float y, float vx, float vy, int hp, int pattern,
+                   float stop_y, int score);
+Enemy *spawn_boss(Game &g, float x, float y, int hp);
+Enemy *find_boss(Game &g);
+void spawn_item(Game &g, float x, float y, int kind);
+void spawn_burst(Game &g, float x, float y, uint16_t color, int count,
+                 float speed);
+void set_banner(Game &g, const char *top, const char *bottom, int frames);
+
+/* Math -------------------------------------------------------------------- */
+float fsin(float degrees);
+float fcos(float degrees);
+float aim_at(const Game &g, float x, float y);
+
+/* Enemy patterns ---------------------------------------------------------- */
+enum PatternId : int {
+    P_NONE = 0,
+    P_AIM3,
+    P_RING,
+    P_RICE,
+    P_SPIRAL,
+    P_MIDBOSS,
+    P_BOSS,
+};
+
+void enemy_fire(Game &g, Enemy &e);
+
+}  // namespace dm

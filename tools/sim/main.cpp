@@ -1,0 +1,218 @@
+/**
+ * Host simulator for the danmaku engine.
+ *
+ * Loads the generated pack, runs the fixed 60 Hz game loop without a panel and
+ * writes PPM frames so gameplay can be inspected without flashing the device.
+ *
+ *   make -C tools/sim
+ *   tools/sim/dm_sim pack.bin --frames 3000 --shots 0,600,1500 --prefix /tmp/shot
+ *
+ * Input scripting (frame indices are logic ticks):
+ *   --tap 120,230,200          tap at (230,200) on frame 120
+ *   --drag 200,100,400,700,300,400
+ *                              press at (100,400) on frame 200, glide to
+ *                              (300,400) at frame 700, release
+ *   --hold 200,402,392         press and hold at (402,392) from frame 200
+ *   --autoplay                 invincible demo movement
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <vector>
+
+#include "dm_game.h"
+
+namespace {
+
+struct Tap {
+    int frame;
+    float x, y;
+};
+
+struct Drag {
+    int f0, f1;
+    float x0, y0, x1, y1;
+    bool release = true;
+};
+
+uint8_t *read_file(const char *path, size_t *size)
+{
+    FILE *file = fopen(path, "rb");
+    if (file == nullptr) {
+        fprintf(stderr, "cannot open %s\n", path);
+        return nullptr;
+    }
+    fseek(file, 0, SEEK_END);
+    const long length = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    uint8_t *data = static_cast<uint8_t *>(malloc(size_t(length)));
+    if (data == nullptr || fread(data, 1, size_t(length), file) != size_t(length)) {
+        fclose(file);
+        free(data);
+        return nullptr;
+    }
+    fclose(file);
+    *size = size_t(length);
+    return data;
+}
+
+void write_ppm(const char *path, const uint16_t *fb)
+{
+    FILE *file = fopen(path, "wb");
+    if (file == nullptr) {
+        fprintf(stderr, "cannot write %s\n", path);
+        return;
+    }
+    fprintf(file, "P6\n%d %d\n255\n", dm::kScreenW, dm::kScreenH);
+    std::vector<unsigned char> row(size_t(dm::kScreenW) * 3);
+    for (int y = 0; y < dm::kScreenH; ++y) {
+        for (int x = 0; x < dm::kScreenW; ++x) {
+            const uint16_t value =
+                uint16_t((fb[y * dm::kScreenW + x] >> 8) | (fb[y * dm::kScreenW + x] << 8));
+            row[size_t(x) * 3 + 0] = (unsigned char)(((value >> 11) & 31) * 255 / 31);
+            row[size_t(x) * 3 + 1] = (unsigned char)(((value >> 5) & 63) * 255 / 63);
+            row[size_t(x) * 3 + 2] = (unsigned char)((value & 31) * 255 / 31);
+        }
+        fwrite(row.data(), 1, row.size(), file);
+    }
+    fclose(file);
+    printf("wrote %s\n", path);
+}
+
+bool shot_due(const char *list, int frame)
+{
+    if (list == nullptr) return false;
+    const char *cursor = list;
+    while (cursor != nullptr && *cursor != '\0') {
+        if (atoi(cursor) == frame) return true;
+        cursor = strchr(cursor, ',');
+        if (cursor != nullptr) ++cursor;
+    }
+    return false;
+}
+
+}  // namespace
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s pack.bin [options]\n", argv[0]);
+        return 1;
+    }
+    size_t pack_size = 0;
+    uint8_t *pack = read_file(argv[1], &pack_size);
+    if (pack == nullptr) return 1;
+
+    int frames = 600;
+    const char *prefix = "/tmp/dm_shot";
+    const char *shot_list = nullptr;
+    bool title = false;
+    bool autoplay = getenv("DM_AUTOPLAY") != nullptr;
+    std::vector<Tap> taps;
+    std::vector<Drag> drags;
+
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            frames = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--shots") == 0 && i + 1 < argc) {
+            shot_list = argv[++i];
+        } else if (strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) {
+            prefix = argv[++i];
+        } else if (strcmp(argv[i], "--title") == 0) {
+            title = true;
+        } else if (strcmp(argv[i], "--autoplay") == 0) {
+            autoplay = true;
+        } else if (strcmp(argv[i], "--tap") == 0 && i + 1 < argc) {
+            Tap tap{};
+            sscanf(argv[++i], "%d,%f,%f", &tap.frame, &tap.x, &tap.y);
+            taps.push_back(tap);
+        } else if (strcmp(argv[i], "--drag") == 0 && i + 1 < argc) {
+            Drag drag{};
+            sscanf(argv[++i], "%d,%f,%f,%d,%f,%f", &drag.f0, &drag.x0, &drag.y0,
+                   &drag.f1, &drag.x1, &drag.y1);
+            drags.push_back(drag);
+        } else if (strcmp(argv[i], "--hold") == 0 && i + 1 < argc) {
+            Drag drag{};
+            sscanf(argv[++i], "%d,%f,%f", &drag.f0, &drag.x0, &drag.y0);
+            drag.f1 = 1 << 30;
+            drag.x1 = drag.x0;
+            drag.y1 = drag.y0;
+            drag.release = false;
+            drags.push_back(drag);
+        } else {
+            fprintf(stderr, "unknown option %s\n", argv[i]);
+            return 1;
+        }
+    }
+
+    if (!dm::game_init(pack, pack_size)) {
+        fprintf(stderr, "game_init failed\n");
+        return 1;
+    }
+    uint16_t *fb = static_cast<uint16_t *>(
+        malloc(size_t(dm::kScreenW) * dm::kScreenH * 2));
+    if (fb == nullptr) return 1;
+
+    if (!title) {
+        dm::game_start_stage();
+    }
+    if (autoplay) dm::game_set_autoplay(true);
+
+    for (int frame = 0; frame <= frames; ++frame) {
+        if (shot_due(shot_list, frame)) {
+            dm::game_render(fb);
+            char path[512];
+            snprintf(path, sizeof(path), "%s_%04d.ppm", prefix, frame);
+            write_ppm(path, fb);
+        }
+
+        dm::Input input{};
+        for (const Tap &tap : taps) {
+            if (tap.frame == frame) {
+                input.pressed = true;
+                input.touch_down = true;
+                input.x = tap.x;
+                input.y = tap.y;
+            }
+        }
+        for (const Drag &drag : drags) {
+            if (frame == drag.f0) {
+                input.pressed = true;
+                input.touch_down = true;
+                input.x = drag.x0;
+                input.y = drag.y0;
+            } else if (frame > drag.f0 && frame <= drag.f1) {
+                const float t = drag.f1 <= drag.f0
+                                    ? 1.0f
+                                    : float(frame - drag.f0) / float(drag.f1 - drag.f0);
+                input.touch_down = true;
+                input.x = drag.x0 + (drag.x1 - drag.x0) * t;
+                input.y = drag.y0 + (drag.y1 - drag.y0) * t;
+                if (frame == drag.f1 && drag.release) {
+                    input.released = true;
+                    input.touch_down = false;
+                }
+            }
+        }
+        dm::game_update(input);
+        if (frame % 60 == 0) {
+            char summary[320];
+            dm::game_debug_summary(summary, sizeof(summary));
+            printf("frame=%d %s\n", frame, summary);
+        }
+        if (dm::game_exit_requested()) {
+            printf("quit at frame %d\n", frame);
+            break;
+        }
+    }
+
+    dm::game_render(fb);
+    char path[512];
+    snprintf(path, sizeof(path), "%s_final.ppm", prefix);
+    write_ppm(path, fb);
+    free(fb);
+    free(pack);
+    printf("done\n");
+    return 0;
+}

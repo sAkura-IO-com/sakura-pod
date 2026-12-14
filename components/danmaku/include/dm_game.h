@@ -1,0 +1,187 @@
+/**
+ * @file dm_game.h
+ * @brief Core data model of the new SakuraPod danmaku engine.
+ */
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dm_gfx.h"
+
+namespace dm {
+
+constexpr int kMaxBullets = 1400;
+constexpr int kMaxEnemies = 48;
+constexpr int kMaxShots = 96;
+constexpr int kMaxItems = 96;
+constexpr int kMaxParticles = 192;
+
+enum BulletFlags : uint8_t {
+    BF_GRAZE = 1,
+    BF_GRAZED = 2,
+    BF_ADD = 4,
+};
+
+struct Bullet {
+    float x, y;
+    float vx, vy;
+    float speed;
+    float angle;    // degrees
+    float curve;    // degrees per frame
+    float accel;    // px per frame^2 along the current angle
+    const Sprite *spr;
+    uint8_t r;      // collision radius
+    uint8_t flags;
+    uint8_t life;   // 0 = infinite
+    uint8_t alive;
+};
+
+struct Enemy {
+    float x, y, vx, vy;
+    float base_x;
+    float amp, freq, wave_phase;
+    int hp, maxhp;
+    int t;
+    int fire_timer;
+    float stop_y;
+    const Sprite *frames;
+    int frame_count;
+    int frame_timer;
+    int pattern;
+    int8_t state;   // 0 entering, 1 active, 2 leaving
+    uint8_t flash;
+    uint8_t boss;
+    uint8_t phase;
+    int phase_timer;
+    int score;
+    uint8_t hit_r;
+    uint8_t alive;
+};
+
+struct Shot {
+    float x, y, vy;
+    int dmg;
+};
+
+struct Item {
+    float x, y, vx, vy;
+    const Sprite *spr;
+    uint8_t kind;   // 0 point, 1 power, 2 big power
+    uint8_t alive;
+    uint16_t t;
+};
+
+struct Particle {
+    float x, y, vx, vy;
+    int life, max_life;
+    uint16_t color;
+    uint8_t size;
+    uint8_t add;
+};
+
+struct Player {
+    float x, y;
+    int invuln;
+    int lives, bombs, power, graze;
+    int shot_timer;
+    int anim_timer;
+    int death_timer;
+    bool focus;
+};
+
+enum class Mode : uint8_t { Title, Playing, Paused, GameOver, Clear };
+
+enum SfxId : int {
+    SFX_SHOT = 0,
+    SFX_HIT,
+    SFX_ENEMY_DEATH,
+    SFX_ITEM,
+    SFX_PLAYER_DEATH,
+    SFX_BOMB,
+    SFX_GRAZE,
+    SFX_SPELL,
+    SFX_POWER,
+    SFX_COUNT,
+};
+
+struct Input {
+    bool touch_down = false;
+    bool pressed = false;
+    bool released = false;
+    float x = 0;
+    float y = 0;
+    bool pause_pressed = false;
+};
+
+struct Assets {
+    Sprite b8[8], b16[8], br[8], bo[8], bg[8], bk[6];
+    Sprite pl[4];
+    Sprite fairy_blue[8], fairy_red[8], fairy_yel[8];
+    Sprite boss[9];
+    Sprite item_point, item_power, item_big;
+    Sprite eff_magic, eff_ring[4];
+    Sprite logo, bg_screen;
+    Sprite hud_top, hud_bottom;
+    Font font;
+    uint16_t *bg_ram = nullptr;
+    bool valid = false;
+};
+
+struct Game {
+    Mode mode = Mode::Title;
+    Assets assets;
+
+    Player player;
+    Bullet bullets[kMaxBullets];
+    int bullet_count = 0;
+    Enemy enemies[kMaxEnemies];
+    Shot shots[kMaxShots];
+    int shot_count = 0;
+    Item items[kMaxItems];
+    Particle particles[kMaxParticles];
+
+    uint32_t score = 0;
+    uint32_t high_score = 0;
+    int frame = 0;
+    int stage_phase = 0;
+    int phase_frame = 0;
+    int banner_timer = 0;
+    int spell_timer = 0;
+    int flash_timer = 0;
+    const char *banner_top = nullptr;
+    const char *banner_bottom = nullptr;
+    const char *spell_name = nullptr;
+
+    int boss_alive = 0;
+    int midboss_alive = 0;
+
+    bool exit_requested = false;
+    bool autoplay = false;
+    bool demo = false;
+    int autoplay_t = 0;
+
+    float touch_x = 0, touch_y = 0;
+    bool dragging = false;
+
+    // Monotonic per-effect counters, polled by the session audio mixer.
+    volatile uint32_t sfx_seq[SFX_COUNT] = {};
+
+    int title_frame = 0;
+    int gameover_frame = 0;
+    int clear_frame = 0;
+    int fps_display = 0;
+};
+
+bool game_init(const uint8_t *pack, size_t pack_size);
+Game &game();
+void game_set_high_score(uint32_t value);
+void game_reset_to_title();
+void game_start_stage();
+void game_update(const Input &input);
+void game_render(uint16_t *framebuffer);
+void game_set_autoplay(bool on);
+const char *game_debug_summary(char *buffer, size_t size);
+bool game_exit_requested();
+
+}  // namespace dm

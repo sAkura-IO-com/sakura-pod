@@ -16,7 +16,7 @@
 #include "core/ui/ui_toast.h"
 #include "core/ui/ui_widget.h"
 #include "core/utils/task_psram.h"
-#include "th08_port.h"
+#include "danmaku.h"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -31,7 +31,7 @@ static lv_obj_t *s_start_btn;
 static void refresh_status(void)
 {
     char reason[160] = {0};
-    const bool ready = th08_data_available(reason, sizeof(reason));
+    const bool ready = danmaku_data_available(reason, sizeof(reason));
     if (s_status != NULL) {
         lv_label_set_text(s_status, ready ? "数据就绪，点击开始" : reason);
         lv_obj_set_style_text_color(
@@ -49,12 +49,12 @@ static void refresh_status(void)
 static void session_task(void *arg)
 {
     (void)arg;
-    const bool ok = th08_session_run();
+    const bool ok = danmaku_session_run();
     if (lvgl_port_lock(1000)) {
         if (ok) {
             ui_toast_show("TH08 已退出");
         } else {
-            const char *error = th08_last_error();
+            const char *error = danmaku_last_error();
             ui_toast_show(error != NULL && error[0] ? error : "TH08 启动失败");
         }
         refresh_status();
@@ -72,13 +72,13 @@ static void start_cb(lv_event_t *e)
         return;
     }
     char reason[160] = {0};
-    if (!th08_data_available(reason, sizeof(reason))) {
+    if (!danmaku_data_available(reason, sizeof(reason))) {
         atomic_store(&s_running, false);
         ui_toast_show(reason);
         return;
     }
-    if (task_create_psram_stack(session_task, "th08_game", 512 * 1024, NULL, 5,
-                                NULL, 1) != pdPASS) {
+    if (task_create_psram_stack(session_task, "th08_game", 512 * 1024, NULL, 6,
+                                NULL, 0) != pdPASS) {
         atomic_store(&s_running, false);
         ui_toast_show("内存不足，无法启动 TH08");
         return;
@@ -108,7 +108,7 @@ static void th08_build(ui_page_t *page, void *arg)
     lv_obj_t *title = ui_label(box, "東方永夜抄", ui_font_title(),
                                UI_COLOR_TEXT);
     lv_obj_set_style_pad_top(title, 24, 0);
-    ui_label(box, "TH08 · C++ / ESP32 移植", ui_font_caption(),
+    ui_label(box, "TH08 · 全新弹幕引擎 30-60FPS", ui_font_caption(),
              UI_COLOR_TEXT_2);
 
     lv_obj_t *cover = ui_icon_circle(box, LV_SYMBOL_PLAY, 150, 0xEF4444,
@@ -125,9 +125,9 @@ static void th08_build(ui_page_t *page, void *arg)
 
     lv_obj_t *hint = ui_label_wrap(
         box,
-        "触控：拖动移动，双击 Bomb，双指低速。\n"
-        "上键暂停，下键 Bomb，上键长按退出。\n"
-        "游戏数据放在 /sdcard/th08/ 或 SD 根目录。",
+        "触控：任意位置拖动移动，自动射击。\n"
+        "右下 SLOW 切换低速，左下 BOMB 放炸弹，右上角暂停。\n"
+        "资源包放在 /sdcard/th08/game_pack.bin。",
         ui_font_caption(), UI_COLOR_TEXT_3,
         UI_SCREEN_W - 2 * UI_PAGE_PAD_X - 32);
     lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);

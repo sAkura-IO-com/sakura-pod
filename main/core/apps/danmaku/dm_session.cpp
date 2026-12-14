@@ -1,0 +1,446 @@
+/**
+ * @file dm_session.cpp
+ * @brief Display/touch/scheduling glue for the new danmaku engine.
+ *
+ * The engine itself lives in components/danmaku and knows nothing about
+ * LVGL or the panel. This file takes over the panel, feeds 60 Hz ticks and
+ * presents the double-buffered RGB565 framebuffer.
+ */
+#include "danmaku.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "dm_audio.h"
+#include "dm_game.h"
+
+#include "esp_heap_caps.h"
+#include "esp_private/esp_clk.h"
+#include "esp_lcd_touch.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "lvgl.h"
+
+#include "core/api/pod_audio.h"
+#include "core/api/pod_config.h"
+#include "core/hardware/display.h"
+#include "core/hardware/touch.h"
+#include "core/ui/apps/app_music.h"
+#include "core/ui/lvgl_port.h"
+#include "core/ui/ui.h"
+#include "core/utils/power_service.h"
+
+namespace {
+
+constexpr const char *TAG = "danmaku";
+constexpr int kWidth = dm::kScreenW;
+constexpr int kHeight = dm::kScreenH;
+constexpr size_t kFrameBytes = size_t(kWidth) * kHeight * 2;
+constexpr int64_t kTickUs = 16666;
+constexpr const char *kSdPackPath = "/sdcard/th08/game_pack.bin";
+constexpr const char *kHighScoreKey = "dm_hi";
+
+std::atomic_bool s_active{false};
+std::atomic_bool s_stop{false};
+char s_error[192] = {};
+
+void set_error(const char *text)
+{
+    std::snprintf(s_error, sizeof(s_error), "%s", text != nullptr ? text : "");
+    ESP_LOGE(TAG, "%s", s_error);
+}
+
+struct PackView {
+    const uint8_t *data = nullptr;
+    size_t size = 0;
+    void *owned = nullptr;
+};
+
+bool load_pack(PackView &out)
+{
+    FILE *file = std::fopen(kSdPackPath, "rb");
+    if (file != nullptr) {
+        std::fseek(file, 0, SEEK_END);
+        const long length = std::ftell(file);
+        std::fseek(file, 0, SEEK_SET);
+        if (length > 4096 && length < 8 * 1024 * 1024) {
+            void *buffer = heap_caps_malloc(size_t(length), MALLOC_CAP_SPIRAM);
+            if (buffer != nullptr) {
+                const size_t read = std::fread(buffer, 1, size_t(length), file);
+                std::fclose(file);
+                if (read == size_t(length)) {
+                    out.data = static_cast<const uint8_t *>(buffer);
+                    out.size = read;
+                    out.owned = buffer;
+                    ESP_LOGI(TAG, "pack from SD (%u bytes)", unsigned(read));
+                    return true;
+                }
+                heap_caps_free(buffer);
+            } else {
+                std::fclose(file);
+            }
+        } else {
+            std::fclose(file);
+        }
+    }
+    size_t embedded_size = 0;
+    const unsigned char *embedded = danmaku_embedded_pack(&embedded_size);
+    if (embedded != nullptr && embedded_size > 4096) {
+        out.data = embedded;
+        out.size = embedded_size;
+        out.owned = nullptr;
+        ESP_LOGI(TAG, "pack from flash (%u bytes)", unsigned(embedded_size));
+        return true;
+    }
+    set_error("缺少游戏资源包：请把 game_pack.bin 放到 /sdcard/th08/");
+    return false;
+}
+
+struct TouchSample {
+    bool down = false;
+    float x = 0;
+    float y = 0;
+};
+
+void poll_touch(esp_lcd_touch_handle_t handle, TouchSample &out)
+{
+    if (handle == nullptr) {
+        out.down = false;
+        return;
+    }
+    esp_lcd_touch_read_data(handle);
+    esp_lcd_touch_point_data_t point = {};
+    uint8_t count = 0;
+    if (esp_lcd_touch_get_data(handle, &point, &count, 1) == ESP_OK &&
+        count > 0) {
+        out.down = true;
+        out.x = float(point.x);
+        out.y = float(point.y);
+    } else {
+        out.down = false;
+    }
+}
+
+void dump_thumbnail(const uint16_t *frame, int tag)
+{
+    constexpr int tw = 92;
+    constexpr int th = 69;
+    std::printf("DM_THUMB tag=%d %dx%d rgb565be\n", tag, tw, th);
+    for (int y = 0; y < th; ++y) {
+        std::printf("DM_ROW %02d ", y);
+        const uint16_t *row = frame + size_t(y * 5 + 2) * kWidth;
+        for (int x = 0; x < tw; ++x) {
+            std::printf("%04x", unsigned(row[x * 5 + 2]));
+        }
+        std::printf("\n");
+    }
+    std::printf("DM_THUMB_END\n");
+}
+
+}  // namespace
+
+extern "C" bool danmaku_data_available(char *reason, unsigned reason_size)
+{
+    if (reason != nullptr && reason_size > 0) reason[0] = '\0';
+    FILE *file = std::fopen(kSdPackPath, "rb");
+    if (file != nullptr) {
+        std::fclose(file);
+        if (reason != nullptr && reason_size > 0) {
+            std::snprintf(reason, reason_size, "资源包就绪：SD");
+        }
+        return true;
+    }
+    size_t size = 0;
+    if (danmaku_embedded_pack(&size) != nullptr && size > 4096) {
+        if (reason != nullptr && reason_size > 0) {
+            std::snprintf(reason, reason_size, "资源包就绪：内置");
+        }
+        return true;
+    }
+    if (reason != nullptr && reason_size > 0) {
+        std::snprintf(reason, reason_size,
+                      "缺少游戏资源包\n请把 game_pack.bin 放到 /sdcard/th08/");
+    }
+    return false;
+}
+
+extern "C" const char *danmaku_last_error(void) { return s_error; }
+
+extern "C" bool danmaku_session_is_active(void)
+{
+    return s_active.load(std::memory_order_acquire);
+}
+
+extern "C" void danmaku_session_request_stop(void)
+{
+    s_stop.store(true, std::memory_order_release);
+}
+
+extern "C" bool danmaku_session_run(void)
+{
+    if (s_active.exchange(true, std::memory_order_acq_rel)) return false;
+    s_stop.store(false, std::memory_order_release);
+    s_error[0] = '\0';
+
+    PackView pack;
+    if (!load_pack(pack)) {
+        s_active.store(false, std::memory_order_release);
+        return false;
+    }
+
+    pod_audio_pause();
+    power_service_set_hold_awake(true);
+    lvgl_port_suspend();
+    if (!lvgl_port_is_suspended()) {
+        set_error("LVGL 挂起失败");
+        if (pack.owned != nullptr) heap_caps_free(pack.owned);
+        power_service_set_hold_awake(false);
+        s_active.store(false, std::memory_order_release);
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(30));
+
+    music_release_covers();
+
+    uint16_t *frames[2] = {};
+    for (auto *&frame : frames) {
+        frame = static_cast<uint16_t *>(heap_caps_aligned_alloc(
+            64, kFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (frame == nullptr) {
+            set_error("帧缓冲分配失败（PSRAM 不足）");
+            break;
+        }
+        std::memset(frame, 0, kFrameBytes);
+    }
+
+    bool ok = false;
+    bool pending = false;
+    int front = 0;
+    TouchSample touch;
+    bool prev_down = false;
+    esp_lcd_touch_handle_t touch_handle = touch_get_handle();
+    const char *pack_memory = pack.owned != nullptr ? "sd" : "flash";
+
+    if (frames[0] != nullptr && frames[1] != nullptr &&
+        dm::game_init(pack.data, pack.size)) {
+        const int32_t saved_high = pod_config_get_int(kHighScoreKey, 0);
+        if (saved_high > 0) {
+            dm::game_set_high_score(uint32_t(saved_high));
+        }
+#if CONFIG_TH08_AUTOSTART
+        dm::game_set_autoplay(true);
+#endif
+#if CONFIG_TH08_AUTOSTART
+        // One-off micro benchmark to attribute frame time on this board.
+        {
+            const int64_t b0 = esp_timer_get_time();
+            for (int i = 0; i < 5; ++i) {
+                std::memset(frames[0], 0, kFrameBytes);
+            }
+            const int64_t b1 = esp_timer_get_time();
+            for (int i = 0; i < 5; ++i) {
+                std::memcpy(frames[0], frames[1], kFrameBytes);
+            }
+            const int64_t b2 = esp_timer_get_time();
+            dm::gfx_bind(frames[0]);
+            for (int i = 0; i < 5; ++i) {
+                dm::gfx_blit(dm::game().assets.bg_screen, 0, 0);
+            }
+            const int64_t b3 = esp_timer_get_time();
+            for (int i = 0; i < 600; ++i) {
+                dm::gfx_blit(dm::game().assets.b16[i & 7],
+                             (i * 37) % 440, (i * 59) % 440);
+            }
+            const int64_t b4 = esp_timer_get_time();
+            for (int i = 0; i < 10; ++i) {
+                dm::gfx_fill_blend(0, 0, kWidth, kHeight,
+                                   dm::rgb(0, 0, 0), 160);
+            }
+            const int64_t b5 = esp_timer_get_time();
+            ESP_LOGI(TAG,
+                     "bench: cpu=%dMHz memset5=%lldus memcpy5=%lldus bg5=%lldus "
+                     "bullet600=%lldus blend10=%lldus",
+                     int(esp_clk_cpu_freq() / 1000000),
+                     (long long)(b1 - b0), (long long)(b2 - b1),
+                     (long long)(b3 - b2), (long long)(b4 - b3),
+                     (long long)(b5 - b4));
+        }
+        const bool audio_ok = dm_audio::start(pack.data, pack.size);
+#endif
+        display_draw_frame_raw(frames[0], 0, 0, kWidth, kHeight);
+        ESP_LOGI(TAG,
+                 "start: %dx%d pack=%s psram=%u internal=%u",
+                 kWidth, kHeight, pack_memory,
+                 unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                 unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+
+        int64_t next_logic = esp_timer_get_time();
+        int64_t next_render = next_logic;
+        int64_t fps_window = next_logic;
+        int frames_since = 0;
+        int fps = 0;
+        int64_t render_us_sum = 0;
+        int64_t wait_us_sum = 0;
+        int stat_frames = 0;
+        uint32_t total_steps = 0;
+        int dump_serial = 0;
+        const int64_t loop_start = next_logic;
+        uint32_t sfx_seen[dm::SFX_COUNT] = {};
+
+        while (!s_stop.load(std::memory_order_acquire)) {
+            const int64_t now = esp_timer_get_time();
+            poll_touch(touch_handle, touch);
+
+            dm::Input input;
+            input.touch_down = touch.down;
+            input.pressed = touch.down && !prev_down;
+            input.released = !touch.down && prev_down;
+            input.x = touch.x;
+            input.y = touch.y;
+            input.pause_pressed = false;
+#if CONFIG_TH08_AUTOSTART
+            if (input.pressed || input.released) {
+                ESP_LOGI(TAG, "touch %s %d,%d", input.pressed ? "down" : "up",
+                         int(input.x), int(input.y));
+            }
+#endif
+            prev_down = touch.down;
+
+            int steps = 0;
+            while (now >= next_logic && steps < 3) {
+                dm::game_update(input);
+                input.pressed = false;
+                input.released = false;
+                input.touch_down = false;
+                next_logic += kTickUs;
+                steps++;
+            }
+            total_steps += uint32_t(steps);
+            if (now - next_logic > 120000) next_logic = now;
+
+            for (int i = 0; i < dm::SFX_COUNT; ++i) {
+                const uint32_t seq = dm::game().sfx_seq[i];
+                if (seq != sfx_seen[i]) {
+                    sfx_seen[i] = seq;
+                    dm_audio::trigger(i);
+                }
+            }
+            dm_audio::set_music(dm::game().mode != dm::Mode::Paused);
+
+            uint16_t *back = frames[front ^ 1];
+            const int64_t render_start = esp_timer_get_time();
+            dm::game_render(back);
+            const int64_t render_done = esp_timer_get_time();
+
+            const int64_t wait_start = esp_timer_get_time();
+            if (pending) {
+                display_wait_frame_raw();
+                pending = false;
+            }
+            const int64_t wait_done = esp_timer_get_time();
+
+#if CONFIG_TH08_AUTOSTART
+            // One visual snapshot per stage third, useful for automation.
+            const int frame_no = dm::game().frame;
+            if (dump_serial < 3 &&
+                ((dump_serial == 0 && frame_no == 200) ||
+                 (dump_serial == 1 && frame_no == 1400) ||
+                 (dump_serial == 2 && frame_no == 2600))) {
+                dump_thumbnail(back, dump_serial);
+                dump_serial++;
+            }
+#endif
+            const esp_err_t err =
+                display_draw_frame_raw_async(back, 0, 0, kWidth, kHeight);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "draw failed: %s", esp_err_to_name(err));
+            }
+            pending = true;
+            front ^= 1;
+
+            render_us_sum += render_done - render_start;
+            wait_us_sum += wait_done - wait_start;
+            stat_frames++;
+            frames_since++;
+
+            if (dm::game_exit_requested()) {
+                ESP_LOGI(TAG, "quit requested");
+                break;
+            }
+
+            const int64_t after = esp_timer_get_time();
+            if (after - fps_window >= 1000000) {
+                fps = frames_since;
+                frames_since = 0;
+                fps_window = after;
+                dm::game().fps_display = fps;
+                char summary[192];
+                dm::game_debug_summary(summary, sizeof(summary));
+                ESP_LOGI(TAG,
+                         "fps=%d render=%lldus wait=%lldus steps=%u %s",
+                         fps,
+                         static_cast<long long>(render_us_sum / (stat_frames ? stat_frames : 1)),
+                         static_cast<long long>(wait_us_sum / (stat_frames ? stat_frames : 1)),
+                         unsigned(total_steps), summary);
+                render_us_sum = 0;
+                wait_us_sum = 0;
+                stat_frames = 0;
+                total_steps = 0;
+            }
+
+            next_render += kTickUs;
+            const int64_t sleep_us = next_render - esp_timer_get_time();
+            if (sleep_us > 1200) {
+                vTaskDelay(pdMS_TO_TICKS(int(sleep_us / 1000)));
+            }
+            if (esp_timer_get_time() - next_render > 60000) {
+                next_render = esp_timer_get_time();
+            }
+            if (esp_timer_get_time() - loop_start < 0) break;
+        }
+
+        if (pending) {
+            display_wait_frame_raw();
+        }
+        if (dm::game().high_score > uint32_t(saved_high)) {
+            pod_config_set_int(kHighScoreKey, int32_t(dm::game().high_score));
+        }
+        dm_audio::stop();
+        (void)audio_ok;
+        ESP_LOGI(TAG, "session end: frames=%d high=%u",
+                 dm::game().frame, unsigned(dm::game().high_score));
+        ok = true;
+    } else if (frames[0] == nullptr || frames[1] == nullptr) {
+        set_error("PSRAM 不足，无法创建 460x460 双缓冲");
+    } else {
+        set_error("资源包解析失败");
+    }
+
+    if (pending) display_wait_frame_raw();
+    for (auto *&frame : frames) {
+        if (frame != nullptr) {
+            heap_caps_free(frame);
+            frame = nullptr;
+        }
+    }
+    if (pack.owned != nullptr) heap_caps_free(pack.owned);
+    display_release_raw_cb();
+
+    if (lvgl_port_lock(1000)) {
+        lv_obj_invalidate(lv_screen_active());
+        lvgl_port_unlock();
+    }
+    lvgl_port_resume();
+    if (lvgl_port_lock(1000)) {
+        lv_refr_now(nullptr);
+        lvgl_port_unlock();
+    }
+    power_service_set_hold_awake(false);
+    music_background_resume();
+    s_active.store(false, std::memory_order_release);
+    return ok;
+}

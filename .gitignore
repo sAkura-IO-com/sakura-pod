@@ -85,3 +85,10 @@ logs/
 assets/fonts/src/
 .codeartsdoer/
 .resultverify/
+
+# Game data / local generated assets
+/th08.dat
+/thbgm.dat
+components/danmaku/assets/game_pack.bin
+tools/sim/dm_sim
+tools/sim/dm_sim_asan

@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Build the compact sprite/font pack used by the new SakuraPod danmaku engine.
+
+Reads the user's own `th08.dat` (PBGZ) and emits a flat binary pack:
+
+    magic  "DMPK"
+    u16    version (1)
+    u16    entry_count
+    u32    pack_size
+    u32    font_offset        (offset of the bitmap font block, 0 = none)
+    u32    reserved
+    entry_count * PackEntry (32 bytes)
+    ...                pixel / mask blobs, 4-byte aligned
+    ...                font block
+
+PackEntry:
+    char name[16]
+    u16  width, height
+    u32  pixel_offset     (RGB565, big endian, w*h*2 bytes)
+    u32  mask_offset      (1 byte per pixel, 0 = fully opaque)
+    u8   flags
+    u8   pad[3]
+
+The font block:
+    u16 glyph_count
+    u16 glyph_w, glyph_h, first_char
+    then glyph_count * (glyph_w * glyph_h) mask bytes.
+
+Usage:
+    python tools/th08_game_pack.py th08.dat --out components/danmaku/assets/game_pack.bin
+"""
+from __future__ import annotations
+
+import argparse
+import struct
+import sys
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from th08_light_assets import Archive, FORMATS  # noqa: E402
+
+MAGIC = b"DMPK"
+VERSION = 1
+ALIGN = 4
+
+# Sound effects embedded as 44.1 kHz stereo s16le PCM. Names are the runtime
+# identifiers used by the engine.
+SFX = {
+    "sfx_shot": "se_tan00.wav",
+    "sfx_hit": "se_damage00.wav",
+    "sfx_enemy_death": "se_enep00.wav",
+    "sfx_item": "se_item00.wav",
+    "sfx_pdeath": "se_pldead00.wav",
+    "sfx_bomb": "se_kira00.wav",
+    "sfx_graze": "se_graze.wav",
+    "sfx_spell": "se_timeout.wav",
+    "sfx_power": "se_powerup.wav",
+}
+
+
+# ---------------------------------------------------------------------------
+# ANM decoding
+# ---------------------------------------------------------------------------
+
+def decode_anm_pixels(entry: bytes) -> Image.Image | None:
+    """Decode the embedded THTX texture of one ANM entry into an RGBA image."""
+    if not entry[52]:
+        return None
+    offset = struct.unpack_from("<I", entry, 48)[0]
+    span = len(entry)
+    if offset + 16 > span or entry[offset:offset + 4] != b"THTX":
+        return None
+    source_format = struct.unpack_from("<H", entry, offset + 6)[0]
+    width, height = struct.unpack_from("<HH", entry, offset + 8)
+    pixel_size = struct.unpack_from("<I", entry, offset + 12)[0]
+    if source_format not in FORMATS or offset + 16 + pixel_size > span:
+        return None
+    bpp, rm, gm, bm, am, rs, gs, bs, ash = FORMATS[source_format]
+    if width * height * bpp > pixel_size:
+        return None
+    raw = entry[offset + 16:offset + 16 + width * height * bpp]
+    image = Image.new("RGBA", (width, height))
+    pixels = image.load()
+    for y in range(height):
+        row = y * width
+        for x in range(width):
+            o = (row + x) * bpp
+            value = int.from_bytes(raw[o:o + bpp], "little")
+            r = ((value >> rs) & rm) * 255 // rm
+            g = ((value >> gs) & gm) * 255 // gm
+            b = ((value >> bs) & bm) * 255 // bm
+            a = ((value >> ash) & am) * 255 // am if am else 255
+            pixels[x, y] = (r, g, b, a)
+    return image
+
+
+def anm_entries(data: bytes):
+    """Yield (entry_bytes, sprite_rects) for every texture entry of an ANM."""
+    base = 0
+    while base < len(data):
+        sprite_count, _script_count, next_offset = struct.unpack_from("<III", data, base)
+        span = next_offset or len(data) - base
+        entry = data[base:base + span]
+        rects = []
+        for i in range(sprite_count):
+            offset = struct.unpack_from("<I", entry, 64 + i * 4)[0]
+            if offset + 20 > len(entry):
+                break
+            _sid, x, y, w, h = struct.unpack_from("<Iffff", entry, offset)
+            rects.append((int(round(x)), int(round(y)), int(round(w)), int(round(h))))
+        yield entry, rects
+        if not next_offset:
+            break
+        base += next_offset
+
+
+class Anm:
+    def __init__(self, archive: Archive, name: str):
+        self.name = name
+        data = archive.read(name)
+        entry, rects = next(anm_entries(data))
+        self.image = decode_anm_pixels(entry)
+        if self.image is None:
+            raise ValueError(f"{name}: no embedded texture")
+        self.rects = rects
+
+    def sprite(self, index: int) -> Image.Image:
+        x, y, w, h = self.rects[index]
+        return self.image.crop((x, y, x + w, y + h))
+
+
+# ---------------------------------------------------------------------------
+# Pack writer
+# ---------------------------------------------------------------------------
+
+class Pack:
+    def __init__(self) -> None:
+        self.entries: list[tuple[str, int, int, bytes, bytes | None]] = []
+
+    def add(self, name: str, image: Image.Image, *, threshold: int = 80,
+            swap: bool = True) -> None:
+        image = image.convert("RGBA")
+        w, h = image.size
+        if not w or not h:
+            return
+        src = image.load()
+        color = bytearray(w * h * 2)
+        mask = bytearray(w * h) if image.getchannel("A").getextrema()[0] < 255 else None
+        any_transparent = False
+        for y in range(h):
+            for x in range(w):
+                r, g, b, a = src[x, y]
+                value = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+                if swap:
+                    value = ((value & 0xFF) << 8) | (value >> 8)
+                struct.pack_into("<H", color, (y * w + x) * 2, value)
+                if mask is not None:
+                    if a >= threshold:
+                        mask[y * w + x] = 1
+                    else:
+                        any_transparent = True
+        if mask is not None and not any_transparent:
+            mask = None
+        self.entries.append((name, w, h, bytes(color), bytes(mask) if mask else None))
+
+    def add_blob(self, name: str, data: bytes) -> None:
+        # Blob entries reuse the sprite table: w == 0xFFFF marks raw bytes,
+        # pixel_offset points at the payload and mask_offset stores its size.
+        aligned = bytearray(data)
+        while len(aligned) % ALIGN:
+            aligned += b"\0"
+        self.entries.append((name, 0xFFFF, 0,
+                             bytes(aligned),
+                             struct.pack("<I", len(data))))
+
+    def build(self) -> bytes:
+        header_size = 24
+        entry_size = 32
+        offset = header_size + entry_size * len(self.entries)
+        blobs = bytearray()
+        table = bytearray()
+        for name, w, h, color, mask in self.entries:
+            is_blob = w == 0xFFFF
+            if offset % ALIGN:
+                pad = ALIGN - offset % ALIGN
+                blobs += b"\0" * pad
+                offset += pad
+            pixel_offset = offset
+            blobs += color
+            offset += len(color)
+            mask_offset = 0
+            if is_blob:
+                mask_offset = struct.unpack("<I", mask)[0]
+                table += struct.pack("<16sHHII", name.encode("ascii")[:15], w, h,
+                                     pixel_offset, mask_offset)
+                table += b"\0\0\0\0"
+                continue
+            if mask is not None:
+                if offset % ALIGN:
+                    pad = ALIGN - offset % ALIGN
+                    blobs += b"\0" * pad
+                    offset += pad
+                mask_offset = offset
+                blobs += mask
+                offset += len(mask)
+            raw_name = name.encode("ascii")[:15]
+            table += struct.pack("<16sHHII", raw_name, w, h, pixel_offset, mask_offset)
+            table += b"\0\0\0\0"
+        header = MAGIC + struct.pack("<HHIIII", VERSION, len(self.entries),
+                                     offset, 0, 0, 0)
+        assert len(header) == header_size
+        return header + bytes(table) + bytes(blobs)
+
+
+# ---------------------------------------------------------------------------
+# Font baking
+# ---------------------------------------------------------------------------
+
+def decode_wav(data: bytes) -> tuple[bytes, int, int]:
+    """Decode a RIFF PCM wav into (s16le bytes, channels, sample_rate)."""
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError("not a wav")
+    cursor = 12
+    fmt = None
+    pcm = None
+    while cursor + 8 <= len(data):
+        chunk_id = data[cursor:cursor + 4]
+        size = struct.unpack_from("<I", data, cursor + 4)[0]
+        body = data[cursor + 8:cursor + 8 + size]
+        if chunk_id == b"fmt ":
+            fmt = struct.unpack_from("<HHIIHH", body, 0)
+        elif chunk_id == b"data":
+            pcm = body
+        cursor += 8 + size + (size & 1)
+    if fmt is None or pcm is None or fmt[0] != 1:
+        raise ValueError("unsupported wav")
+    channels, rate = fmt[1], fmt[2]
+    return pcm, channels, rate
+
+
+def resample_sfx(data: bytes) -> bytes:
+    """Convert any PCM wav to 44100 Hz stereo s16le (linear interpolation)."""
+    pcm, channels, rate = decode_wav(data)
+    frames = len(pcm) // (2 * channels)
+    out = bytearray()
+    target_rate = 44100
+    total = int(frames * target_rate / rate)
+    for i in range(total):
+        src = i * rate / target_rate
+        index = int(src)
+        frac = src - index
+        nxt = min(index + 1, frames - 1)
+        for ch in range(2):
+            source_ch = 0 if channels == 1 else ch
+            a = struct.unpack_from("<h", pcm, (index * channels + source_ch) * 2)[0]
+            b = struct.unpack_from("<h", pcm, (nxt * channels + source_ch) * 2)[0]
+            value = int(a + (b - a) * frac)
+            out += struct.pack("<h", value)
+    return bytes(out)
+
+
+def parse_bgm_table(archive: Archive, path: str) -> bytes:
+    data = archive.read(path)
+    records = []
+    for i in range(len(data) // 52):
+        chunk = data[i * 52:(i + 1) * 52]
+        name = chunk[:16].split(b"\0")[0].decode("ascii", "replace")
+        if not name:
+            continue
+        start = struct.unpack_from("<I", chunk, 16)[0]
+        total = struct.unpack_from("<I", chunk, 28)[0]
+        rate = struct.unpack_from("<I", chunk, 36)[0]
+        bps = struct.unpack_from("<I", chunk, 40)[0]
+        records.append(struct.pack("<16sIIII", name.encode("ascii")[:15], start,
+                                   total, rate, bps))
+    return struct.pack("<I", len(records)) + b"".join(records)
+
+
+def bake_font(path: str, cell_w: int, cell_h: int, size: int) -> bytes:
+    """Bake printable ASCII into fixed 1bpp cells.
+
+    The whole set is drawn once on a baseline-aligned canvas and the cells are
+    cropped with a fixed vertical offset so descenders stay inside the cell.
+    """
+    font = ImageFont.truetype(path, size)
+    first, last = 32, 128
+    columns = last - first
+    canvas_w = columns * cell_w
+    canvas = Image.new("L", (canvas_w, cell_h + 8), 0)
+    draw = ImageDraw.Draw(canvas)
+    for i, code in enumerate(range(first, last)):
+        draw.text((i * cell_w, 0), chr(code), fill=255, font=font, anchor="lt")
+    crop_top = 0
+    glyphs = bytearray()
+    for i in range(columns):
+        cell = canvas.crop((i * cell_w, crop_top, (i + 1) * cell_w, crop_top + cell_h))
+        data = cell.tobytes()
+        glyphs += bytes(1 if v >= 96 else 0 for v in data)
+    header = struct.pack("<HHHB", last - first, cell_w, cell_h, first)
+    return header + bytes(glyphs)
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("--out", type=Path,
+                        default=Path("components/danmaku/assets/game_pack.bin"))
+    parser.add_argument("--font", default="/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+    args = parser.parse_args()
+
+    archive = Archive(args.archive)
+    pack = Pack()
+
+    etama = Anm(archive, "etama.anm")
+    player = Anm(archive, "player00.anm")
+    enemy = Anm(archive, "enemy.anm")
+    boss = Anm(archive, "stg1enm.anm")
+    front = Anm(archive, "front.anm")
+    stage_bg = Anm(archive, "stg1bg.anm")
+
+    # --- bullets -----------------------------------------------------------
+    # 8x8 small, 16x16 round, 14x16 rice, 16x16 orb, 32x32 large
+    for i in range(8):
+        pack.add(f"b8_{i}", etama.sprite(i))
+        pack.add(f"b16_{i}", etama.sprite(16 + i))
+        pack.add(f"br_{i}", etama.sprite(32 + i))
+        pack.add(f"bo_{i}", etama.sprite(48 + i))
+        pack.add(f"bg_{i}", etama.sprite(112 + i))
+    for i in range(6):
+        pack.add(f"bk_{i}", etama.sprite(146 + i))
+
+    # --- player ------------------------------------------------------------
+    for i, index in enumerate((3, 4, 5, 6)):
+        pack.add(f"pl{i}", player.sprite(index))
+
+    # --- fairies -----------------------------------------------------------
+    for base, palette in ((0, "fairy_blue"), (32, "fairy_red"), (60, "fairy_yel")):
+        for i in range(8):
+            pack.add(f"{palette}{i}", enemy.sprite(base + i))
+
+    # --- stage 1 boss ------------------------------------------------------
+    for i in range(9):
+        pack.add(f"boss{i}", boss.sprite(i))
+
+    # --- items / effects ---------------------------------------------------
+    for name, index in (("item_point", 117), ("item_power", 118),
+                        ("item_big", 119)):
+        image = enemy.sprite(index).resize((16, 16), Image.LANCZOS)
+        pack.add(name, image)
+    pack.add("eff_magic", enemy.sprite(68))
+    for i in range(4):
+        pack.add(f"eff_ring{i}", enemy.sprite(120 + i).resize((24, 24), Image.LANCZOS))
+
+    # --- title logo --------------------------------------------------------
+    logo = front.sprite(0)
+    logo = logo.resize((logo.width, logo.height), Image.LANCZOS)
+    pack.add("logo", logo)
+
+    # --- background --------------------------------------------------------
+    background = stage_bg.sprite(0).resize((460, 460), Image.LANCZOS)
+    # Darken so bullets and the player stay readable.
+    r, g, b, a = background.split()
+    r = r.point(lambda v: int(v * 0.62))
+    g = g.point(lambda v: int(v * 0.55))
+    b = b.point(lambda v: int(v * 0.72))
+    background = Image.merge("RGBA", (r, g, b, a))
+    pack.add("bg", background)
+
+    # --- sound effects -----------------------------------------------------
+    for runtime_name, archive_name in SFX.items():
+        if archive_name not in archive.entries:
+            print(f"sfx missing in archive: {archive_name}")
+            continue
+        try:
+            pack.add_blob(runtime_name, resample_sfx(archive.read(archive_name)))
+        except Exception as exc:  # noqa: BLE001 - keep the pack build usable
+            print(f"sfx skipped {archive_name}: {exc}")
+
+    # --- font --------------------------------------------------------------
+    font_block = bake_font(args.font, 8, 14, 12)
+    bgm_block = parse_bgm_table(archive, "thbgm.fmt")
+    pack_bytes = bytearray(pack.build())
+    # Append font block and patch its offset into the header.
+    while len(pack_bytes) % ALIGN:
+        pack_bytes += b"\0"
+    font_offset = len(pack_bytes)
+    pack_bytes += font_block
+    while len(pack_bytes) % ALIGN:
+        pack_bytes += b"\0"
+    bgm_offset = len(pack_bytes)
+    pack_bytes += bgm_block
+    struct.pack_into("<I", pack_bytes, 12, font_offset)
+    struct.pack_into("<I", pack_bytes, 16, bgm_offset)
+    struct.pack_into("<I", pack_bytes, 8, len(pack_bytes))
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_bytes(pack_bytes)
+    print(f"pack: {args.out} entries={len(pack.entries)} bytes={len(pack_bytes)} "
+          f"font={len(font_block)}")
+
+
+if __name__ == "__main__":
+    main()

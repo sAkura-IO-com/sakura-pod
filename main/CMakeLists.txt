@@ -101,9 +101,8 @@ idf_component_register(
         "core/ui/apps/app_novel_reader.c"
         "core/net/legado_client.c"
         "core/storage/novel_cache.c"
-        "core/apps/th08/esp_session.cpp"
-        "core/apps/th08/esp_display.cpp"
-        "core/apps/th08/esp_input.cpp"
+        "core/apps/danmaku/dm_session.cpp"
+        "core/apps/danmaku/dm_audio.cpp"
     INCLUDE_DIRS 
         "."
     REQUIRES 
@@ -143,7 +142,7 @@ idf_component_register(
         esp_http_client
         mbedtls
         cjson
-        th08
+        danmaku
 )
 
 # CUSTOM 分配器链接顺序修正（搬自上游）：链接顺序是 liblvgl → libmain → liblvgl，
@@ -221,10 +220,9 @@ foreach(_set ${_patch_sets})
 endforeach()
 
 set_source_files_properties(
-    "core/apps/th08/esp_session.cpp"
-    "core/apps/th08/esp_display.cpp"
-    "core/apps/th08/esp_input.cpp"
-    PROPERTIES COMPILE_OPTIONS "-std=c++17;-fno-exceptions;-fno-rtti;-Wno-error;-DTH_ESP32=1;-DTH_NATIVE_PLATFORM=1;-DTH_ENABLE_THCRAP=1")
+    "core/apps/danmaku/dm_session.cpp"
+    "core/apps/danmaku/dm_audio.cpp"
+    PROPERTIES COMPILE_OPTIONS "-std=c++17;-fno-exceptions;-fno-rtti;-Wno-error")
 
 set_source_files_properties(
     "core/audio/audio_mixer.c"
