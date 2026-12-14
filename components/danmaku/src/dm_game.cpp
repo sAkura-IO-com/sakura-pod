@@ -259,6 +259,30 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         a.hud_bottom.pix = bottom;
         a.hud_bottom.w = kScreenW;
         a.hud_bottom.h = bottom_rows;
+
+        // Dimmed copy for the title/settings screens: a full-screen blend
+        // costs ~22 ms per frame, a straight blit of this copy costs ~6 ms.
+        uint16_t *dim = static_cast<uint16_t *>(
+            heap_caps_malloc(bg_bytes, MALLOC_CAP_SPIRAM));
+        if (dim != nullptr) {
+            memcpy(dim, bg, bg_bytes);
+            gfx_bind(dim);
+            gfx_fill_blend(0, 0, kScreenW, kScreenH, C_BLACK, 150);
+            a.bg_dim.pix = dim;
+            a.bg_dim.w = kScreenW;
+            a.bg_dim.h = kScreenH;
+        }
+        // The logo is 65 KB in flash; materialise it in PSRAM as well.
+        const Sprite &logo = a.logo;
+        if (logo.pix != nullptr) {
+            const size_t bytes = size_t(logo.w) * logo.h * 2;
+            uint16_t *logo_ram = static_cast<uint16_t *>(
+                heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM));
+            if (logo_ram != nullptr) {
+                memcpy(logo_ram, logo.pix, bytes);
+                a.logo.pix = logo_ram;
+            }
+        }
         gfx_bind(nullptr);
     }
     if (!ecl_pack_load(pack, pack_size)) {
@@ -1087,8 +1111,12 @@ void handle_input(Game &g, const Input &in)
             } else if (in.y >= 348.0f && in.y < 400.0f) {
                 game_start_stage(1);
             } else if (in.y >= 406.0f) {
-                g.settings_from = 0;
-                g.mode = Mode::Settings;
+                if (in.x < 84.0f) {
+                    g.exit_requested = true;
+                } else {
+                    g.settings_from = 0;
+                    g.mode = Mode::Settings;
+                }
             }
         }
         return;
@@ -1208,8 +1236,8 @@ namespace {
 void draw_button(int x, int y, int w, int h, const char *label, uint16_t color,
                  int scale)
 {
-    gfx_fill_blend(x, y, w, h, COL(34, 34, 40), 225);
-    gfx_fill_blend(x, y, w, 2, COL(90, 90, 100), 200);
+    gfx_fill(x, y, w, h, COL(32, 32, 38));
+    gfx_fill(x, y, w, 2, COL(96, 96, 108));
     const int text_y = y + (h - 14 * scale) / 2;
     gfx_text_center(s_game->assets.font, label, x + w / 2, text_y, color, scale);
 }
@@ -1274,9 +1302,6 @@ void draw_hud(Game &g)
             gfx_text_center(font, g.spell_name, kScreenW / 2, y + 30, C_MAGENTA);
         }
     }
-    if (g.spell_timer > 0 && g.spell_name != nullptr) {
-        gfx_text_center(font, g.spell_name, kScreenW / 2, 120, C_MAGENTA, 1);
-    }
 }
 
 void draw_banner(Game &g)
@@ -1311,23 +1336,24 @@ void draw_player(Game &g)
 
 void draw_title(Game &g)
 {
-    gfx_blit(g.assets.bg_screen, 0, 0);
-    gfx_fill_blend(0, 0, kScreenW, kScreenH, C_BLACK, 135);
+    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen,
+             0, 0);
     const Sprite &logo = g.assets.logo;
-    gfx_blit_dim(logo, (kScreenW - logo.w) / 2, 8, 235);
+    gfx_blit(logo, (kScreenW - logo.w) / 2, 8);
     char buffer[48];
     snprintf(buffer, sizeof(buffer), "HI SCORE  %08u", unsigned(g.high_score));
     gfx_text_center(g.assets.font, buffer, kScreenW / 2, 270, C_GRAY, 1);
     draw_button(80, 292, 300, 52, "SAKURA STAGE", C_WHITE, 2);
     draw_button(80, 352, 300, 52, "ORIGINAL STAGE 1", C_CYAN, 2);
     draw_button(80, 414, 300, 36, "SETTINGS", C_GRAY, 1);
+    gfx_text_center(g.assets.font, "EXIT", 42, 424, C_DIM, 1);
 }
 
 void draw_settings(Game &g)
 {
     const Font &font = g.assets.font;
-    gfx_blit(g.assets.bg_screen, 0, 0);
-    gfx_fill_blend(0, 0, kScreenW, kScreenH, C_BLACK, 195);
+    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen,
+             0, 0);
     gfx_text_center(font, "SETTINGS", kScreenW / 2, 34, C_WHITE, 2);
 
     static const char *const kDifficulty[] = {"EASY", "NORMAL", "HARD", "LUNATIC"};
@@ -1348,7 +1374,7 @@ void draw_settings(Game &g)
 
     for (int i = 0; i < 5; ++i) {
         const int y = 96 + i * 56;
-        gfx_fill_blend(36, y, kScreenW - 72, 46, COL(30, 30, 36), 220);
+        gfx_fill(36, y, kScreenW - 72, 46, COL(30, 30, 36));
         gfx_text(font, "<", 46, y + 16, C_GRAY);
         gfx_text(font, rows[i].label, 66, y + 16, C_WHITE);
         gfx_text_center(font, rows[i].value, kScreenW - 138, y + 16, C_YELLOW);
@@ -1399,6 +1425,9 @@ void game_render(uint16_t *framebuffer)
         int frame = 0;
         if (e.frame_count > 1) frame = (e.frame_timer / 5) % e.frame_count;
         const Sprite &spr = e.frames[frame];
+        if (e.boss) {
+            gfx_blit_add(g.assets.eff_magic, int(e.x) - 32, int(e.y) - 32);
+        }
         gfx_blit(spr, int(e.x) - spr.w / 2, int(e.y) - spr.h / 2);
     }
 
@@ -1506,7 +1535,7 @@ const char *game_debug_summary(char *buffer, size_t size)
     snprintf(buffer, size,
              "mode=%d frame=%d bullets=%d enemies=%d items=%d score=%u "
              "lives=%d bombs=%d power=%d graze=%d boss=%d phase=%d pframe=%d "
-             "bhp=%d bphase=%d bt=%d",
+             "bhp=%d bphase=%d bt=%d spell=%s",
              int(g.mode), g.frame, g.bullet_count, [] {
                  int n = 0;
                  for (int i = 0; i < kMaxEnemies; ++i) n += s_game->enemies[i].alive;
@@ -1519,7 +1548,8 @@ const char *game_debug_summary(char *buffer, size_t size)
              g.player.power, g.player.graze, g.boss_alive, g.stage_phase,
              g.phase_frame, boss != nullptr ? boss->hp : 0,
              boss != nullptr ? int(boss->phase) : -1,
-             boss != nullptr ? boss->phase_timer : 0);
+             boss != nullptr ? boss->phase_timer : 0,
+             g.spell_name != nullptr ? g.spell_name : "-");
     if (g.stage_variant == 1) {
         const size_t used = strlen(buffer);
         if (used + 3 < size) {

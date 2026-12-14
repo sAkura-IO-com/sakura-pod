@@ -272,8 +272,8 @@ extern "C" bool danmaku_session_run(void)
             dm_audio::set_volumes(st.bgm_volume, st.sfx_volume);
         }
 #if CONFIG_TH08_AUTOSTART
-        dm::game_set_autoplay(true);
-        dm::game_start_stage(1);  // exercise the original ECL stage
+        // Unattended builds boot straight into the TH08 title; the title's
+        // EXIT button returns to the system UI.
 #endif
 #if CONFIG_TH08_AUTOSTART
         // One-off micro benchmark to attribute frame time on this board.

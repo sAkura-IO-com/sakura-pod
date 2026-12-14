@@ -139,7 +139,7 @@ struct Assets {
     Sprite boss[9];
     Sprite item_point, item_power, item_big;
     Sprite eff_magic, eff_ring[4];
-    Sprite logo, bg_screen;
+    Sprite logo, bg_screen, bg_dim;
     Sprite hud_top, hud_bottom;
     Font font;
     uint16_t *bg_ram = nullptr;

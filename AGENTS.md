@@ -374,6 +374,27 @@ nc -u -l -k 8765
 - `pldata` 必须是 64KB 对齐、64KB 整数倍，且放在表末尾。
 - `assets` 分区放 Noto CJK TTF（TinyTTF 内容类应用备用），偏移不变时不用重刷。
 
+## TH08 弹幕引擎（components/danmaku）
+
+- 旧网页移植引擎已整体移入 `archive/legacy-th08/`，不参与构建；新引擎
+  不 include 任何旧 th08 代码。
+- 分层：`components/danmaku` 纯游戏引擎（渲染/逻辑/ECL），
+  `main/core/apps/danmaku` 负责面板接管/触摸/音频/NVS；引擎不依赖 LVGL。
+- 渲染：460×460 RGB565 直写，双缓冲异步 QSPI；背景、暗化标题背景、
+  HUD 条、Logo 在启动时复制进 PSRAM。**不要让渲染每帧从 flash 读大图**。
+- 弹幕按 y 排序绘制；`gfx_fill_blend` 每像素约 100ns，全屏混合 ≈22ms，
+  只用于暂停/游戏结束覆盖层，不要放进菜单/标题的每帧路径。
+- 逻辑固定 60Hz，渲染可掉帧但不能改变游戏速度；帧率日志
+  `I (dm_session) fps=.. render=..us`。
+- 游戏任务固定 Core0（音频渲染在 Core1）；BGM 流缓冲必须放 PSRAM
+  （内部 RAM 要留给 I2S DMA，否则 `wired start failed: ESP_ERR_NO_MEM`）。
+- 资源包 `components/danmaku/assets/game_pack.bin` 本地生成、不入库，
+  可放 `/sdcard/th08/game_pack.bin` 覆盖（优先 SD）。
+- ECL：`tools/th08_ecl.py` 负责反汇编/编译；运行时 `dm_ecl.cpp` 只实现
+  Stage1 用到的子集。新增关卡时先跑 `hist` 看 opcode，再补运行时。
+- 主机模拟器 `tools/sim/dm_sim` 可出全分辨率 PPM，改画面/关卡优先用它，
+  不要每次都烧录。
+
 ## 提交前自检
 
 - [ ] `idf.py build` 无 error；app 镜像 < 4MB。
