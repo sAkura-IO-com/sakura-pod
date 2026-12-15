@@ -386,7 +386,7 @@ extern "C" bool danmaku_session_run(void)
             input.bomb_pressed = s_key_bomb.exchange(false);
             if (s_key_quit.exchange(false)) s_stop.store(true);
 #if CONFIG_TH08_AUTOSTART
-            if (input.pressed || input.released) {
+            if (dm::game().autoplay && (input.pressed || input.released)) {
                 ESP_LOGI(TAG, "touch %s %d,%d", input.pressed ? "down" : "up",
                          int(input.x), int(input.y));
             }
@@ -444,9 +444,10 @@ extern "C" bool danmaku_session_run(void)
             const int64_t wait_done = esp_timer_get_time();
 
 #if CONFIG_TH08_AUTOSTART
-            // One visual snapshot per stage third, useful for automation.
+            // One visual snapshot per stage third, only for the autoplay demo
+            // (the serial dump blocks the loop for ~1 s).
             const int frame_no = dm::game().frame;
-            if (dump_serial < 3 &&
+            if (dm::game().autoplay && dump_serial < 3 &&
                 ((dump_serial == 0 && frame_no == 200) ||
                  (dump_serial == 1 && frame_no == 1400) ||
                  (dump_serial == 2 && frame_no == 2600))) {

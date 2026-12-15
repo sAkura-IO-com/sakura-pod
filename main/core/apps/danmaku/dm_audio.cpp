@@ -152,6 +152,7 @@ void apply_track(int index)
     s_bgm_offset = 0;
     s_bgm_fill = 0;
     s_bgm_cursor = 0;
+    ESP_LOGI(TAG, "bgm now %s", s_track.name);
 }
 
 void close_bgm()
