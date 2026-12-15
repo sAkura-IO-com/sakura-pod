@@ -412,7 +412,24 @@ extern "C" bool danmaku_session_run(void)
                     dm_audio::trigger(i);
                 }
             }
-            dm_audio::set_music(dm::game().mode != dm::Mode::Paused);
+            dm_audio::set_music(dm::game().mode != dm::Mode::Paused &&
+                                dm::game().mode != dm::Mode::Settings);
+            {
+                static const char *last_track = nullptr;
+                const dm::Mode m = dm::game().mode;
+                const bool at_title =
+                    m == dm::Mode::Title ||
+                    (m == dm::Mode::Settings && dm::game().settings_from == 0);
+                const char *want = at_title
+                                       ? "th08_01.wav"
+                                       : (dm::game().stage_variant == 2
+                                              ? "th08_04.wav"
+                                              : "th08_00.wav");
+                if (want != last_track) {
+                    last_track = want;
+                    dm_audio::set_track(want);
+                }
+            }
 
             uint16_t *back = frames[front ^ 1];
             const int64_t render_start = esp_timer_get_time();

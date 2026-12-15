@@ -28,6 +28,9 @@ void ecl_enemy_defeated(Game &g, Enemy &e);
 /** True once the timeline finished and the field is clear. */
 bool ecl_stage_complete(const Game &g);
 
+/** Whether a compiled stage blob was found in the pack (1 or 2). */
+bool ecl_stage_available(int variant);
+
 /** Compact diagnostic dump of the first live scripts (host debugging). */
 void ecl_debug_summary(char *out, size_t size);
 

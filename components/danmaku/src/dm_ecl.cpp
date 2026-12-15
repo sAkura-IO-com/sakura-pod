@@ -164,6 +164,11 @@ struct Runtime {
     float player_x = 0, player_y = 0;  // ECL coordinates
     bool waiting = false;
     uint32_t diff_mask = 2;
+    const uint8_t *blobs[3] = {};
+    size_t blob_sizes[3] = {};
+    int stage_id = 1;
+    int signals[4] = {-1, -1, -1, -1};
+    bool boss_seen = false;
 };
 
 Runtime *s_rt = nullptr;
@@ -574,6 +579,24 @@ EState *alloc_state()
     return nullptr;
 }
 
+const Sprite *boss_frames(const Game &g, int *count)
+{
+    if (s_rt->stage_id == 2 && g.assets.has_stage2) {
+        *count = 12;
+        return g.assets.boss2;
+    }
+    *count = 9;
+    return g.assets.boss;
+}
+
+const char *boss_display_name()
+{
+    return s_rt->stage_id == 2 ? "MYSTIA LORELEI" : "WRIGGLE NIGHTBUG";
+}
+
+void step_ctx(Game &g, EState &st, Ctx &ctx);
+void sync_enemy(Game &g, EState &st);
+
 void clear_ctx(Ctx &ctx)
 {
     ctx = Ctx{};
@@ -595,7 +618,7 @@ Enemy *spawn_ecl_enemy(Game &g, EState &st, int sub, float x, float y, int life,
     (void)score;
     const Sprite *frames = g.assets.fairy_blue;
     int frame_count = 8;
-    if (sub == 0x0b) {
+    if (sub == 0x0b && s_rt->stage_id == 1) {
         // Stage 1 midboss uses the boss sheet with a smaller hitbox.
         frames = g.assets.boss;
         frame_count = 9;
@@ -707,9 +730,11 @@ void timeline_spawn(Game &g, const ETL &ins)
     EState *st = alloc_state();
     if (st == nullptr) return;
     spawn_ecl_enemy(g, *st, sub, x, y, life, item, score);
-    if (ins.op == 15) {
-        // Boss spawn also sets up the fight timer.
-    }
+    // Run the spawn tick right away so that a boss-registration instruction
+    // (op 127) is visible to the following timeline wait (op 10).
+    step_ctx(g, *st, st->ctx);
+    sync_enemy(g, *st);
+    if (s_rt->boss_slots[0] != nullptr) s_rt->boss_seen = true;
     (void)familiar;
 }
 
@@ -735,7 +760,18 @@ void step_timeline(Game &g)
                     timeline_spawn(g, ins);
                     break;
                 case 6:
-                    set_banner(g, "WRIGGLE NIGHTBUG", "STAGE 1 BOSS", 120);
+                    if (rt.boss_seen) {
+                        // Dialogue is not rendered; the ending message marks
+                        // the end of the stage script.
+                        rt.tl_done = true;
+                        rt.tl_pc = rt.stage.timeline_insn_count;
+                        break;
+                    } else {
+                        set_banner(g, boss_display_name(),
+                                   s_rt->stage_id == 2 ? "STAGE 2 BOSS"
+                                                       : "STAGE 1 BOSS",
+                                   120);
+                    }
                     break;
                 case 7:
                     // dialogue wait: ignored (no dialogue system yet)
@@ -749,14 +785,33 @@ void step_timeline(Game &g)
                 case 9:
                     rt.item_power = int32_t(ins.args[0]);
                     break;
-                case 10:
-                    wait = false;
+                case 10: {
+                    const int slot = int32_t(ins.args[0]);
+                    EState *boss = (slot >= 0 && slot < 8) ? rt.boss_slots[slot] : nullptr;
+                    wait = boss != nullptr && boss->used && boss->boss;
                     break;
-                case 13:
-                    wait = false;
+                }
+                case 13: {
+                    const int sig = int32_t(ins.args[0]);
+                    wait = true;
+                    for (int i = 0; i < 4; ++i) {
+                        if (rt.signals[i] == sig) {
+                            rt.signals[i] = -1;
+                            wait = false;
+                        }
+                    }
                     break;
-                case 14:
+                }
+                case 14: {
+                    const int sig = int32_t(ins.args[0]);
+                    for (int i = 0; i < 4; ++i) {
+                        if (rt.signals[i] < 0) {
+                            rt.signals[i] = sig;
+                            break;
+                        }
+                    }
                     break;
+                }
                 case 16:
                     rt.tl_done = true;
                     break;
@@ -764,11 +819,8 @@ void step_timeline(Game &g)
                     break;
             }
         }
+        if (wait) return;  // stay on this instruction; timer does not advance
         rt.tl_pc++;
-        if (wait) {
-            if (rt.tl_timer > 0) rt.tl_timer--;
-            return;
-        }
     }
     rt.tl_timer++;
 }
@@ -1013,13 +1065,14 @@ void exec_lifecycle(Access a, EState &st, const EInsn &ins, Game &g)
                 if (st.enemy_slot >= 0) {
                     Enemy &en = g.enemies[st.enemy_slot];
                     en.boss = 1;
-                    en.frames = g.assets.boss;
-                    en.frame_count = 9;
+                    int boss_count = 9;
+                    en.frames = boss_frames(g, &boss_count);
+                    en.frame_count = boss_count;
                     en.hit_r = 26;
                     en.score = 100000;
                 }
                 g.boss_alive = 1;
-                g.boss_name = "WRIGGLE NIGHTBUG";
+                g.boss_name = boss_display_name();
                 // The original clears the field when the boss enters.
                 for (int i = 0; i < kMaxEcl; ++i) {
                     EState &other = s_rt->ents[i];
@@ -1519,14 +1572,22 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
             exec_emitter(a, st, ins, g);
             return true;
         case 122: {
-            static const char *const kSpells[] = {
+            static const char *const kSpellsStage1[] = {
                 "FIREFLY SIGN \"COMET ON EARTH\"",
                 "WRIGGLE SIGN \"NIGHTBUG TORNADO\"",
                 "INSECT SIGN \"FLY OF THE NIGHT\"",
                 "LAST SPELL",
             };
+            static const char *const kSpellsStage2[] = {
+                "NIGHT SIGN \"NIGHT SPARROW\"",
+                "SONG SIGN \"LULLABY OF THE BIRDS\"",
+                "ILLUSION SIGN \"BLACK FEATHER\"",
+                "LAST SPELL",
+            };
+            const char *const *table =
+                s_rt->stage_id == 2 ? kSpellsStage2 : kSpellsStage1;
             if (g.spell_index < 0 || g.spell_index >= 4) g.spell_index = 0;
-            g.spell_name = kSpells[g.spell_index++];
+            g.spell_name = table[g.spell_index++];
             g.spell_timer = 300;
             g.flash_timer = 6;
             g.sfx_seq[SFX_SPELL]++;
@@ -1633,31 +1694,9 @@ void apply_life_changes(Game &g, EState &st)
 /* Public API                                                         */
 /* ------------------------------------------------------------------ */
 
-bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
+bool parse_stage_blob(const uint8_t *blob, size_t size)
 {
-    if (s_rt != nullptr) return s_rt->stage.valid;
-    // Find the `ecl_stage1` blob entry (w == 0xFFFF).
-    const uint16_t count = uint16_t(pack[6] | (pack[7] << 8));
-    const uint8_t *entry = nullptr;
-    for (uint16_t i = 0; i < count; ++i) {
-        const uint8_t *candidate = pack + 24 + size_t(i) * 32;
-        if (strncmp(reinterpret_cast<const char *>(candidate), "ecl_stage1", 16) == 0 &&
-            uint16_t(candidate[16] | (candidate[17] << 8)) == 0xFFFF) {
-            entry = candidate;
-            break;
-        }
-    }
-    if (entry == nullptr) return false;
-    const uint32_t offset = uint32_t(entry[20]) | (uint32_t(entry[21]) << 8) |
-                            (uint32_t(entry[22]) << 16) |
-                            (uint32_t(entry[23]) << 24);
-    const uint32_t size = uint32_t(entry[24]) | (uint32_t(entry[25]) << 8) |
-                          (uint32_t(entry[26]) << 16) |
-                          (uint32_t(entry[27]) << 24);
-    if (offset + size > pack_size || size < 64) return false;
-    const uint8_t *blob = pack + offset;
-    Stage stage;
-    if (memcmp(blob, "ECL1", 4) != 0) return false;
+    if (blob == nullptr || size < 64 || memcmp(blob, "ECL1", 4) != 0) return false;
     const uint32_t *words = reinterpret_cast<const uint32_t *>(blob);
     const uint32_t sub_count = words[2];
     const uint32_t insn_count = words[3];
@@ -1671,12 +1710,10 @@ bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
         insn_count > 20000 || header + insn_bytes + tl_table + tl_bytes > size) {
         return false;
     }
+    Stage stage;
     stage.base = blob;
-    stage.sub_count = int(sub_count);
     stage.sub_start = words + 8;
     stage.sub_count = int(sub_count);
-    // sub_start points at {start,count} pairs; keep separate arrays by reading
-    // through helpers instead of a struct.
     stage.insns = reinterpret_cast<const EInsn *>(blob + header);
     stage.insn_count = int(insn_count);
     stage.timeline = reinterpret_cast<const ETL *>(blob + header + insn_bytes + tl_table);
@@ -1684,18 +1721,64 @@ bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
     stage.timeline_start = reinterpret_cast<const uint32_t *>(blob + header + insn_bytes);
     stage.timeline_count = int(tl_count);
     stage.valid = true;
+    s_rt->stage = stage;
+    return true;
+}
 
+bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
+{
+    if (s_rt != nullptr) return s_rt->stage.valid;
     s_rt = static_cast<Runtime *>(heap_caps_calloc(1, sizeof(Runtime), MALLOC_CAP_SPIRAM));
     if (s_rt == nullptr) return false;
-    s_rt->stage = stage;
-    ESP_LOGI(TAG, "stage loaded: %u subs, %u insns, %u timeline insns",
-             unsigned(sub_count), unsigned(insn_count), unsigned(tl_insns));
+
+    const uint16_t count = uint16_t(pack[6] | (pack[7] << 8));
+    for (uint16_t i = 0; i < count; ++i) {
+        const uint8_t *candidate = pack + 24 + size_t(i) * 32;
+        if (uint16_t(candidate[16] | (candidate[17] << 8)) != 0xFFFF) continue;
+        int stage_no = 0;
+        if (strncmp(reinterpret_cast<const char *>(candidate), "ecl_stage1", 16) == 0) stage_no = 1;
+        else if (strncmp(reinterpret_cast<const char *>(candidate), "ecl_stage2", 16) == 0) stage_no = 2;
+        if (stage_no == 0) continue;
+        const uint32_t offset = uint32_t(candidate[20]) | (uint32_t(candidate[21]) << 8) |
+                                (uint32_t(candidate[22]) << 16) |
+                                (uint32_t(candidate[23]) << 24);
+        const uint32_t size = uint32_t(candidate[24]) | (uint32_t(candidate[25]) << 8) |
+                              (uint32_t(candidate[26]) << 16) |
+                              (uint32_t(candidate[27]) << 24);
+        if (size_t(offset) + size <= pack_size) {
+            s_rt->blobs[stage_no] = pack + offset;
+            s_rt->blob_sizes[stage_no] = size;
+        }
+    }
+    if (!parse_stage_blob(s_rt->blobs[1], s_rt->blob_sizes[1])) {
+        ESP_LOGE(TAG, "no compiled ECL stage1 in pack");
+        return false;
+    }
+    s_rt->stage_id = 1;
+    ESP_LOGI(TAG, "stage blob loaded: %u subs, %u insns, %u timeline insns (stage2=%s)",
+             unsigned(s_rt->stage.sub_count), unsigned(s_rt->stage.insn_count),
+             unsigned(s_rt->stage.timeline_insn_count),
+             s_rt->blobs[2] != nullptr ? "yes" : "no");
     return true;
+}
+
+bool ecl_stage_available(int variant)
+{
+    if (s_rt == nullptr) return false;
+    if (variant == 1) return s_rt->blobs[1] != nullptr;
+    if (variant == 2) return s_rt->blobs[2] != nullptr;
+    return false;
 }
 
 bool ecl_stage_start(Game &g)
 {
-    if (s_rt == nullptr || !s_rt->stage.valid) return false;
+    if (s_rt == nullptr) return false;
+    const int variant = g.stage_variant == 2 ? 2 : 1;
+    if (!parse_stage_blob(s_rt->blobs[variant], s_rt->blob_sizes[variant])) {
+        ESP_LOGE(TAG, "stage %d blob missing", variant);
+        return false;
+    }
+    s_rt->stage_id = variant;
     memset(s_rt->ents, 0, sizeof(s_rt->ents));
     memset(s_rt->boss_slots, 0, sizeof(s_rt->boss_slots));
     s_rt->tl_pc = 0;
@@ -1705,13 +1788,19 @@ bool ecl_stage_start(Game &g)
     s_rt->started = true;
     s_rt->unsupported = 0;
     s_rt->item_power = 0;
+    s_rt->boss_seen = false;
+    for (int i = 0; i < 4; ++i) s_rt->signals[i] = -1;
     s_rt->diff_mask = 1u << (g.settings.difficulty & 3);
     s_rng = 0x12345678u;
     g.spell_index = 0;
     g.spell_name = nullptr;
     g.boss_name = nullptr;
-    set_banner(g, "STAGE 1", "SONG OF THE NIGHT SPARROW", 150);
-    ESP_LOGI(TAG, "ECL stage start");
+    if (variant == 2) {
+        set_banner(g, "STAGE 2", "NIGHT BIRD", 150);
+    } else {
+        set_banner(g, "STAGE 1", "GHOSTLY EYES", 150);
+    }
+    ESP_LOGI(TAG, "ECL stage %d start", variant);
     return true;
 }
 

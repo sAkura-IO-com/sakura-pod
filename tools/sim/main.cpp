@@ -112,6 +112,7 @@ int main(int argc, char **argv)
     bool autoplay = getenv("DM_AUTOPLAY") != nullptr;
     int variant = 0;
     int difficulty = -1;
+    int stage_variant = 0;
     std::vector<Tap> taps;
     std::vector<Drag> drags;
 
@@ -128,8 +129,11 @@ int main(int argc, char **argv)
             autoplay = true;
         } else if (strcmp(argv[i], "--ecl") == 0) {
             variant = 1;
+            if (stage_variant == 0) stage_variant = 1;
         } else if (strcmp(argv[i], "--diff") == 0 && i + 1 < argc) {
             difficulty = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--stage") == 0 && i + 1 < argc) {
+            stage_variant = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--tap") == 0 && i + 1 < argc) {
             Tap tap{};
             sscanf(argv[++i], "%d,%f,%f", &tap.frame, &tap.x, &tap.y);
@@ -163,7 +167,7 @@ int main(int argc, char **argv)
 
     if (difficulty >= 0) dm::game_settings().difficulty = uint8_t(difficulty & 3);
     if (!title) {
-        dm::game_start_stage(variant);
+        dm::game_start_stage(stage_variant > 0 ? stage_variant : variant);
     }
     if (autoplay) dm::game_set_autoplay(true);
 

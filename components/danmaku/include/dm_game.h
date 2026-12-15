@@ -137,12 +137,15 @@ struct Assets {
     Sprite pl[4];
     Sprite fairy_blue[8], fairy_red[8], fairy_yel[8];
     Sprite boss[9];
+    Sprite boss2[12];
     Sprite item_point, item_power, item_big;
     Sprite eff_magic, eff_ring[4];
-    Sprite logo, bg_screen, bg_dim;
+    Sprite logo, bg_screen, bg_dim, bg2_screen;
     Sprite hud_top, hud_bottom;
     Font font;
     uint16_t *bg_ram = nullptr;
+    uint16_t *bg2_ram = nullptr;
+    bool has_stage2 = false;
     bool valid = false;
 };
 

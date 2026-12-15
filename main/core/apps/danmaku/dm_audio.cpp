@@ -45,6 +45,16 @@ bool s_started = false;
 std::atomic<bool> s_music{true};
 std::atomic<int> s_bgm_volume{70};
 std::atomic<int> s_sfx_volume{85};
+std::atomic<int> s_pending_track{-1};
+
+struct TrackEntry {
+    char name[17];
+    uint32_t start, total, rate, bps;
+};
+constexpr int kMaxTracks = 64;
+TrackEntry s_tracks[kMaxTracks];
+int s_track_count = 0;
+int s_current_track = -1;
 
 Voice s_voices[kSfxCount];
 uint32_t s_seen[kSfxCount] = {};
@@ -93,28 +103,55 @@ bool find_blob(const uint8_t *pack, size_t pack_size, const char *name,
     return false;
 }
 
-bool load_bgm_table(const uint8_t *pack, size_t pack_size, const char *wanted)
+bool load_bgm_table(const uint8_t *pack, size_t pack_size)
 {
     if (pack_size < 24) return false;
     const uint32_t offset = le32(pack + 16);
     if (offset == 0 || size_t(offset) + 4 > pack_size) return false;
     const uint32_t count = le32(pack + offset);
-    if (count > 64 || size_t(offset) + 4 + size_t(count) * 32 > pack_size) {
+    if (count > uint32_t(kMaxTracks) ||
+        size_t(offset) + 4 + size_t(count) * 32 > pack_size) {
         return false;
     }
+    s_track_count = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *entry = pack + offset + 4 + size_t(i) * 32;
-        if (std::strncmp(reinterpret_cast<const char *>(entry), wanted, 15) != 0) {
-            continue;
-        }
-        s_track.start = le32(entry + 16);
-        s_track.total = le32(entry + 20);
-        s_track.rate = le32(entry + 24);
-        s_track.bps = le32(entry + 28);
-        std::snprintf(s_track.name, sizeof(s_track.name), "%s", wanted);
-        return s_track.total > 0 && s_track.bps > 0;
+        TrackEntry &t = s_tracks[i];
+        memcpy(t.name, entry, 16);
+        t.name[16] = 0;
+        t.start = le32(entry + 16);
+        t.total = le32(entry + 20);
+        t.rate = le32(entry + 24);
+        t.bps = le32(entry + 28);
     }
-    return false;
+    s_track_count = int(count);
+    return count > 0;
+}
+
+int find_track(const char *name)
+{
+    for (int i = 0; i < s_track_count; ++i) {
+        if (std::strncmp(s_tracks[i].name, name, 16) == 0) return i;
+    }
+    return -1;
+}
+
+void apply_track(int index)
+{
+    if (index < 0 || index >= s_track_count) return;
+    const TrackEntry &t = s_tracks[index];
+    s_track.start = t.start;
+    s_track.total = t.total;
+    s_track.rate = t.rate;
+    s_track.bps = t.bps;
+    std::snprintf(s_track.name, sizeof(s_track.name), "%s", t.name);
+    s_current_track = index;
+    if (s_bgm_file != nullptr) {
+        std::fseek(s_bgm_file, long(s_track.start), SEEK_SET);
+    }
+    s_bgm_offset = 0;
+    s_bgm_fill = 0;
+    s_bgm_cursor = 0;
 }
 
 void close_bgm()
@@ -128,24 +165,25 @@ void close_bgm()
 void open_bgm()
 {
     close_bgm();
-    if (s_track.total == 0) return;
     const char *paths[] = {"/sdcard/th08/thbgm.dat", "/sdcard/thbgm.dat"};
     for (const char *path : paths) {
         s_bgm_file = std::fopen(path, "rb");
         if (s_bgm_file != nullptr) {
-            ESP_LOGI(TAG, "bgm %s from %s start=%u total=%u", s_track.name, path,
-                     unsigned(s_track.start), unsigned(s_track.total));
+            ESP_LOGI(TAG, "bgm source: %s", path);
             break;
         }
     }
     if (s_bgm_file == nullptr) {
         ESP_LOGW(TAG, "thbgm.dat not found, music disabled");
         s_track.total = 0;
+        s_current_track = -1;
         return;
     }
-    s_bgm_offset = 0;
-    s_bgm_fill = 0;
-    s_bgm_cursor = 0;
+    if (s_current_track >= 0) {
+        const int idx = s_current_track;
+        s_current_track = -1;
+        apply_track(idx);
+    }
 }
 
 void refill_bgm()
@@ -221,6 +259,8 @@ void audio_task(void *arg)
 {
     (void)arg;
     while (s_running.load()) {
+        const int pending_track = s_pending_track.exchange(-1);
+        if (pending_track >= 0) apply_track(pending_track);
         // Pick up newly triggered effects.
         for (int i = 0; i < kSfxCount; ++i) {
             const uint32_t seq = s_triggers[i].load(std::memory_order_relaxed);
@@ -298,7 +338,8 @@ bool start(const uint8_t *pack, size_t pack_size)
     if (s_bgm_buffer == nullptr) {
         ESP_LOGW(TAG, "no PSRAM for bgm buffer");
     }
-    load_bgm_table(pack, pack_size, "th08_00.wav");
+    load_bgm_table(pack, pack_size);
+    s_current_track = find_track("th08_00.wav");
     open_bgm();
 
     s_running.store(true);
@@ -340,6 +381,15 @@ void trigger(int effect)
 }
 
 void set_music(bool on) { s_music.store(on); }
+
+void set_track(const char *name)
+{
+    if (name == nullptr) return;
+    const int idx = find_track(name);
+    if (idx < 0 || idx == s_current_track) return;
+    s_pending_track.store(idx);
+    ESP_LOGI(TAG, "bgm request %s", name);
+}
 
 void set_volumes(int bgm_percent, int sfx_percent)
 {

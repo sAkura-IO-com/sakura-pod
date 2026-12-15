@@ -15,6 +15,7 @@ namespace dm {
 namespace {
 
 constexpr const char *TAG = "danmaku";
+uint16_t *s_bg1_ram = nullptr;
 
 #define RGB565(r, g, b) \
     uint16_t((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3))
@@ -184,6 +185,12 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         snprintf(name, sizeof(name), "boss%d", i);
         ok &= load_sprite(g, pack, entries, count, name, a.boss[i]);
     }
+    bool boss2_ok = true;
+    for (int i = 0; i < 12; ++i) {
+        char name[16];
+        snprintf(name, sizeof(name), "boss2_%d", i);
+        boss2_ok &= load_sprite(g, pack, entries, count, name, a.boss2[i]);
+    }
     for (int i = 0; i < 4; ++i) {
         char name[16];
         snprintf(name, sizeof(name), "eff_ring%d", i);
@@ -235,6 +242,7 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         memcpy(bg, a.bg_screen.pix, bg_bytes);
         a.bg_ram = bg;
         a.bg_screen.pix = bg;
+        s_bg1_ram = bg;
 
         const int top_rows = 42;
         const int bottom_rows = 30;
@@ -246,13 +254,11 @@ bool game_init(const uint8_t *pack, size_t pack_size)
             ESP_LOGE(TAG, "no PSRAM for HUD bands");
             return false;
         }
-        memcpy(top, bg, size_t(kScreenW) * top_rows * 2);
-        memcpy(bottom, bg + size_t(kScreenH - bottom_rows) * kScreenW,
-               size_t(kScreenW) * bottom_rows * 2);
+        // Solid bands so they are independent of the stage background.
         gfx_bind(top);
-        gfx_fill_blend(0, 0, kScreenW, top_rows, C_BLACK, 150);
+        gfx_fill(0, 0, kScreenW, top_rows, COL(10, 10, 14));
         gfx_bind(bottom);
-        gfx_fill_blend(0, 0, kScreenW, bottom_rows, C_BLACK, 170);
+        gfx_fill(0, 0, kScreenW, bottom_rows, COL(8, 8, 11));
         a.hud_top.pix = top;
         a.hud_top.w = kScreenW;
         a.hud_top.h = top_rows;
@@ -271,6 +277,17 @@ bool game_init(const uint8_t *pack, size_t pack_size)
             a.bg_dim.pix = dim;
             a.bg_dim.w = kScreenW;
             a.bg_dim.h = kScreenH;
+        }
+        // Optional stage 2 background.
+        if (boss2_ok && load_sprite(g, pack, entries, count, "bg2", a.bg2_screen)) {
+            uint16_t *bg2 = static_cast<uint16_t *>(
+                heap_caps_malloc(bg_bytes, MALLOC_CAP_SPIRAM));
+            if (bg2 != nullptr) {
+                memcpy(bg2, a.bg2_screen.pix, bg_bytes);
+                a.bg2_screen.pix = bg2;
+                a.bg2_ram = bg2;
+                a.has_stage2 = true;
+            }
         }
         // The logo is 65 KB in flash; materialise it in PSRAM as well.
         const Sprite &logo = a.logo;
@@ -514,6 +531,10 @@ void game_reset_to_title()
     g.spell_name = nullptr;
     g.dragging = false;
     g.player.focus = false;
+    if (g.assets.bg_ram != nullptr) {
+        g.assets.bg_ram = s_bg1_ram;
+        g.assets.bg_screen.pix = s_bg1_ram;
+    }
 }
 
 void game_start_stage(int variant)
@@ -536,10 +557,13 @@ void game_start_stage(int variant)
     g.player.shot_timer = 0;
     g.player.anim_timer = 0;
     g.player.death_timer = 0;
-    if (variant == 1) {
+    if (variant >= 1) {
         if (!ecl_stage_start(g)) {
-            ESP_LOGE(TAG, "ECL stage unavailable");
+            ESP_LOGE(TAG, "ECL stage %d unavailable", variant);
             g.stage_variant = 0;
+        } else if (variant == 2 && g.assets.has_stage2) {
+            g.assets.bg_ram = g.assets.bg2_ram;
+            g.assets.bg_screen.pix = g.assets.bg2_ram;
         }
     }
     if (g.stage_variant == 0) {
@@ -1009,7 +1033,7 @@ void update_particles(Game &g)
 
 void advance_stage(Game &g)
 {
-    if (g.stage_variant == 1) {
+    if (g.stage_variant >= 1) {
         ecl_stage_tick(g);
         return;
     }
@@ -1106,14 +1130,16 @@ void handle_input(Game &g, const Input &in)
 {
     if (g.mode == Mode::Title) {
         if (in.pressed) {
-            if (in.y >= 290.0f && in.y < 342.0f) {
+            if (in.y >= 280.0f && in.y < 324.0f) {
                 game_start_stage(0);
-            } else if (in.y >= 348.0f && in.y < 400.0f) {
+            } else if (in.y >= 328.0f && in.y < 372.0f) {
                 game_start_stage(1);
-            } else if (in.y >= 406.0f) {
-                if (in.x < 84.0f) {
+            } else if (in.y >= 376.0f && in.y < 420.0f) {
+                game_start_stage(2);
+            } else if (in.y >= 424.0f) {
+                if (in.x < 120.0f) {
                     g.exit_requested = true;
-                } else {
+                } else if (in.x < 345.0f) {
                     g.settings_from = 0;
                     g.mode = Mode::Settings;
                 }
@@ -1342,11 +1368,14 @@ void draw_title(Game &g)
     gfx_blit(logo, (kScreenW - logo.w) / 2, 8);
     char buffer[48];
     snprintf(buffer, sizeof(buffer), "HI SCORE  %08u", unsigned(g.high_score));
-    gfx_text_center(g.assets.font, buffer, kScreenW / 2, 270, C_GRAY, 1);
-    draw_button(80, 292, 300, 52, "SAKURA STAGE", C_WHITE, 2);
-    draw_button(80, 352, 300, 52, "ORIGINAL STAGE 1", C_CYAN, 2);
-    draw_button(80, 414, 300, 36, "SETTINGS", C_GRAY, 1);
-    gfx_text_center(g.assets.font, "EXIT", 42, 424, C_DIM, 1);
+    gfx_text_center(g.assets.font, buffer, kScreenW / 2, 262, C_GRAY, 1);
+    draw_button(80, 280, 300, 44, "SAKURA STAGE", C_WHITE, 2);
+    draw_button(80, 328, 300, 44, "ORIGINAL STAGE 1", C_CYAN, 2);
+    if (g.assets.has_stage2) {
+        draw_button(80, 376, 300, 44, "ORIGINAL STAGE 2", C_CYAN, 2);
+    }
+    draw_button(20, 424, 90, 30, "EXIT", C_DIM, 1);
+    draw_button(130, 424, 200, 30, "SETTINGS", C_GRAY, 1);
 }
 
 void draw_settings(Game &g)
@@ -1550,7 +1579,7 @@ const char *game_debug_summary(char *buffer, size_t size)
              boss != nullptr ? int(boss->phase) : -1,
              boss != nullptr ? boss->phase_timer : 0,
              g.spell_name != nullptr ? g.spell_name : "-");
-    if (g.stage_variant == 1) {
+    if (g.stage_variant >= 1) {
         const size_t used = strlen(buffer);
         if (used + 3 < size) {
             buffer[used] = ' ';

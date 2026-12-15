@@ -321,6 +321,7 @@ def main() -> None:
     player = Anm(archive, "player00.anm")
     enemy = Anm(archive, "enemy.anm")
     boss = Anm(archive, "stg1enm.anm")
+    boss2 = Anm(archive, "stg2enm.anm")
     front = Anm(archive, "front.anm")
     stage_bg = Anm(archive, "stg1bg.anm")
 
@@ -352,9 +353,11 @@ def main() -> None:
         for i in range(8):
             pack.add(f"{palette}{i}", enemy.sprite(base + i))
 
-    # --- stage 1 boss ------------------------------------------------------
+    # --- stage 1 / stage 2 bosses -----------------------------------------
     for i in range(9):
         pack.add(f"boss{i}", boss.sprite(i))
+    for i in range(12):
+        pack.add(f"boss2_{i}", boss2.sprite(i))
 
     # --- items / effects ---------------------------------------------------
     for name, index in (("item_point", 117), ("item_power", 118),
@@ -370,15 +373,21 @@ def main() -> None:
     logo = logo.resize((logo.width, logo.height), Image.LANCZOS)
     pack.add("logo", logo)
 
-    # --- background --------------------------------------------------------
-    background = stage_bg.sprite(0).resize((460, 460), Image.LANCZOS)
-    # Darken so bullets and the player stay readable.
-    r, g, b, a = background.split()
-    r = r.point(lambda v: int(v * 0.62))
-    g = g.point(lambda v: int(v * 0.55))
-    b = b.point(lambda v: int(v * 0.72))
-    background = Image.merge("RGBA", (r, g, b, a))
-    pack.add("bg", background)
+    # --- backgrounds -------------------------------------------------------
+    def stage_background(anm: Anm, gain: float) -> Image.Image:
+        image = anm.sprite(0).resize((460, 460), Image.LANCZOS)
+        r, g, b, a = image.split()
+        r = r.point(lambda v: int(v * 0.62 * gain))
+        g = g.point(lambda v: int(v * 0.55 * gain))
+        b = b.point(lambda v: int(v * 0.72 * gain))
+        return Image.merge("RGBA", (r, g, b, a))
+
+    pack.add("bg", stage_background(stage_bg, 1.0))
+    try:
+        stage_bg2 = Anm(archive, "stg2bg.anm")
+        pack.add("bg2", stage_background(stage_bg2, 1.8))
+    except Exception as exc:  # noqa: BLE001
+        print(f"stage2 background skipped: {exc}")
 
     # --- sound effects -----------------------------------------------------
     for runtime_name, archive_name in SFX.items():
@@ -390,16 +399,19 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001 - keep the pack build usable
             print(f"sfx skipped {archive_name}: {exc}")
 
-    # --- compiled stage script --------------------------------------------
+    # --- compiled stage scripts -------------------------------------------
     try:
         from th08_ecl import compile_stage, load as load_ecl
-        ecl = load_ecl(args.archive, "ecldata1.ecl")
-        blob, notes = compile_stage(ecl)
-        for note in notes[:4]:
-            print("ecl note:", note)
-        pack.add_blob("ecl_stage1", blob)
+        for stage_no, ecl_name in ((1, "ecldata1.ecl"), (2, "ecldata2.ecl")):
+            try:
+                ecl = load_ecl(args.archive, ecl_name)
+                blob, notes = compile_stage(ecl)
+                pack.add_blob(f"ecl_stage{stage_no}", blob)
+                print(f"ecl stage{stage_no}: {len(blob)} bytes")
+            except Exception as exc:  # noqa: BLE001
+                print(f"ecl stage{stage_no} skipped: {exc}")
     except Exception as exc:  # noqa: BLE001
-        print(f"ecl stage skipped: {exc}")
+        print(f"ecl compile skipped: {exc}")
 
     # --- font --------------------------------------------------------------
     font_block = bake_font(args.font, 8, 14, 12)

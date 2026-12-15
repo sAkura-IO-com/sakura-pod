@@ -19,5 +19,7 @@ void trigger(int effect);
 /** Music keeps playing when false is only used for hard pauses. */
 void set_music(bool on);
 void set_volumes(int bgm_percent, int sfx_percent);
+/** Switch BGM track by name (e.g. "th08_04.wav"); no-op if missing. */
+void set_track(const char *name);
 
 }  // namespace dm_audio
