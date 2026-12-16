@@ -16,6 +16,10 @@ idf.py -p /dev/ttyACM0 flash monitor
 - 用 menuconfig 改过配置后执行 `idf.py save-defconfig` 回写 defaults。
 - 串口：`/dev/ttyACM0`（115200）。烧录会重启设备，操作前确认用户不在做别的事。
 - 分区表改动后必须整片 flash；`assets` 偏移保持不变时字体不用重刷。
+- 完整固件（发给别人/新设备整片烧录）：执行 `./build_full_fw.sh`（或复用现有 build：
+  `SKIP_BUILD=1 ./build_full_fw.sh`），生成 `build/sakura-pod-full.bin`（16MB 合并镜像，
+  含 bootloader/分区表/app/assets 字体，从 `0x0` 烧录）；整片烧录命令：
+  `python -m esptool --chip esp32s31 -p /dev/ttyACM0 -b 460800 write-flash 0x0 build/sakura-pod-full.bin`。
 
 ## 分层与依赖方向
 
