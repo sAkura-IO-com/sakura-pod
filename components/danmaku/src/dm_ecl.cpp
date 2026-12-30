@@ -233,8 +233,8 @@ struct Runtime {
     int signals[4] = {-1, -1, -1, -1};
     bool boss_seen = false;
     // ANM animation files: 0 enemy.anm, 1..9 stage enemy sheets, 10..15 extra,
-    // 16..24 stage title cards.
-    AnmFile anm[26];
+    // 16..24 stage title cards, 25..43 dialogue faces.
+    AnmFile anm[44];
     const AnmFile *stage_anm = nullptr;
     const AnmFile *card_file = nullptr;
     AnmVm card[4];
@@ -1740,6 +1740,23 @@ void update_enemy_animations(EState &st)
     }
 }
 
+const AnmFile *face_anm_by_key(const char *key)
+{
+    if (s_rt == nullptr) return nullptr;
+    static const char *const kFaces[19] = {
+        "f_rm", "f_yk", "f_mr", "f_al", "f_sk", "f_rs", "f_ym", "f_yy",
+        "f_s01", "f_s02", "f_s03", "f_s4a", "f_s4b", "f_s05", "f_s05b",
+        "f_s06", "f_s07", "f_s08m", "f_s08",
+    };
+    for (int i = 0; i < 19; ++i) {
+        if (strcmp(kFaces[i], key) == 0) {
+            const AnmFile &f = s_rt->anm[25 + i];
+            return f.base != nullptr ? &f : nullptr;
+        }
+    }
+    return nullptr;
+}
+
 const AnmFile *stage_anm_for(int variant)
 {
     if (s_rt == nullptr) return nullptr;
@@ -2552,37 +2569,75 @@ bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
     // --- ANM animation sheets (only present in the full pack) ---------------
     // Blob layout: u16 sprite_count, u16 script_count, u32 offsets[scripts],
     // script byte blocks. Sprites are separate pack entries `an<key>_<index>`.
-    static const char *const kAnmKeys[25] = {
+    static const char *const kAnmKeys[44] = {
         "en", "s1", "s2", "s3", "s4a", "s4b", "s5", "s6", "s7", "s8",
         "al", "rm", "sk", "ym", "yy", "yk",
         "t1", "t2", "t3", "t4a", "t4b", "t5", "t6", "t7", "t8",
+        "f_rm", "f_yk", "f_mr", "f_al", "f_sk", "f_rs", "f_ym", "f_yy",
+        "f_s01", "f_s02", "f_s03", "f_s4a", "f_s4b", "f_s05", "f_s05b",
+        "f_s06", "f_s07", "f_s08m", "f_s08",
     };
     for (uint16_t i = 0; i < count; ++i) {
         const uint8_t *candidate = pack + 24 + size_t(i) * 32;
         if (uint16_t(candidate[16] | (candidate[17] << 8)) != 0xFFFF) continue;
         const char *name = reinterpret_cast<const char *>(candidate);
-        if (strncmp(name, "anm_", 4) != 0) continue;
-        for (int k = 0; k < 25; ++k) {
+        const bool is_anm = strncmp(name, "anm_", 4) == 0;
+        const bool is_face = !is_anm && strncmp(name, "fce_", 4) == 0;
+        if (!is_anm && !is_face) continue;
+        const uint32_t off = uint32_t(candidate[20]) |
+                             (uint32_t(candidate[21]) << 8) |
+                             (uint32_t(candidate[22]) << 16) |
+                             (uint32_t(candidate[23]) << 24);
+        const uint32_t span = uint32_t(candidate[24]) |
+                              (uint32_t(candidate[25]) << 8) |
+                              (uint32_t(candidate[26]) << 16) |
+                              (uint32_t(candidate[27]) << 24);
+        if (span < 4 || size_t(off) + span > pack_size) continue;
+        const uint8_t *payload = pack + off;
+        const int first = is_face ? 25 : 0;
+        const int last = is_face ? 44 : 25;
+        for (int k = first; k < last; ++k) {
             if (strcmp(name + 4, kAnmKeys[k]) != 0) continue;
-            const uint32_t off = uint32_t(candidate[20]) |
-                                 (uint32_t(candidate[21]) << 8) |
-                                 (uint32_t(candidate[22]) << 16) |
-                                 (uint32_t(candidate[23]) << 24);
-            const uint32_t span = uint32_t(candidate[24]) |
-                                  (uint32_t(candidate[25]) << 8) |
-                                  (uint32_t(candidate[26]) << 16) |
-                                  (uint32_t(candidate[27]) << 24);
-            if (span < 4 || size_t(off) + span > pack_size) break;
-            const uint8_t *payload = pack + off;
             AnmFile &f = s_rt->anm[k];
             f.sprite_count = uint16_t(payload[0] | (payload[1] << 8));
             f.script_count = uint16_t(payload[2] | (payload[3] << 8));
             f.base = payload;
             f.offsets = reinterpret_cast<const uint32_t *>(payload + 4);
-            if (f.sprite_count > 0 && f.sprites == nullptr) {
+            if (!is_face && f.sprite_count > 0 && f.sprites == nullptr) {
                 f.sprites = static_cast<Sprite *>(heap_caps_calloc(
                     f.sprite_count, sizeof(Sprite), MALLOC_CAP_SPIRAM));
                 if (f.sprites == nullptr) f.sprite_count = 0;
+            }
+            if (is_face && f.sprites == nullptr && f.sprite_count > 0) {
+                // Face blob: sprite table inline (w,h,pix_off,mask_off).
+                const size_t table_at = 4 + size_t(f.script_count) * 4;
+                if (table_at + size_t(f.sprite_count) * 12 > span) break;
+                Sprite *table = static_cast<Sprite *>(heap_caps_calloc(
+                    f.sprite_count, sizeof(Sprite), MALLOC_CAP_SPIRAM));
+                if (table == nullptr) break;
+                for (int n = 0; n < int(f.sprite_count); ++n) {
+                    const uint8_t *row = payload + table_at + size_t(n) * 12;
+                    uint16_t sw = uint16_t(row[0] | (row[1] << 8));
+                    uint16_t sh = uint16_t(row[2] | (row[3] << 8));
+                    const uint32_t poff = uint32_t(row[4]) |
+                                          (uint32_t(row[5]) << 8) |
+                                          (uint32_t(row[6]) << 16) |
+                                          (uint32_t(row[7]) << 24);
+                    const uint32_t moff = uint32_t(row[8]) |
+                                          (uint32_t(row[9]) << 8) |
+                                          (uint32_t(row[10]) << 16) |
+                                          (uint32_t(row[11]) << 24);
+                    if (size_t(poff) + size_t(sw) * sh * 2 > span ||
+                        size_t(moff) + size_t(((sw + 7) >> 3)) * sh > span) {
+                        sw = 0;
+                        sh = 0;
+                    }
+                    table[n].pix = sw != 0 ? reinterpret_cast<const uint16_t *>(payload + poff) : nullptr;
+                    table[n].mbits = sw != 0 ? payload + moff : nullptr;
+                    table[n].w = sw;
+                    table[n].h = sh;
+                }
+                f.sprites = table;
             }
             break;
         }
@@ -2617,7 +2672,13 @@ bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
                                   (uint32_t(candidate[27]) << 24);
             Sprite &s = f.sprites[idx];
             s.pix = reinterpret_cast<const uint16_t *>(pack + pix);
-            s.mask = mask != 0 ? pack + mask : nullptr;
+            if ((candidate[28] & 1) != 0 && mask != 0) {
+                // Bit-packed row-major alpha (MSB first), see Pack.add().
+                s.mask = nullptr;
+                s.mbits = pack + mask;
+            } else {
+                s.mask = mask != 0 ? pack + mask : nullptr;
+            }
             s.w = uint16_t(candidate[16] | (candidate[17] << 8));
             s.h = uint16_t(candidate[18] | (candidate[19] << 8));
             break;
@@ -2993,12 +3054,47 @@ void ecl_stage_intro_draw(Game &g)
     constexpr float kOffYOrig = 16.0f;
     for (int i = 0; i < 4; ++i) {
         AnmVm copy = s_rt->card[i];
-        copy.scale_x *= kScale;
-        copy.scale_y *= kScale;
+        copy.scale_x *= kScale / 0.8f;   // card sprites are packed at 0.8 scale
+        copy.scale_y *= kScale / 0.8f;
         const float cx = kOffX + (copy.pos_x - kOffXOrig) * kScale;
         const float cy = (copy.pos_y - kOffYOrig) * kScale;
         anm_draw(copy, cx, cy);
     }
+}
+
+void ecl_dialogue_faces(Game &g, const AnmFile *out[4])
+{
+    for (int i = 0; i < 4; ++i) out[i] = nullptr;
+    if (s_rt == nullptr) return;
+    // Player team faces (human / youkai) come from the selected shot type.
+    const int ch = g.character;
+    const char *human = "f_rm";
+    const char *youkai = "f_yk";
+    if (ch == 1 || ch == 6 || ch == 7) { human = "f_mr"; youkai = "f_al"; }
+    else if (ch == 2 || ch == 8 || ch == 9) { human = "f_sk"; youkai = "f_rs"; }
+    else if (ch == 3 || ch == 10 || ch == 11) { human = "f_ym"; youkai = "f_yy"; }
+    out[0] = face_anm_by_key(human);
+    out[1] = face_anm_by_key(youkai);
+    // Enemy faces by stage (same mapping as the original stage setup).
+    int v = g.stage_variant;
+    if (v >= 11 && v <= 18) v = v - 10;          // spell practice: same stage
+    if (v == 21 || v == 22 || v == 23 || v == 24 || v == 25 || v == 26) v = 0;
+    const char *enemy = nullptr;
+    const char *second = nullptr;
+    switch (v) {
+        case 1: enemy = "f_s01"; break;
+        case 2: enemy = "f_s02"; break;
+        case 3: enemy = "f_s03"; break;
+        case 4: enemy = "f_s4a"; break;
+        case 104: enemy = "f_s4b"; break;
+        case 5: enemy = "f_s05"; second = "f_s05b"; break;
+        case 6: enemy = "f_s06"; break;
+        case 7: enemy = "f_s06"; second = "f_s07"; break;
+        case 8: enemy = "f_s08m"; second = "f_s08"; break;
+        default: enemy = "f_s03"; break;
+    }
+    if (enemy != nullptr) out[2] = face_anm_by_key(enemy);
+    if (second != nullptr) out[3] = face_anm_by_key(second);
 }
 
 bool ecl_draw_enemy(Game &g, const Enemy &e)

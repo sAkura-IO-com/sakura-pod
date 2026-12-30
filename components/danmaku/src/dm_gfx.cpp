@@ -316,12 +316,14 @@ void gfx_blit_anm(const Sprite &s, float cx, float cy, float sx, float sy,
             if (iy < 0 || iy >= h) continue;
             const uint16_t *srow = s.pix + iy * w;
             const uint8_t *mrow = s.mask != nullptr ? s.mask + iy * w : nullptr;
+            const uint8_t *brow = s.mbits != nullptr ? s.mbits + iy * ((w + 7) >> 3) : nullptr;
             uint16_t *dst = s_fb + py * kScreenW;
             for (int px = x0; px < x1; ++px) {
                 const float tx = (float(px) + 0.5f - cx) * invsx + float(w) * 0.5f;
                 const int ix = int(floorf(tx));
                 if (ix < 0 || ix >= w) continue;
-                if (mrow != nullptr && !mrow[ix]) continue;
+                if (mrow != nullptr) { if (!mrow[ix]) continue; }
+                else if (brow != nullptr && !(brow[ix >> 3] & (0x80 >> (ix & 7)))) continue;
                 put(dst[px], srow[ix]);
             }
         }
@@ -339,9 +341,13 @@ void gfx_blit_anm(const Sprite &s, float cx, float cy, float sx, float sy,
             const int ix = int(floorf(lx * invsx + float(w) * 0.5f));
             const int iy = int(floorf(ly * invsy + float(h) * 0.5f));
             if (ix < 0 || ix >= w || iy < 0 || iy >= h) continue;
-            const int idx = iy * w + ix;
-            if (s.mask != nullptr && !s.mask[idx]) continue;
-            put(dst[px], s.pix[idx]);
+            if (s.mask != nullptr) {
+                if (!s.mask[iy * w + ix]) continue;
+            } else if (s.mbits != nullptr) {
+                const int stride = (w + 7) >> 3;
+                if (!(s.mbits[iy * stride + (ix >> 3)] & (0x80 >> (ix & 7)))) continue;
+            }
+            put(dst[px], s.pix[iy * w + ix]);
         }
     }
 }

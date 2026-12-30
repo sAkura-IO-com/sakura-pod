@@ -147,7 +147,8 @@ ANM_KEYS = (
 )
 
 
-def add_anm_pack(pack: "Pack", archive: Archive, key: str, name: str) -> int:
+def add_anm_pack(pack: "Pack", archive: Archive, key: str, name: str,
+                 scale: float = 1.0) -> int:
     """Pack one ANM file: every sprite as its own entry + a script blob.
 
     Blob layout (`anm_<key>`): u16 sprite_count, u16 script_count,
@@ -164,7 +165,12 @@ def add_anm_pack(pack: "Pack", archive: Archive, key: str, name: str) -> int:
     for i, (x, y, w, h) in enumerate(rects):
         if i >= ns or w <= 0 or h <= 0:
             continue
-        pack.add(f"an{key}_{i}", atlas.crop((x, y, x + w, y + h)), threshold=96)
+        crop = atlas.crop((x, y, x + w, y + h))
+        if scale < 1.0:
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            crop = crop.resize((nw, nh), Image.LANCZOS)
+        pack.add(f"an{key}_{i}", crop, threshold=96, bitmask=True)
     blocks: list[bytes] = []
     for i in range(nt):
         off = struct.unpack_from("<I", entry, 64 + ns * 4 + i * 8 + 4)[0]
@@ -189,23 +195,198 @@ def add_anm_pack(pack: "Pack", archive: Archive, key: str, name: str) -> int:
     return len(pack.entries) - start
 
 
+FACE_KEYS = (
+    ("f_rm", "face_rm00.anm"), ("f_yk", "face_yk00.anm"),
+    ("f_mr", "face_mr00.anm"), ("f_al", "face_al00.anm"),
+    ("f_sk", "face_sk00.anm"), ("f_rs", "face_rs00.anm"),
+    ("f_ym", "face_ym00.anm"), ("f_yy", "face_yy00.anm"),
+    ("f_s01", "face_st01.anm"), ("f_s02", "face_st02.anm"),
+    ("f_s03", "face_st03.anm"), ("f_s4a", "face_st04a.anm"),
+    ("f_s4b", "face_st04b.anm"), ("f_s05", "face_st05.anm"),
+    ("f_s05b", "face_st05b.anm"), ("f_s06", "face_st06.anm"),
+    ("f_s07", "face_st07.anm"), ("f_s08m", "face_st08m.anm"),
+    ("f_s08", "face_st08.anm"),
+)
+# Dialogue portrait sprites are stored at this fraction of the original
+# 126x254 / 254x254 size (the runtime draws them back up with nearest-neighbour
+# scaling; keeps the SD pack inside PSRAM). Keep in sync with FACE_SCALE in
+# dm_game.cpp.
+FACE_SCALE = 0.45
+
+
+def anm_entry_list(data: bytes):
+    """Yield (entry, rects, ns, nt) per texture entry (next offset at +56)."""
+    base = 0
+    while base + 64 <= len(data):
+        head = data[base:base + 64]
+        ns, nt = struct.unpack_from("<II", head, 0)
+        next_offset = struct.unpack_from("<I", head, 56)[0]
+        span = next_offset or len(data) - base
+        if span < 64 or base + span > len(data):
+            break
+        ent = data[base:base + span]
+        rects = []
+        for i in range(ns):
+            o = struct.unpack_from("<I", ent, 64 + i * 4)[0]
+            if o + 20 > len(ent):
+                break
+            _sid, x, y, w, h = struct.unpack_from("<Iffff", ent, o)
+            rects.append((int(round(x)), int(round(y)), int(round(w)), int(round(h))))
+        yield ent, rects, ns, nt
+        if not next_offset:
+            break
+        base += next_offset
+
+
+def _face_pix565(img: Image.Image) -> bytes:
+    w, h = img.size
+    out = bytearray(w * h * 2)
+    px = img.load()
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            v = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+            v = ((v & 0xFF) << 8) | (v >> 8)
+            struct.pack_into("<H", out, (y * w + x) * 2, v)
+    return bytes(out)
+
+
+def _face_bitmask(img: Image.Image, threshold: int = 96) -> bytes:
+    w, h = img.size
+    stride = (w + 7) >> 3
+    bits = bytearray(stride * h)
+    px = img.load()
+    for y in range(h):
+        for x in range(w):
+            if px[x, y][3] >= threshold:
+                bits[y * stride + (x >> 3)] |= 0x80 >> (x & 7)
+    return bytes(bits)
+
+
+def add_face_pack(pack: "Pack", archive: Archive, key: str, name: str,
+                  scale: float = FACE_SCALE) -> int:
+    """Pack one dialogue `face_*.anm`: downscaled portrait sprites + scripts.
+
+    Blob `fce_<key>`: u16 sprite_count, u16 script_count,
+    u32 offset[scripts], then sprite table (12 bytes each: u16 w, u16 h,
+    u32 pix, u32 mask) with offsets relative to the blob, script bytes, pixel data and
+    1-bit masks. Script indices match the original file (dropped big-portrait
+    scripts become immediate static stubs); sprite indices are remapped.
+    """
+    start = len(pack.entries)
+    data = archive.read(name)
+    sprites = []   # (x, y, w, h, atlas)
+    scripts = []   # raw script blocks in file order
+    for ent, rects, ns, nt in anm_entry_list(data):
+        atlas = decode_anm_pixels(ent)
+        if atlas is None:
+            raise ValueError(f"{name}: entry has no texture")
+        for i in range(ns):
+            x, y, w, h = rects[i]
+            sprites.append((x, y, w, h, atlas))
+        for i in range(nt):
+            o = struct.unpack_from("<I", ent, 64 + ns * 4 + i * 8 + 4)[0]
+            cur = o
+            while True:
+                op, size = struct.unpack_from("<hH", ent, cur)
+                if op == -1:
+                    cur += 8
+                    break
+                if size < 8:
+                    raise ValueError(f"{name}: bad script {i}")
+                cur += size
+            scripts.append(ent[o:cur])
+    remap: dict[int, int] = {}
+    kept: list[tuple[Image.Image, int, int]] = []
+    for old, (x, y, w, h, atlas) in enumerate(sprites):
+        if not ((w <= 128) or (w == 254 and h == 254)):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        remap[old] = len(kept)
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        img = atlas.crop((x, y, x + w, y + h)).resize((nw, nh), Image.LANCZOS)
+        kept.append((img, nw, nh))
+    new_scripts: list[bytes] = []
+    for blk in scripts:
+        out = bytearray(blk)
+        drop = False
+        cur = 0
+        while True:
+            op, size = struct.unpack_from("<hH", blk, cur)
+            if op == -1:
+                break
+            if op == 3 and size >= 12:
+                old = struct.unpack_from("<i", blk, cur + 8)[0]
+                if old in remap:
+                    struct.pack_into("<i", out, cur + 8, remap[old])
+                else:
+                    drop = True
+            cur += size
+        if drop:
+            # static end: keeps an idle (invisible) VM, nothing drawn
+            new_scripts.append(struct.pack("<hHhH", 2, 8, 0, 0) +
+                               struct.pack("<hHhH", -1, 8, 0, 0))
+        else:
+            new_scripts.append(bytes(out))
+    sc = len(new_scripts)
+    spn = len(kept)
+    header_len = 4 + 4 * sc + 12 * spn
+    payload = bytearray()
+    script_offsets = []
+    for b in new_scripts:
+        script_offsets.append(header_len + len(payload))
+        payload += b
+
+    def align4() -> None:
+        while (header_len + len(payload)) % 4:
+            payload.append(0)
+
+    pix_offsets = []
+    for img, nw, nh in kept:
+        align4()
+        pix_offsets.append(header_len + len(payload))
+        payload += _face_pix565(img)
+    mask_offsets = []
+    for img, nw, nh in kept:
+        align4()
+        mask_offsets.append(header_len + len(payload))
+        payload += _face_bitmask(img)
+    header = bytearray(struct.pack("<HH", spn, sc))
+    for so in script_offsets:
+        header += struct.pack("<I", so)
+    for i, (img, nw, nh) in enumerate(kept):
+        header += struct.pack("<HHII", nw, nh, pix_offsets[i], mask_offsets[i])
+    pack.add_blob(f"fce_{key}", bytes(header) + bytes(payload))
+    return len(pack.entries) - start
+
+
 # ---------------------------------------------------------------------------
 # Pack writer
 # ---------------------------------------------------------------------------
 
 class Pack:
     def __init__(self) -> None:
-        self.entries: list[tuple[str, int, int, bytes, bytes | None]] = []
+        # (name, w, h, pixel bytes, mask payload, flags)
+        self.entries: list[tuple[str, int, int, bytes, bytes | None, int]] = []
 
     def add(self, name: str, image: Image.Image, *, threshold: int = 80,
-            swap: bool = True) -> None:
+            swap: bool = True, bitmask: bool = False) -> None:
         image = image.convert("RGBA")
         w, h = image.size
         if not w or not h:
             return
         src = image.load()
         color = bytearray(w * h * 2)
-        mask = bytearray(w * h) if image.getchannel("A").getextrema()[0] < 255 else None
+        has_alpha = image.getchannel("A").getextrema()[0] < 255
+        if has_alpha and bitmask:
+            stride = (w + 7) >> 3
+            mask = bytearray(stride * h)
+        elif has_alpha:
+            mask = bytearray(w * h)
+        else:
+            mask = None
         any_transparent = False
         for y in range(h):
             for x in range(w):
@@ -216,12 +397,17 @@ class Pack:
                 struct.pack_into("<H", color, (y * w + x) * 2, value)
                 if mask is not None:
                     if a >= threshold:
-                        mask[y * w + x] = 1
+                        if bitmask:
+                            mask[y * stride + (x >> 3)] |= 0x80 >> (x & 7)
+                        else:
+                            mask[y * w + x] = 1
                     else:
                         any_transparent = True
         if mask is not None and not any_transparent:
             mask = None
-        self.entries.append((name, w, h, bytes(color), bytes(mask) if mask else None))
+        flag = 1 if (bitmask and mask is not None) else 0
+        self.entries.append((name, w, h, bytes(color),
+                             bytes(mask) if mask else None, flag))
 
     def add_blob(self, name: str, data: bytes) -> None:
         # Blob entries reuse the sprite table: w == 0xFFFF marks raw bytes,
@@ -231,7 +417,7 @@ class Pack:
             aligned += b"\0"
         self.entries.append((name, 0xFFFF, 0,
                              bytes(aligned),
-                             struct.pack("<I", len(data))))
+                             struct.pack("<I", len(data)), 0))
 
     def build(self) -> bytes:
         header_size = 24
@@ -239,7 +425,7 @@ class Pack:
         offset = header_size + entry_size * len(self.entries)
         blobs = bytearray()
         table = bytearray()
-        for name, w, h, color, mask in self.entries:
+        for name, w, h, color, mask, flag in self.entries:
             is_blob = w == 0xFFFF
             if offset % ALIGN:
                 pad = ALIGN - offset % ALIGN
@@ -253,7 +439,7 @@ class Pack:
                 mask_offset = struct.unpack("<I", mask)[0]
                 table += struct.pack("<16sHHII", name.encode("ascii")[:15], w, h,
                                      pixel_offset, mask_offset)
-                table += b"\0\0\0\0"
+                table += struct.pack("<B3s", 0, b"\0\0\0")
                 continue
             if mask is not None:
                 if offset % ALIGN:
@@ -265,7 +451,7 @@ class Pack:
                 offset += len(mask)
             raw_name = name.encode("ascii")[:15]
             table += struct.pack("<16sHHII", raw_name, w, h, pixel_offset, mask_offset)
-            table += b"\0\0\0\0"
+            table += struct.pack("<B3s", flag, b"\0\0\0")
         header = MAGIC + struct.pack("<HHIIII", VERSION, len(self.entries),
                                      offset, 0, 0, 0)
         assert len(header) == header_size
@@ -471,6 +657,12 @@ def compile_message(data: bytes) -> tuple[bytes, set[str]]:
                 val = struct.unpack_from("<i", args + b"\0\0\0\0", 0)[0] if size < 4 else struct.unpack_from("<i", args, 0)[0]
                 payload = struct.pack("<i", val)
                 body += struct.pack("<HBB", time, op, 4) + payload
+            elif op in (1, 2, 5, 15, 17):
+                # Portrait ops keep their raw payload: op1/2/5 = 4 bytes,
+                # op17 = 8 bytes, op15 = 20 bytes.
+                need = 20 if op == 15 else (8 if op == 17 else 4)
+                raw = (args + b"\0" * need)[:need]
+                body += struct.pack("<HBB", time, op, need) + raw
             elif op in (0, 6, 9, 10, 11):
                 body += struct.pack("<HBB", time, op, 0)
             else:
@@ -589,11 +781,14 @@ def main() -> None:
     # --- backgrounds -------------------------------------------------------
     def stage_background(anm: Anm, gain: float) -> Image.Image:
         image = anm.sprite(0).resize((460, 460), Image.LANCZOS)
-        r, g, b, a = image.split()
+        r, g, b, _a = image.split()
         r = r.point(lambda v: int(v * 0.62 * gain))
         g = g.point(lambda v: int(v * 0.55 * gain))
         b = b.point(lambda v: int(v * 0.72 * gain))
-        return Image.merge("RGBA", (r, g, b, a))
+        # Always opaque: the background is copied row-wise without alpha, so
+        # storing a per-pixel mask would only waste ~210 KB each.
+        alpha = Image.new("L", (460, 460), 255)
+        return Image.merge("RGBA", (r, g, b, alpha))
 
     pack.add("bg", stage_background(stage_bg, 1.0))
     try:
@@ -610,12 +805,26 @@ def main() -> None:
                 print(f"anm missing in archive: {name}")
                 continue
             try:
-                added = add_anm_pack(pack, archive, key, name)
+                added = add_anm_pack(pack, archive, key, name,
+                                     scale=0.8 if key.startswith("t") else 1.0)
             except Exception as exc:  # noqa: BLE001 - keep lean pack usable
                 print(f"anm skipped {name}: {exc}")
                 continue
             print(f"anm {key}: {name} entries={added}")
         print(f"anm total entries={len(pack.entries) - anm_entries_before}")
+
+    if args.full and not args.no_anm:
+        face_before = len(pack.entries)
+        for key, name in FACE_KEYS:
+            if name not in archive.entries:
+                print(f"face missing in archive: {name}")
+                continue
+            try:
+                add_face_pack(pack, archive, key, name)
+            except Exception as exc:  # noqa: BLE001
+                print(f"face skipped {name}: {exc}")
+                continue
+        print(f"face total entries={len(pack.entries) - face_before}")
 
     # --- sound effects -----------------------------------------------------
     for runtime_name, archive_name in SFX.items():

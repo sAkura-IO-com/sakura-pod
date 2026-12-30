@@ -18,6 +18,7 @@ constexpr int kScreenH = 460;
 struct Sprite {
     const uint16_t *pix = nullptr;  // w*h colours, panel byte order
     const uint8_t *mask = nullptr;  // w*h alpha test, null = fully opaque
+    const uint8_t *mbits = nullptr; // row-padded 1-bit alpha (MSB first), alternative to mask
     uint16_t w = 0;
     uint16_t h = 0;
 };

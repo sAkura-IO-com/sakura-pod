@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "dm_gfx.h"
+#include "../src/dm_anm.h"
 
 namespace dm {
 
@@ -185,6 +186,10 @@ struct DialogueState {
     int advance = 0;
     int next_line = 0;
     char lines[4][160] = {};
+    // Dialogue portraits (4 slots): ANM VMs driven by message ops 1/2/5/15/17.
+    AnmVm portraits[4];
+    const AnmFile *faces[4] = {nullptr, nullptr, nullptr, nullptr};
+    int8_t portrait = -1;
 };
 
 struct Settings {

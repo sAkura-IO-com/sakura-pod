@@ -210,6 +210,14 @@ bool anm_start(const AnmFile *file, AnmVm &vm, int script)
 
 void anm_set_interrupt(AnmVm &vm, int16_t irq) { vm.pend_irq = irq; }
 
+void anm_set_sprite(AnmVm &vm, int index)
+{
+    if (vm.file == nullptr) return;
+    if (index < 0 || index >= int(vm.file->sprite_count)) return;
+    vm.sprite_index = int16_t(index);
+    vm.spr = &vm.file->sprites[index];
+}
+
 bool anm_step(AnmVm &vm)
 {
     if (vm.pc == nullptr) return true;

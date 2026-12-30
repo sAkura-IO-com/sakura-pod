@@ -72,7 +72,12 @@ bool load_sprite(const Game &g, const uint8_t *data, const PackEntryRaw *entries
     for (uint32_t i = 0; i < count; ++i) {
         if (strncmp(entries[i].name, name, 16) != 0) continue;
         out.pix = reinterpret_cast<const uint16_t *>(data + entries[i].pix);
-        out.mask = entries[i].mask ? data + entries[i].mask : nullptr;
+        if ((entries[i].reserved & 1) != 0 && entries[i].mask != 0) {
+            out.mask = nullptr;
+            out.mbits = data + entries[i].mask;
+        } else {
+            out.mask = entries[i].mask ? data + entries[i].mask : nullptr;
+        }
         out.w = entries[i].w;
         out.h = entries[i].h;
         return true;
@@ -711,10 +716,18 @@ void game_start_stage(int variant)
     }
     shots_load(g);
     {
-        const int stage_idx = variant == 104 ? 4
-            : (variant >= 1 && variant <= 8 ? variant - 1 : 0);
+        // Dialogue programme row: 0..2 = stages 1..3, 3 = 4A, 4 = 4B, 5..8 = 5..8.
+        int stage_idx = 0;
+        if (variant == 104) stage_idx = 4;
+        else if (variant == 4) stage_idx = 3;
+        else if (variant >= 1 && variant <= 3) stage_idx = variant - 1;
+        else if (variant >= 5 && variant <= 8) stage_idx = variant;
+        else if (variant >= 11 && variant <= 18) {
+            const int st = variant - 10;
+            stage_idx = st == 4 ? 3 : (st >= 5 ? st : st - 1);
+        }
         const int team = g.character < 4 ? g.character : (g.character - 4) / 2;
-        dlg_load_blob(g, g.assets.dlg_stage[stage_idx & 8][team & 3]);
+        dlg_load_blob(g, g.assets.dlg_stage[stage_idx][team & 3]);
     }
     if (variant >= 1) {
         if (!ecl_stage_start(g)) {
@@ -1358,6 +1371,10 @@ void update_shots(Game &g)
 
 constexpr float kEclScale = float(kScreenW) / 448.0f;
 constexpr float kEclOff = (float(kScreenW) - 384.0f * kEclScale) * 0.5f;
+// Dialogue portrait sprites are packed at this scale (tools/th08_game_pack.py).
+constexpr float kFaceScale = 0.45f;
+// Title card sprites are packed at 0.8 scale (tools/th08_game_pack.py).
+constexpr float kCardScale = 0.8f;
 
 Laser *laser_create(Game &g)
 {
@@ -2223,6 +2240,9 @@ void dlg_load_blob(Game &g, const uint8_t *blob)
     d.entry_count = count;
     d.blob_size = total;
     d.offsets = blob + 12;
+    d.portrait = -1;
+    ecl_dialogue_faces(g, d.faces);
+    for (int i = 0; i < 4; ++i) anm_reset(d.portraits[i]);
 }
 
 bool dlg_available(const Game &g) { return g.dlg.blob != nullptr; }
@@ -2245,6 +2265,8 @@ void dlg_read(Game &g, int entry)
         d.message = -1;
         return;
     }
+    d.portrait = -1;
+    for (int i = 0; i < 4; ++i) anm_reset(d.portraits[i]);
     uint32_t off = 0, next = 0;
     memcpy(&off, d.offsets + entry * 4, 4);
     if (uint32_t(entry + 1) < d.entry_count) {
@@ -2273,6 +2295,9 @@ void dlg_tick(Game &g)
 {
     DialogueState &d = g.dlg;
     if (!d.active) return;
+    for (int i = 0; i < 4; ++i) {
+        if (d.portraits[i].pc != nullptr) anm_step(d.portraits[i]);
+    }
     d.timer++;
     int budget = 512;
     while (d.pc + 4 <= d.end && budget-- > 0) {
@@ -2338,6 +2363,75 @@ void dlg_tick(Game &g)
                 if (slot >= 0 && slot <= 2) g.music_slot = int8_t(slot);
                 break;
             }
+            case 1: {  // PortraitScript: portrait i16, script i16
+                int16_t p = 0, script = 0;
+                if (size >= 4) {
+                    memcpy(&p, args, 2);
+                    memcpy(&script, args + 2, 2);
+                }
+                if (p >= 0 && p < 4 && d.faces[p] != nullptr) {
+                    anm_start(d.faces[p], d.portraits[p], script);
+                }
+                break;
+            }
+            case 2: {  // PortraitSprite: portrait i16, sprite index i16
+                int16_t p = 0, index = 0;
+                if (size >= 4) {
+                    memcpy(&p, args, 2);
+                    memcpy(&index, args + 2, 2);
+                }
+                if (p >= 0 && p < 4) anm_set_sprite(d.portraits[p], index);
+                break;
+            }
+            case 5: {  // PortraitInterrupt: portrait i16, interrupt i16
+                int16_t p = 0, irq = 0;
+                if (size >= 4) {
+                    memcpy(&p, args, 2);
+                    memcpy(&irq, args + 2, 2);
+                }
+                if (p >= 0 && p < 4) anm_set_interrupt(d.portraits[p], irq);
+                break;
+            }
+            case 15: {  // ConfigureAll: i32 portrait, 4 x i32 sprite index
+                int32_t p = 0, index[4] = {-1, -1, -1, -1};
+                if (size >= 20) {
+                    memcpy(&p, args, 4);
+                    memcpy(index, args + 4, 16);
+                }
+                if (p >= 0 && p < 4) {
+                    if (d.portrait != p) {
+                        for (int i = 0; i < 4; ++i) {
+                            const int irq = (d.portrait == i && (d.portrait / 2) != (p / 2)) ? 6 : 4;
+                            anm_set_interrupt(d.portraits[i], int16_t(irq));
+                        }
+                    }
+                    anm_set_interrupt(d.portraits[p], 3);
+                    d.portrait = int8_t(p);
+                }
+                for (int i = 0; i < 4; ++i) {
+                    if (index[i] >= 0) anm_set_sprite(d.portraits[i], index[i]);
+                }
+                break;
+            }
+            case 17: {  // ConfigurePortrait: i32 portrait, i32 sprite index
+                int32_t p = 0, index = -1;
+                if (size >= 8) {
+                    memcpy(&p, args, 4);
+                    memcpy(&index, args + 4, 4);
+                }
+                if (p >= 0 && p < 4) {
+                    if (d.portrait != p) {
+                        for (int i = 0; i < 4; ++i) {
+                            const int irq = (d.portrait == i && (d.portrait / 2) != (p / 2)) ? 6 : 4;
+                            anm_set_interrupt(d.portraits[i], int16_t(irq));
+                        }
+                    }
+                    anm_set_interrupt(d.portraits[p], 3);
+                    d.portrait = int8_t(p);
+                    if (index >= 0) anm_set_sprite(d.portraits[p], index);
+                }
+                break;
+            }
             case 10:  // Halt: wait for input
             case 11:  // StageEnd
                 if (d.advance != 0) {
@@ -2363,6 +2457,23 @@ void draw_dialogue(Game &g)
     const DialogueState &d = g.dlg;
     if (!d.active) return;
     const Assets &a = g.assets;
+    // Portraits sit behind the text box (original display coordinates 640x480
+    // with the playfield at (32,16), mapped onto our 460x460 surface).
+    for (int i = 0; i < 4; ++i) {
+        const AnmVm &vm = d.portraits[i];
+        if (vm.spr == nullptr || !vm.visible) continue;
+        const float orig_hw = float(vm.spr->w) * (1.0f / kFaceScale) * vm.scale_x * 0.5f;
+        const float orig_hh = float(vm.spr->h) * (1.0f / kFaceScale) * vm.scale_y * 0.5f;
+        const float center_x = vm.pos_x + ((vm.anchor & 1) ? orig_hw : 0.0f);
+        const float center_y = vm.pos_y + ((vm.anchor & 2) ? orig_hh : 0.0f);
+        AnmVm copy = vm;
+        copy.anchor = 0;
+        copy.scale_x = vm.scale_x * (1.0f / kFaceScale) * kEclScale;
+        copy.scale_y = vm.scale_y * (1.0f / kFaceScale) * kEclScale;
+        const float cx = kEclOff + (center_x - 32.0f) * kEclScale;
+        const float cy = (center_y - 16.0f) * kEclScale;
+        anm_draw(copy, cx, cy);
+    }
     const int x0 = 14, x1 = kScreenW - 14, y0 = 318, y1 = 426;
     gfx_fill_blend(x0, y0, x1 - x0, y1 - y0, C_BLACK, 185);
     gfx_fill(x0, y0, x1 - x0, 2, C_CYAN);

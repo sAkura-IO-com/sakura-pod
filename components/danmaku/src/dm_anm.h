@@ -79,6 +79,9 @@ bool anm_start(const AnmFile *file, AnmVm &vm, int script);
  *  Returns true once the script reached its terminating opcode. */
 bool anm_step(AnmVm &vm);
 
+/** Select sprite `index` in `file` on `vm` without restarting the script. */
+void anm_set_sprite(AnmVm &vm, int index);
+
 /** Request the ANM interrupt label `irq` (op 21) on the next step. */
 void anm_set_interrupt(AnmVm &vm, int16_t irq);
 

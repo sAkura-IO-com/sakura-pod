@@ -10,6 +10,8 @@ namespace dm {
 
 enum { P_ECL = 100 };
 
+struct AnmFile;
+
 /** Locate the compiled stage blob inside the loaded resource pack. */
 bool ecl_pack_load(const uint8_t *pack, size_t pack_size);
 
@@ -24,6 +26,9 @@ void ecl_enemy_tick(Game &g, Enemy &e);
 
 /** Called when an ECL enemy's hp reached zero. */
 void ecl_enemy_defeated(Game &g, Enemy &e);
+
+/** Dialogue face sheets for the four portrait slots (nullptr when absent). */
+void ecl_dialogue_faces(Game &g, const AnmFile *out[4]);
 
 /** Stage intro title card: begin/tick/draw (no-op when the sheet is absent). */
 bool ecl_stage_intro_begin(const Game &g);
