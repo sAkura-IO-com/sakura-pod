@@ -32,35 +32,64 @@ constexpr float kScale = float(kScreenW) / kEclH;
 constexpr float kOffX = (float(kScreenW) - kEclW * kScale) * 0.5f;
 constexpr float kRadToDeg = 180.0f / kPi;
 
+// Decoded view of one raw TH08 ECL instruction (12-byte header + args).
 struct EInsn {
     int32_t time;
     uint16_t op;
+    uint16_t size;
     uint8_t diff;
     uint8_t argc;
     uint16_t mask;
-    uint16_t pad;
-    uint32_t args[8];
+    int32_t offset;
+    const uint32_t *args;
 };
 struct ETL {
     int32_t time;
     uint16_t op;
     uint8_t diff;
     uint8_t argc;
-    uint32_t args[6];
+    uint32_t size;
+    const uint32_t *args;
 };
 
+// Raw ECL image (original file layout, offsets are byte offsets in the blob).
 struct Stage {
-    const EInsn *insns = nullptr;
-    int insn_count = 0;
-    const uint32_t *sub_start = nullptr;
+    const uint8_t *blob = nullptr;
+    uint32_t size = 0;
+    const uint32_t *sub_off = nullptr;
     int sub_count = 0;
-    const ETL *timeline = nullptr;
-    int timeline_insn_count = 0;
-    const uint32_t *timeline_start = nullptr;
+    const uint32_t *tl_off = nullptr;
     int timeline_count = 0;
-    const uint8_t *base = nullptr;
     bool valid = false;
 };
+
+inline EInsn insn_at(const Stage &s, int32_t offset)
+{
+    EInsn r{};
+    const uint8_t *p = s.blob + offset;
+    memcpy(&r.time, p, 4);
+    memcpy(&r.op, p + 4, 2);
+    memcpy(&r.size, p + 6, 2);
+    r.diff = p[9];
+    r.argc = r.size >= 16 ? uint8_t((r.size - 12) / 4) : 0;
+    memcpy(&r.mask, p + 10, 2);
+    r.offset = offset;
+    r.args = reinterpret_cast<const uint32_t *>(p + 12);
+    return r;
+}
+
+inline ETL tl_at(const Stage &s, int32_t offset)
+{
+    ETL r{};
+    const uint8_t *p = s.blob + offset;
+    memcpy(&r.time, p, 4);
+    memcpy(&r.op, p + 4, 2);
+    r.size = p[6];
+    r.diff = p[7];
+    r.argc = r.size >= 12 ? uint8_t((r.size - 8) / 4) : 0;
+    r.args = reinterpret_cast<const uint32_t *>(p + 8);
+    return r;
+}
 
 struct Interp {
     uint8_t active = 0;
@@ -97,6 +126,7 @@ struct Ctx {
     float ve[2] = {};
     Interp interp[8] = {};
     SavedCtx stack[8] = {};
+    int16_t pending_interrupt = -1;
     bool finished = false;
 };
 
@@ -164,8 +194,8 @@ struct Runtime {
     float player_x = 0, player_y = 0;  // ECL coordinates
     bool waiting = false;
     uint32_t diff_mask = 2;
-    const uint8_t *blobs[3] = {};
-    size_t blob_sizes[3] = {};
+    const uint8_t *blobs[24] = {};
+    size_t blob_sizes[24] = {};
     int stage_id = 1;
     int signals[4] = {-1, -1, -1, -1};
     bool boss_seen = false;
@@ -606,7 +636,7 @@ void start_sub(Ctx &ctx, int sub)
 {
     if (sub < 0 || sub >= s_rt->stage.sub_count) return;
     ctx.sub = sub;
-    ctx.pc = int32_t(s_rt->stage.sub_start[size_t(sub) * 2]);
+    ctx.pc = int32_t(s_rt->stage.sub_off[sub]);
     ctx.timer = 0;
     ctx.wait = 0;
 }
@@ -742,11 +772,10 @@ void step_timeline(Game &g)
 {
     Runtime &rt = *s_rt;
     if (rt.tl_done) return;
-    const int count = rt.stage.timeline_insn_count;
-    const ETL *tl = rt.stage.timeline;
+    const Stage &stg = rt.stage;
     int budget = 512;
-    while (rt.tl_pc < count && budget-- > 0) {
-        const ETL &ins = tl[rt.tl_pc];
+    while (rt.tl_pc >= 0 && uint32_t(rt.tl_pc) + 8 <= stg.size && budget-- > 0) {
+        const ETL ins = tl_at(stg, rt.tl_pc);
         if (ins.time < 0) {
             rt.tl_done = true;
             break;
@@ -764,7 +793,6 @@ void step_timeline(Game &g)
                         // Dialogue is not rendered; the ending message marks
                         // the end of the stage script.
                         rt.tl_done = true;
-                        rt.tl_pc = rt.stage.timeline_insn_count;
                         break;
                     } else {
                         set_banner(g, boss_display_name(),
@@ -777,9 +805,11 @@ void step_timeline(Game &g)
                     // dialogue wait: ignored (no dialogue system yet)
                     break;
                 case 8:
-                    if (ins.args[0] < 8) {
+                    if (ins.argc >= 2 && ins.args[0] < 8) {
                         EState *boss = rt.boss_slots[ins.args[0]];
-                        (void)boss;
+                        if (boss != nullptr) {
+                            boss->ctx.pending_interrupt = int16_t(ins.args[1]);
+                        }
                     }
                     break;
                 case 9:
@@ -820,7 +850,7 @@ void step_timeline(Game &g)
             }
         }
         if (wait) return;  // stay on this instruction; timer does not advance
-        rt.tl_pc++;
+        rt.tl_pc += ins.size;
     }
     rt.tl_timer++;
 }
@@ -876,10 +906,13 @@ void unsupported(uint16_t op)
     }
 }
 
-bool jump_to(Ctx &ctx, uint32_t target, int32_t time)
+bool jump_to(Ctx &ctx, int32_t target, int32_t time)
 {
-    if (target >= uint32_t(s_rt->stage.insn_count)) return false;
-    ctx.pc = int32_t(target);
+    if (target < 0 || uint32_t(target) + 12 > s_rt->stage.size ||
+        (target & 3) != 0) {
+        return false;
+    }
+    ctx.pc = target;
     ctx.timer = time;
     return true;
 }
@@ -1348,14 +1381,16 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
             ctx.wait = n(0);
             return true;
         case 4:
-            jump_to(ctx, raw_arg(ins, 1), int32_t(raw_arg(ins, 0)));
+            jump_to(ctx, ins.offset + int32_t(raw_arg(ins, 1)),
+                    int32_t(raw_arg(ins, 0)));
             return false;
         case 5: {
             int32_t *counter = int_target(a, ins, 2);
             if (counter == nullptr) return true;
             *counter -= 1;
             if (*counter > 0) {
-                jump_to(ctx, raw_arg(ins, 1), int32_t(raw_arg(ins, 0)));
+                jump_to(ctx, ins.offset + int32_t(raw_arg(ins, 1)),
+                        int32_t(raw_arg(ins, 0)));
                 return false;
             }
             return true;
@@ -1470,7 +1505,8 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
                 }
             }
             if (cond) {
-                jump_to(ctx, raw_arg(ins, 3), int32_t(raw_arg(ins, 2)));
+                jump_to(ctx, ins.offset + int32_t(raw_arg(ins, 3)),
+                        int32_t(raw_arg(ins, 2)));
                 return false;
             }
             return true;
@@ -1632,14 +1668,14 @@ void step_ctx(Game &g, EState &st, Ctx &ctx)
     }
     int budget = 256;
     while (budget-- > 0) {
-        if (ctx.pc < 0 || ctx.pc >= s_rt->stage.insn_count) {
+        if (ctx.pc < 0 || uint32_t(ctx.pc) + 12 > s_rt->stage.size) {
             ctx.finished = true;
             break;
         }
-        const EInsn &ins = s_rt->stage.insns[ctx.pc];
+        const EInsn ins = insn_at(s_rt->stage, ctx.pc);
         if (ins.time > ctx.timer) break;
         if (ins.time < ctx.timer) {
-            ctx.pc++;
+            ctx.pc += ins.size;
             continue;
         }
         bool advance = true;
@@ -1647,11 +1683,12 @@ void step_ctx(Game &g, EState &st, Ctx &ctx)
             advance = exec_one(g, st, ins, ctx);
         }
         if (ctx.finished) break;
+        const int32_t next = ctx.pc + ins.size;
         if (ctx.wait > 0) {
-            if (advance) ctx.pc++;
+            if (advance) ctx.pc = next;
             return;
         }
-        if (advance) ctx.pc++;
+        if (advance) ctx.pc = next;
     }
     ctx.timer++;
 }
@@ -1694,32 +1731,64 @@ void apply_life_changes(Game &g, EState &st)
 /* Public API                                                         */
 /* ------------------------------------------------------------------ */
 
+// Raw TH08 ECL files are used directly (version 0x800). Their offsets are
+// byte offsets from the start of the file, and variable-size instructions keep
+// full payloads such as the 0xf4-byte spell declaration (op 122).
 bool parse_stage_blob(const uint8_t *blob, size_t size)
 {
-    if (blob == nullptr || size < 64 || memcmp(blob, "ECL1", 4) != 0) return false;
-    const uint32_t *words = reinterpret_cast<const uint32_t *>(blob);
-    const uint32_t sub_count = words[2];
-    const uint32_t insn_count = words[3];
-    const uint32_t tl_count = words[4];
-    const uint32_t tl_insns = words[5];
-    const size_t header = 32 + size_t(sub_count) * 8;
-    const size_t insn_bytes = size_t(insn_count) * 44;
-    const size_t tl_table = (size_t(tl_count) + 1) * 4;
-    const size_t tl_bytes = size_t(tl_insns) * 32;
-    if (sub_count == 0 || sub_count > 256 || insn_count == 0 ||
-        insn_count > 20000 || header + insn_bytes + tl_table + tl_bytes > size) {
+    if (blob == nullptr || size < 72) return false;
+    uint32_t version = 0;
+    int16_t sub_count = 0, tl_count = 0;
+    memcpy(&version, blob, 4);
+    memcpy(&sub_count, blob + 4, 2);
+    memcpy(&tl_count, blob + 6, 2);
+    if (version != 0x800 || sub_count <= 0 || sub_count > 256 ||
+        tl_count < 1 || tl_count > 15) {
         return false;
     }
     Stage stage;
-    stage.base = blob;
-    stage.sub_start = words + 8;
-    stage.sub_count = int(sub_count);
-    stage.insns = reinterpret_cast<const EInsn *>(blob + header);
-    stage.insn_count = int(insn_count);
-    stage.timeline = reinterpret_cast<const ETL *>(blob + header + insn_bytes + tl_table);
-    stage.timeline_insn_count = int(tl_insns);
-    stage.timeline_start = reinterpret_cast<const uint32_t *>(blob + header + insn_bytes);
-    stage.timeline_count = int(tl_count);
+    stage.blob = blob;
+    stage.size = uint32_t(size);
+    stage.sub_count = sub_count;
+    stage.timeline_count = tl_count;
+    stage.sub_off = reinterpret_cast<const uint32_t *>(blob + 72);
+    stage.tl_off = reinterpret_cast<const uint32_t *>(blob + 8);
+
+    // Validate sub ranges and instruction layout within each subroutine.
+    for (uint32_t i = 0; i < stage.sub_off[0]; ++i) {
+        (void)i;
+    }
+    const size_t table_end = 72 + size_t(sub_count) * 4;
+    if (table_end > size) return false;
+    for (int i = 0; i < sub_count; ++i) {
+        const uint32_t start = stage.sub_off[i];
+        const uint32_t end = i + 1 < sub_count ? stage.sub_off[i + 1]
+                                               : stage.tl_off[0];
+        if (start < table_end || (start & 3) != 0 || end > size ||
+            end <= start) {
+            return false;
+        }
+        bool terminated = false;
+        for (uint32_t cursor = start; cursor < end;) {
+            if (end - cursor < 12) return false;
+            uint16_t isize = 0;
+            memcpy(&isize, blob + cursor + 6, 2);
+            if (isize < 12 || (isize & 3) != 0 || uint32_t(isize) > end - cursor) {
+                return false;
+            }
+            cursor += isize;
+            if (isize == 0) return false;
+        }
+        (void)terminated;
+    }
+    for (int i = 0; i < tl_count; ++i) {
+        const uint32_t start = stage.tl_off[i];
+        const uint32_t end = stage.tl_off[i + 1];
+        if (start < table_end || (start & 3) != 0 || end > size ||
+            end < start) {
+            return false;
+        }
+    }
     stage.valid = true;
     s_rt->stage = stage;
     return true;
@@ -1731,14 +1800,27 @@ bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
     s_rt = static_cast<Runtime *>(heap_caps_calloc(1, sizeof(Runtime), MALLOC_CAP_SPIRAM));
     if (s_rt == nullptr) return false;
 
+    static const char *const kNames[] = {
+        "ecl_ecldata1", "ecl_ecldata2", "ecl_ecldata3", "ecl_ecldata4a",
+        "ecl_ecldata4b", "ecl_ecldata5", "ecl_ecldata6", "ecl_ecldata7",
+        "ecl_ecldata8", "ecl_ecldata1sp", "ecl_ecldata2sp", "ecl_ecldata3sp",
+        "ecl_ecldata4asp", "ecl_ecldata4bsp", "ecl_ecldata5sp",
+        "ecl_ecldata6sp", "ecl_ecldata7sp", "ecl_ecldata8sp",
+        "ecl_ecldata_al", "ecl_ecldata_rm", "ecl_ecldata_sk",
+        "ecl_ecldata_ym", "ecl_ecldata_yy", "ecl_ecldata_yk",
+    };
     const uint16_t count = uint16_t(pack[6] | (pack[7] << 8));
     for (uint16_t i = 0; i < count; ++i) {
         const uint8_t *candidate = pack + 24 + size_t(i) * 32;
         if (uint16_t(candidate[16] | (candidate[17] << 8)) != 0xFFFF) continue;
-        int stage_no = 0;
-        if (strncmp(reinterpret_cast<const char *>(candidate), "ecl_stage1", 16) == 0) stage_no = 1;
-        else if (strncmp(reinterpret_cast<const char *>(candidate), "ecl_stage2", 16) == 0) stage_no = 2;
-        if (stage_no == 0) continue;
+        int idx = -1;
+        for (int k = 0; k < 24; ++k) {
+            if (strncmp(reinterpret_cast<const char *>(candidate), kNames[k], 16) == 0) {
+                idx = k;
+                break;
+            }
+        }
+        if (idx < 0) continue;
         const uint32_t offset = uint32_t(candidate[20]) | (uint32_t(candidate[21]) << 8) |
                                 (uint32_t(candidate[22]) << 16) |
                                 (uint32_t(candidate[23]) << 24);
@@ -1746,42 +1828,53 @@ bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
                               (uint32_t(candidate[26]) << 16) |
                               (uint32_t(candidate[27]) << 24);
         if (size_t(offset) + size <= pack_size) {
-            s_rt->blobs[stage_no] = pack + offset;
-            s_rt->blob_sizes[stage_no] = size;
+            s_rt->blobs[idx] = pack + offset;
+            s_rt->blob_sizes[idx] = size;
         }
     }
-    if (!parse_stage_blob(s_rt->blobs[1], s_rt->blob_sizes[1])) {
-        ESP_LOGE(TAG, "no compiled ECL stage1 in pack");
+    if (s_rt->blobs[0] == nullptr && s_rt->blobs[1] == nullptr) {
+        ESP_LOGE(TAG, "no ECL data in pack");
         return false;
     }
+    // Legacy alias: ecl_stage1/2 blobs from the old fixed-record compiler are
+    // ignored; raw blobs are required.
     s_rt->stage_id = 1;
-    ESP_LOGI(TAG, "stage blob loaded: %u subs, %u insns, %u timeline insns (stage2=%s)",
-             unsigned(s_rt->stage.sub_count), unsigned(s_rt->stage.insn_count),
-             unsigned(s_rt->stage.timeline_insn_count),
-             s_rt->blobs[2] != nullptr ? "yes" : "no");
+    ESP_LOGI(TAG, "ECL pack: stage1=%s stage2=%s total_blobs=%d",
+             s_rt->blobs[0] != nullptr ? "yes" : "no",
+             s_rt->blobs[1] != nullptr ? "yes" : "no", 24);
     return true;
+}
+
+int ecl_blob_index(int variant)
+{
+    static const int kMap[9] = {-1, 0, 1, 2, 3, 5, 6, 7, 8};
+    if (variant >= 1 && variant <= 8) return kMap[variant];
+    if (variant == 104) return 4;       // stage 4B
+    if (variant >= 11 && variant <= 18) return 9 + (variant - 11);
+    if (variant >= 21 && variant <= 26) return 17 + (variant - 21);
+    return -1;
 }
 
 bool ecl_stage_available(int variant)
 {
     if (s_rt == nullptr) return false;
-    if (variant == 1) return s_rt->blobs[1] != nullptr;
-    if (variant == 2) return s_rt->blobs[2] != nullptr;
-    return false;
+    const int idx = ecl_blob_index(variant);
+    return idx >= 0 && s_rt->blobs[idx] != nullptr;
 }
 
 bool ecl_stage_start(Game &g)
 {
     if (s_rt == nullptr) return false;
-    const int variant = g.stage_variant == 2 ? 2 : 1;
-    if (!parse_stage_blob(s_rt->blobs[variant], s_rt->blob_sizes[variant])) {
+    const int variant = g.stage_variant;
+    const int idx = ecl_blob_index(variant);
+    if (idx < 0 || !parse_stage_blob(s_rt->blobs[idx], s_rt->blob_sizes[idx])) {
         ESP_LOGE(TAG, "stage %d blob missing", variant);
         return false;
     }
-    s_rt->stage_id = variant;
+    s_rt->stage_id = variant == 104 ? 4 : (variant > 18 ? 1 : (variant % 10));
     memset(s_rt->ents, 0, sizeof(s_rt->ents));
     memset(s_rt->boss_slots, 0, sizeof(s_rt->boss_slots));
-    s_rt->tl_pc = 0;
+    s_rt->tl_pc = int32_t(s_rt->stage.tl_off[0]);
     s_rt->tl_timer = 0;
     s_rt->tl_done = false;
     s_rt->done_timer = 0;
@@ -1929,14 +2022,14 @@ void ecl_debug_summary(char *out, size_t size)
     }
     int written = 0;
     int shown = 0;
-    const ETL *cur = (s_rt->tl_pc < s_rt->stage.timeline_insn_count)
-                         ? &s_rt->stage.timeline[s_rt->tl_pc]
-                         : nullptr;
+    const bool has_cur = s_rt->tl_pc >= 0 &&
+                         uint32_t(s_rt->tl_pc) + 8 <= s_rt->stage.size;
+    const ETL cur = has_cur ? tl_at(s_rt->stage, s_rt->tl_pc) : ETL{};
     written += snprintf(out + written, size - written,
-                        "tl=%d/%d t=%d cur=(t%d op%d) done=%d |",
-                        s_rt->tl_pc, s_rt->stage.timeline_insn_count,
-                        s_rt->tl_timer, cur ? cur->time : -99,
-                        cur ? cur->op : -1, s_rt->tl_done ? 1 : 0);
+                        "tl@%d/%u t=%d cur=(t%d op%d) done=%d |",
+                        s_rt->tl_pc, unsigned(s_rt->stage.size),
+                        s_rt->tl_timer, has_cur ? cur.time : -99,
+                        has_cur ? cur.op : -1, s_rt->tl_done ? 1 : 0);
     for (int i = 0; i < kMaxEcl && shown < 5; ++i) {
         EState &st = s_rt->ents[i];
         if (!st.used) continue;

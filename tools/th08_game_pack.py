@@ -399,19 +399,25 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001 - keep the pack build usable
             print(f"sfx skipped {archive_name}: {exc}")
 
-    # --- compiled stage scripts -------------------------------------------
-    try:
-        from th08_ecl import compile_stage, load as load_ecl
-        for stage_no, ecl_name in ((1, "ecldata1.ecl"), (2, "ecldata2.ecl")):
-            try:
-                ecl = load_ecl(args.archive, ecl_name)
-                blob, notes = compile_stage(ecl)
-                pack.add_blob(f"ecl_stage{stage_no}", blob)
-                print(f"ecl stage{stage_no}: {len(blob)} bytes")
-            except Exception as exc:  # noqa: BLE001
-                print(f"ecl stage{stage_no} skipped: {exc}")
-    except Exception as exc:  # noqa: BLE001
-        print(f"ecl compile skipped: {exc}")
+    # --- original ECL scripts (raw, byte-offset format) -------------------
+    ecl_names = (
+        "ecldata1", "ecldata2", "ecldata3", "ecldata4a", "ecldata4b",
+        "ecldata5", "ecldata6", "ecldata7", "ecldata8",
+        "ecldata1sp", "ecldata2sp", "ecldata3sp", "ecldata4asp",
+        "ecldata4bsp", "ecldata5sp", "ecldata6sp", "ecldata7sp",
+        "ecldata8sp", "ecldata_al", "ecldata_rm", "ecldata_sk",
+        "ecldata_ym", "ecldata_yy", "ecldata_yk",
+    )
+    ecl_total = 0
+    for stem in ecl_names:
+        name = stem + ".ecl"
+        if name not in archive.entries:
+            print(f"ecl missing in archive: {name}")
+            continue
+        data = archive.read(name)
+        pack.add_blob(f"ecl_{stem}", data)
+        ecl_total += len(data)
+    print(f"ecl raw: {len(ecl_names)} files, {ecl_total} bytes")
 
     # --- font --------------------------------------------------------------
     font_block = bake_font(args.font, 8, 14, 12)
