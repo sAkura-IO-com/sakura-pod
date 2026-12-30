@@ -146,7 +146,7 @@ struct Player {
     float option_angle = 0, orbit_angle = 0;
 };
 
-enum class Mode : uint8_t { Title, Playing, Paused, GameOver, Clear, Settings };
+enum class Mode : uint8_t { Title, StageSelect, Playing, Paused, GameOver, Clear, Settings };
 
 struct Settings {
     uint8_t difficulty = 1;   // 0 easy, 1 normal, 2 hard, 3 lunatic

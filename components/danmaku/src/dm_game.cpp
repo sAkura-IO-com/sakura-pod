@@ -1489,19 +1489,34 @@ void handle_input(Game &g, const Input &in)
 {
     if (g.mode == Mode::Title) {
         if (in.pressed) {
-            if (in.y >= 280.0f && in.y < 324.0f) {
-                game_start_stage(0);
-            } else if (in.y >= 328.0f && in.y < 372.0f) {
+            if (in.y >= 262.0f && in.y < 310.0f) {
                 game_start_stage(1);
-            } else if (in.y >= 376.0f && in.y < 420.0f) {
-                game_start_stage(2);
-            } else if (in.y >= 424.0f) {
-                if (in.x < 120.0f) {
-                    g.exit_requested = true;
-                } else if (in.x < 345.0f) {
-                    g.settings_from = 0;
-                    g.mode = Mode::Settings;
-                }
+            } else if (in.y >= 318.0f && in.y < 366.0f) {
+                g.mode = Mode::StageSelect;
+            } else if (in.y >= 374.0f && in.y < 422.0f) {
+                g.settings_from = 0;
+                g.mode = Mode::Settings;
+            } else if (in.y >= 430.0f) {
+                g.exit_requested = true;
+            }
+        }
+        return;
+    }
+    if (g.mode == Mode::StageSelect) {
+        if (in.pressed) {
+            static const int kVariant[3][3] = {
+                {1, 2, 3}, {4, 104, 5}, {6, 7, 8},
+            };
+            if (in.y >= 396.0f) {
+                g.mode = Mode::Title;
+                return;
+            }
+            const int row = int((in.y - 168.0f) / 74.0f);
+            const int col = in.x < 166.0f ? 0 : (in.x < 310.0f ? 1 : 2);
+            if (row >= 0 && row < 3 && in.y >= 168.0f) {
+                const int variant = kVariant[row][col];
+                if (variant > 0 && variant <= 8) game_start_stage(variant);
+                else if (variant == 104) game_start_stage(104);
             }
         }
         return;
@@ -1515,7 +1530,30 @@ void handle_input(Game &g, const Input &in)
     }
     if (g.mode == Mode::Clear) {
         g.clear_frame++;
-        if (in.pressed && g.clear_frame > 60) game_reset_to_title();
+        if (in.pressed && g.clear_frame > 60) {
+            int next = 0;
+            const int cur = g.stage_variant;
+            if (cur >= 1 && cur <= 3) next = cur + 1;
+            else if (cur == 4 || cur == 104) next = 5;
+            else if (cur >= 5 && cur <= 7) next = cur + 1;
+            if (next >= 1 && next <= 8) {
+                const int character = g.character;
+                game_start_stage(next);
+                g.character = character;
+                shots_reset(g);
+                if (g.character < 4) {
+                    g.shot_data[0] = g.assets.sht[g.character * 2];
+                    g.shot_data[1] = g.assets.sht[g.character * 2 + 1];
+                } else {
+                    const int k = g.character - 4;
+                    g.shot_data[0] = g.shot_data[1] =
+                        (k < 8) ? g.assets.sht[k] : nullptr;
+                }
+                shots_load(g);
+            } else {
+                game_reset_to_title();
+            }
+        }
         return;
     }
     if (g.mode == Mode::Settings) {
@@ -1805,13 +1843,30 @@ void draw_title(Game &g)
     char buffer[48];
     snprintf(buffer, sizeof(buffer), "HI SCORE  %08u", unsigned(g.high_score));
     gfx_text_center(g.assets.font, buffer, kScreenW / 2, 262, C_GRAY, 1);
-    draw_button(80, 280, 300, 44, "SAKURA STAGE", C_WHITE, 2);
-    draw_button(80, 328, 300, 44, "ORIGINAL STAGE 1", C_CYAN, 2);
-    if (g.assets.has_stage2) {
-        draw_button(80, 376, 300, 44, "ORIGINAL STAGE 2", C_CYAN, 2);
+    draw_button(80, 262, 300, 48, "GAME START", C_CYAN, 2);
+    draw_button(80, 318, 300, 48, "STAGE SELECT", C_WHITE, 2);
+    draw_button(80, 374, 300, 48, "SETTINGS", C_GRAY, 2);
+    draw_button(165, 430, 130, 26, "EXIT", C_DIM, 1);
+}
+
+void draw_stage_select(Game &g)
+{
+    const Font &font = g.assets.font;
+    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen,
+             0, 0);
+    gfx_text_center(font, "STAGE SELECT", kScreenW / 2, 100, C_WHITE, 2);
+    static const char *const kLabels[9] = {
+        "STAGE 1", "STAGE 2", "STAGE 3", "STAGE 4A", "STAGE 4B", "STAGE 5",
+        "STAGE 6", "STAGE 7", "STAGE 8",
+    };
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            const int i = row * 3 + col;
+            draw_button(20 + col * 145, 168 + row * 74, 130, 58, kLabels[i],
+                        C_CYAN, 1);
+        }
     }
-    draw_button(20, 424, 90, 30, "EXIT", C_DIM, 1);
-    draw_button(130, 424, 200, 30, "SETTINGS", C_GRAY, 1);
+    draw_button(130, 404, 200, 44, "BACK", C_WHITE, 2);
 }
 
 void draw_settings(Game &g)
@@ -1871,6 +1926,10 @@ void game_render(uint16_t *framebuffer)
     }
     if (g.mode == Mode::Settings) {
         draw_settings(g);
+        return;
+    }
+    if (g.mode == Mode::StageSelect) {
+        draw_stage_select(g);
         return;
     }
 

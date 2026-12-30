@@ -110,3 +110,19 @@ Stage1/2 能运行，但 Stage3–8 需要补激光、异步脚本、中断、�
    （角色/难度/练习/Replay/Music Room/Options）。
 3. **P2 扩展**：12 套自机与专属 BOMB、Replay 录放、多角色/难度存档与统计、
    高弹量/Lunatic 性能优化。
+
+## 2026-12-31 更新
+
+- ECL：24 份原版脚本可直接运行；激光/异步/中断/原生回调/Rank/保护/清敌/
+  符卡载荷已实现，Stage 1–8 自动演练 1800 帧无 unsupported。拖尾 157 仍为桩，
+  原生回调 4/7/9/11/12/14/16/21/25/27/28/29 仅占位（弹幕变换/巨激光）。
+- 自机：`.sht` 射击流全量数据驱动；BOMB 仍为通用炸弹（各角色专属 BOMB、
+  死亡炸弹、Last Spell 版未做）；形态切换=SLOW 键（focus），人妖槽已加但
+  阈值与演出简化；自机死亡掉 P 规则未对齐原版。
+- 道具/时间：9 类道具、Time Orb、点值成长、Point Extend、人妖加成已做；
+  Last Spell 判定/夜 Bonus/小时钟演出未做。
+- 渲染：仍为提取图集近似（各面 Boss/敌人 ANM、背景动画、符卡背景、魔法阵、
+  HUD 原版外观均未做）；中文字形图集只覆盖符卡名/所有者用字。
+- 菜单：标题 + 关卡选择 + 设置 + 暂停/结算（简易）；角色选择、难度选择、
+  Practice/Spell Practice/Replay/Music Room/Options/Result/Ending 未做。
+- 音频：仍为 9 音效 + 3 首 BGM；Boss 曲切换/其余音效/Music Room 未做。
