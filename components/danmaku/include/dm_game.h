@@ -73,6 +73,33 @@ struct Shot {
     int dmg;
 };
 
+constexpr int kMaxPlayerShots = 128;
+
+// One live player shot (bullet, option shot or laser) from the .sht streams.
+struct PlayerShot {
+    float x = 0, y = 0, vx = 0, vy = 0;
+    float size_x = 0, size_y = 0;
+    float angle = 0, speed = 0;
+    int16_t damage = 0, kind = 0, state = 0, focused = 0;
+    uint8_t update = 0, draw = 0, hit = 0, gauge_bonus = 0;
+    int16_t timer = 0, animation_index = 0, laser_slot = 0, interval = 0;
+    const uint8_t *def = nullptr;   // raw 56-byte ShotDefinition
+    float history[64] = {};         // option-laser trail (x,y pairs)
+    float scale_y = 0;
+};
+
+struct PlayerShotLaserSlot {
+    int16_t timer = 0;
+    int16_t shot = -1;
+    const uint8_t *def = nullptr;
+};
+
+struct ShotStreamRT {
+    int32_t power_limit = 0;
+    const uint8_t *defs = nullptr;
+    int32_t count = 0;
+};
+
 struct Item {
     float x, y, vx, vy;
     const Sprite *spr;
@@ -110,6 +137,10 @@ struct Player {
     int anim_timer;
     int death_timer;
     bool focus;
+    int shooting_timer = -1;
+    PlayerShotLaserSlot lasers[3];
+    float options[4][2] = {};
+    float option_angle = 0, orbit_angle = 0;
 };
 
 enum class Mode : uint8_t { Title, Playing, Paused, GameOver, Clear, Settings };
@@ -165,6 +196,7 @@ struct Assets {
     uint16_t *bg_ram = nullptr;
     uint16_t *bg2_ram = nullptr;
     bool has_stage2 = false;
+    const uint8_t *sht[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     bool valid = false;
 };
 
@@ -178,6 +210,12 @@ struct Game {
     Enemy enemies[kMaxEnemies];
     Shot shots[kMaxShots];
     int shot_count = 0;
+    PlayerShot pshots[kMaxPlayerShots];
+    const uint8_t *shot_data[2] = {nullptr, nullptr};  // unfocused / focused .sht
+    int character = 0;                                 // 0..11
+    ShotStreamRT shot_streams[2][16];
+    int shot_stream_count[2] = {0, 0};
+    bool shots_ready = false;
     Item items[kMaxItems];
     Laser lasers[kMaxLasers];
     Particle particles[kMaxParticles];

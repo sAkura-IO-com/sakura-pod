@@ -8,6 +8,7 @@ SOURCES := main.cpp \
            $(ROOT)/components/danmaku/src/dm_gfx.cpp \
            $(ROOT)/components/danmaku/src/dm_game.cpp \
            $(ROOT)/components/danmaku/src/dm_ecl.cpp \
+           $(ROOT)/components/danmaku/src/dm_shots.cpp \
            $(ROOT)/components/danmaku/src/dm_stage1.cpp
 
 dm_sim: $(SOURCES)

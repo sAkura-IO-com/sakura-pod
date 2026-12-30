@@ -475,6 +475,15 @@ def main() -> None:
         ecl_total += len(data)
     print(f"ecl raw: {len(ecl_names)} files, {ecl_total} bytes")
 
+    # --- player shot definitions (.sht) -----------------------------------
+    for stem in ("ply00a", "ply00as", "ply01a", "ply01as", "ply02a",
+                 "ply02as", "ply03a", "ply03as"):
+        name = stem + ".sht"
+        if name in archive.entries:
+            pack.add_blob("sht_" + stem, archive.read(name))
+        else:
+            print(f"sht missing in archive: {name}")
+
     # --- spell cards + CJK glyphs ------------------------------------------
     try:
         spell_blob, spell_chars = build_spell_table(archive)

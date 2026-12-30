@@ -1347,6 +1347,8 @@ void exec_scene(Access a, EState &st, const EInsn &ins, Game &g)
     const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
     const auto f = [&](uint32_t x) { return float_operand(a, ins, x); };
     switch (ins.op) {
+        case 157:
+            break;
         case 95: {
             // Clear all enemies (with cancel score) except the caller.
             for (int i = 0; i < kMaxEcl; ++i) {
@@ -1602,7 +1604,7 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
         case 0:
         case 3:
             return true;
-        case 65535:
+        case -1:
         case 1:
             ctx.finished = true;
             return true;
@@ -1900,7 +1902,7 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
         case 166: case 169: case 173:
             exec_control(a, st, ins);
             return true;
-        case 124:
+        case 95: case 124: case 128: case 157:
         case 139: case 140: case 141: case 142: case 146: case 147:
         case 148: case 158: case 161: case 162: case 163: case 164:
         case 168: case 174: case 176: case 179: case 180: case 181:
@@ -2351,6 +2353,25 @@ void ecl_enemy_defeated(Game &g, Enemy &e)
     if (e.ecl_slot >= 0 && e.ecl_slot < kMaxEcl && s_rt != nullptr) {
         st = &s_rt->ents[e.ecl_slot];
     }
+    // Life thresholds run before a boss can die: if the damage this tick
+    // dropped hp past a threshold, clamp hp to the threshold and start the
+    // phase subroutine instead of killing the enemy.
+    if (st != nullptr) {
+        for (int i = 0; i < 4; ++i) {
+            if (st->thresholds[i] >= 0 && st->life <= st->thresholds[i] &&
+                st->threshold_subs[i] >= 0) {
+                const int32_t thr = st->thresholds[i];
+                const int sub = st->threshold_subs[i];
+                st->thresholds[i] = -1;
+                st->life = thr;
+                e.hp = thr;
+                clear_enemy_bullets(g, true);
+                clear_ctx(st->ctx);
+                start_sub(st->ctx, sub);
+                return;
+            }
+        }
+    }
     spawn_burst(g, e.x, e.y, e.boss ? rgb(240, 110, 220) : rgb(255, 160, 60),
                 e.boss ? 30 : 6,
                 e.boss ? 7.0f : 3.2f);
@@ -2399,9 +2420,10 @@ void ecl_debug_summary(char *out, size_t size)
         if (!st.used) continue;
         written += snprintf(out + written, size - written,
                             " #%d sub=%d t=%d pc=%d (%.1f,%.1f) sp=%.2f mode=%u "
-                            "life=%d",
+                            "life=%d thr=%d/%d ts=%d",
                             i, st.ctx.sub, st.ctx.timer, st.ctx.pc, st.x, st.y,
-                            st.speed, (st.flags >> 12) & 3, st.life);
+                            st.speed, (st.flags >> 12) & 3, st.life,
+                            st.thresholds[0], st.threshold_subs[0], st.thresholds[1]);
         shown++;
     }
     if (written <= 0) out[0] = '\0';

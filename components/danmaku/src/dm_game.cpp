@@ -226,6 +226,17 @@ bool game_init(const uint8_t *pack, size_t pack_size)
                 a.cjk_h = uint16_t(payload[2] | (payload[3] << 8));
                 a.cjk_count = uint16_t(payload[4] | (payload[5] << 8));
             }
+        } else if (strncmp(name, "sht_ply", 7) == 0) {
+            static const char *const kShtNames[8] = {
+                "sht_ply00a", "sht_ply00as", "sht_ply01a", "sht_ply01as",
+                "sht_ply02a", "sht_ply02as", "sht_ply03a", "sht_ply03as",
+            };
+            for (int k = 0; k < 8; ++k) {
+                if (strncmp(name, kShtNames[k], 16) == 0) {
+                    a.sht[k] = payload;
+                    break;
+                }
+            }
         }
     }
 
@@ -608,6 +619,17 @@ void game_start_stage(int variant)
     g.player.shot_timer = 0;
     g.player.anim_timer = 0;
     g.player.death_timer = 0;
+    g.player.shooting_timer = -1;
+    shots_reset(g);
+    // Character -> .sht pair (teams 0..3 use plyNN a/as, solos 4..11 one file).
+    if (g.character < 4) {
+        g.shot_data[0] = g.assets.sht[g.character * 2];
+        g.shot_data[1] = g.assets.sht[g.character * 2 + 1];
+    } else {
+        const int k = g.character - 4;
+        g.shot_data[0] = g.shot_data[1] = (k < 8) ? g.assets.sht[k] : nullptr;
+    }
+    shots_load(g);
     if (variant >= 1) {
         if (!ecl_stage_start(g)) {
             ESP_LOGE(TAG, "ECL stage %d unavailable", variant);
@@ -702,21 +724,7 @@ void update_player(Game &g)
 
     p.shot_timer++;
     p.anim_timer++;
-    if (p.shot_timer >= 4) {
-        p.shot_timer = 0;
-        if (p.death_timer == 0) fire_player_shots(g);
-    }
-    for (int i = 0; i < g.shot_count; ++i) {
-        Shot &s = g.shots[i];
-        s.y += s.vy;
-    }
-    int dst = 0;
-    for (int i = 0; i < g.shot_count; ++i) {
-        if (g.shots[i].y < -20.0f) continue;
-        if (dst != i) g.shots[dst] = g.shots[i];
-        ++dst;
-    }
-    g.shot_count = dst;
+    (void)fire_player_shots;
 }
 
 }  // namespace
@@ -1001,30 +1009,12 @@ void update_bullets(Game &g)
 
 void update_shots(Game &g)
 {
-    for (int i = 0; i < g.shot_count; ++i) {
-        Shot &s = g.shots[i];
-        for (int j = 0; j < kMaxEnemies; ++j) {
-            Enemy &e = g.enemies[j];
-            if (!e.alive) continue;
-            const float dx = e.x - s.x;
-            const float dy = e.y - s.y;
-            const float r = float(e.hit_r) + 6.0f;
-            if (length2(dx, dy) < r * r) {
-                e.hp -= s.dmg;
-                e.flash = 3;
-                g.sfx_seq[SFX_HIT]++;
-                s.y = -100.0f;
-                break;
-            }
-        }
+    if (!shots_ready(g)) return;
+    for (int i = 0; i < kMaxEnemies; ++i) {
+        Enemy &e = g.enemies[i];
+        if (!e.alive) continue;
+        shots_damage_enemy(g, e);
     }
-    int dst = 0;
-    for (int i = 0; i < g.shot_count; ++i) {
-        if (g.shots[i].y < -20.0f) continue;
-        if (dst != i) g.shots[dst] = g.shots[i];
-        ++dst;
-    }
-    g.shot_count = dst;
 }
 
 }  // namespace
@@ -1368,6 +1358,7 @@ void game_update(const Input &input)
         case Mode::Playing:
             g.frame++;
             update_player(g);
+            shots_tick(g);
             update_enemies(g);
             update_bullets(g);
             if (g.mode == Mode::Playing) laser_update(g);
@@ -1668,12 +1659,7 @@ void game_render(uint16_t *framebuffer)
         gfx_blit(spr, int(e.x) - spr.w / 2, int(e.y) - spr.h / 2);
     }
 
-    // player shots
-    for (int i = 0; i < g.shot_count; ++i) {
-        const Shot &s = g.shots[i];
-        const Sprite &spr = g.assets.b8[7];
-        gfx_blit(spr, int(s.x) - 4, int(s.y) - 4);
-    }
+    shots_render(g);
 
     draw_player(g);
 

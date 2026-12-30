@@ -39,6 +39,14 @@ Enemy *find_boss(Game &g);
 void spawn_item(Game &g, float x, float y, int kind);
 Laser *laser_create(Game &g);
 void laser_update(Game &g);
+
+/* Player shot system (.sht streams) --------------------------------------- */
+void shots_load(Game &g);
+void shots_reset(Game &g);
+void shots_tick(Game &g);
+bool shots_ready(const Game &g);
+void shots_damage_enemy(Game &g, Enemy &e);
+void shots_render(Game &g);
 void spawn_burst(Game &g, float x, float y, uint16_t color, int count,
                  float speed);
 void set_banner(Game &g, const char *top, const char *bottom, int frames);
