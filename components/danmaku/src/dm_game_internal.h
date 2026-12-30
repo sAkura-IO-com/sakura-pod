@@ -54,6 +54,8 @@ void game_add_time_orbs(Game &g, int value);
 void gauge_tick(Game &g);
 bool gauge_human_bonus(const Game &g);
 bool gauge_youkai_bonus(const Game &g);
+struct GaugeCfg { int minimum; int maximum; int human_bonus; int youkai_bonus; int human; int youkai; };
+GaugeCfg gauge_config(int character);
 void spawn_burst(Game &g, float x, float y, uint16_t color, int count,
                  float speed);
 void set_banner(Game &g, const char *top, const char *bottom, int frames);

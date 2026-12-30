@@ -1246,8 +1246,41 @@ void laser_update(Game &g)
     }
 }
 
-bool gauge_human_bonus(const Game &g) { return g.gauge <= -8000; }
-bool gauge_youkai_bonus(const Game &g) { return g.gauge >= 8000; }
+GaugeCfg gauge_config(int character)
+{
+    GaugeCfg c{-10000, 10000, -8000, 8000, -2000, 2000};
+    if (character == 3) {
+        c.minimum = -5000;
+        c.human_bonus = -3000;
+    } else if (character == 10) {
+        c.minimum = -5000;
+        c.human_bonus = -3000;
+        c.maximum = 5000;
+        c.youkai_bonus = 3000;
+    } else if (character >= 4) {
+        if (character & 1) {
+            c.minimum = -2000;
+            c.human = -2001;
+        } else {
+            c.maximum = 2000;
+            c.youkai = 2001;
+            c.human_bonus = -99999;
+            c.youkai_bonus = 99999;
+        }
+    }
+    return c;
+}
+
+bool gauge_human_bonus(const Game &g)
+{
+    const GaugeCfg c = gauge_config(g.character);
+    return g.gauge <= c.human_bonus;
+}
+bool gauge_youkai_bonus(const Game &g)
+{
+    const GaugeCfg c = gauge_config(g.character);
+    return g.gauge >= c.youkai_bonus;
+}
 
 namespace {
 void add_time_orbs_internal(Game &g, int value);
@@ -1371,8 +1404,9 @@ void item_time_orb(Game &g, Item *it)
     // gauge towards youkai and vice versa.
     if (g.player.death_timer == 0) {
         g.gauge += g.player.focus ? 111 : -111;
-        if (g.gauge > 10000) g.gauge = 10000;
-        if (g.gauge < -10000) g.gauge = -10000;
+        const GaugeCfg cfg = gauge_config(g.character);
+        if (g.gauge > cfg.maximum) g.gauge = cfg.maximum;
+        if (g.gauge < cfg.minimum) g.gauge = cfg.minimum;
     }
 }
 
@@ -1419,8 +1453,9 @@ void gauge_tick_impl(Game &g)
         else if (g.gauge < -9) g.gauge += 2;
         else g.gauge = 0;
     }
-    if (g.gauge > 10000) g.gauge = 10000;
-    if (g.gauge < -10000) g.gauge = -10000;
+    const GaugeCfg cfg = gauge_config(g.character);
+    if (g.gauge > cfg.maximum) g.gauge = cfg.maximum;
+    if (g.gauge < cfg.minimum) g.gauge = cfg.minimum;
 }
 
 void item_tick_impl(Game &g)
@@ -1928,6 +1963,33 @@ void draw_hud(Game &g)
                        120);
         gfx_text_center(font, g.player.focus ? "FAST" : "SLOW", int(kBtnSlowX),
                         int(kBtnSlowY) - 7, g.player.focus ? C_YELLOW : C_WHITE);
+    }
+
+    // Human/youkai gauge: a thin bar above the bottom strip, filled from the
+    // centre (right = youkai, left = human).
+    if (g.mode == Mode::Playing) {
+        const int gx = 160, gw = 140, gy = kScreenH - 38, gh = 5;
+        gfx_fill(gx - 2, gy - 2, gw + 4, gh + 4, COL(20, 20, 26));
+        gfx_fill(gx, gy, gw, gh, COL(60, 60, 70));
+        const GaugeCfg cfg = gauge_config(g.character);
+        const int mid = gx + gw / 2;
+        if (g.gauge > 0) {
+            const int span = cfg.maximum > 0 ? cfg.maximum : 10000;
+            int w = gw / 2 * (g.gauge > span ? span : g.gauge) / span;
+            if (w < 0) w = 0;
+            gfx_fill(mid, gy, w, gh, gauge_youkai_bonus(g) ? C_YELLOW : C_MAGENTA);
+        } else if (g.gauge < 0) {
+            const int span = cfg.minimum < 0 ? -cfg.minimum : 10000;
+            int w = gw / 2 * (-g.gauge > span ? span : -g.gauge) / span;
+            if (w < 0) w = 0;
+            gfx_fill(mid - w, gy, w, gh, gauge_human_bonus(g) ? C_YELLOW : C_CYAN);
+        }
+    }
+    if (g.spell_active) {
+        char bonus_text[32];
+        snprintf(bonus_text, sizeof(bonus_text), "BONUS %u",
+                 unsigned(g.spell_bonus_cur));
+        gfx_text_center(font, bonus_text, kScreenW / 2, 440 + 0, C_YELLOW);
     }
 
     // Boss gauge
