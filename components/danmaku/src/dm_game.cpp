@@ -208,6 +208,27 @@ bool game_init(const uint8_t *pack, size_t pack_size)
     ok &= load_sprite(g, pack, entries, count, "logo", a.logo);
     ok &= load_sprite(g, pack, entries, count, "bg", a.bg_screen);
 
+    // Named data blobs (raw ECL, spell table, CJK glyphs, ...).
+    for (uint32_t i = 0; i < count; ++i) {
+        const PackEntryRaw &e = entries[i];
+        if (e.w != 0xFFFF) continue;
+        const char *name = e.name;
+        const uint8_t *payload = pack + e.pix;
+        const uint32_t size = e.mask;
+        if (strncmp(name, "spell_table", 16) == 0) {
+            a.spell_table = payload;
+            a.spell_table_size = size;
+        } else if (strncmp(name, "cjk_font", 16) == 0) {
+            a.cjk_blob = payload;
+            a.cjk_size = size;
+            if (size >= 6) {
+                a.cjk_w = uint16_t(payload[0] | (payload[1] << 8));
+                a.cjk_h = uint16_t(payload[2] | (payload[3] << 8));
+                a.cjk_count = uint16_t(payload[4] | (payload[5] << 8));
+            }
+        }
+    }
+
     uint16_t glyph_count = uint16_t(pack[font_offset] | (pack[font_offset + 1] << 8));
     uint16_t glyph_w = uint16_t(pack[font_offset + 2] | (pack[font_offset + 3] << 8));
     uint16_t glyph_h = uint16_t(pack[font_offset + 4] | (pack[font_offset + 5] << 8));
@@ -319,6 +340,35 @@ Settings &game_settings() { return s_game->settings; }
 void game_settings_changed(bool mark_dirty)
 {
     if (s_game != nullptr) s_game->settings_dirty = mark_dirty;
+}
+
+static const uint8_t *spell_record(int number)
+{
+    if (s_game == nullptr) return nullptr;
+    const Assets &a = s_game->assets;
+    if (a.spell_table == nullptr || a.spell_table_size < 4) return nullptr;
+    uint32_t count = 0;
+    memcpy(&count, a.spell_table, 4);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t off = 4 + i * 104;
+        if (off + 104 > a.spell_table_size) break;
+        uint16_t num = 0;
+        memcpy(&num, a.spell_table + off, 2);
+        if (int(num) == number) return a.spell_table + off;
+    }
+    return nullptr;
+}
+
+const char *spell_card_name(int number)
+{
+    const uint8_t *rec = spell_record(number);
+    return rec != nullptr ? reinterpret_cast<const char *>(rec + 8) : nullptr;
+}
+
+const char *spell_card_owner(int number)
+{
+    const uint8_t *rec = spell_record(number);
+    return rec != nullptr ? reinterpret_cast<const char *>(rec + 72) : nullptr;
 }
 
 void game_set_high_score(uint32_t value) { s_game->high_score = value; }
@@ -1349,6 +1399,76 @@ void game_update(const Input &input)
 
 namespace {
 
+// Decode one UTF-8 codepoint, advancing `p`.
+int utf8_next(const char *&p)
+{
+    const unsigned char c = static_cast<unsigned char>(*p);
+    if (c < 0x80) { ++p; return c; }
+    int extra = 0, cp = 0;
+    if ((c & 0xE0) == 0xC0) { extra = 1; cp = c & 0x1F; }
+    else if ((c & 0xF0) == 0xE0) { extra = 2; cp = c & 0x0F; }
+    else if ((c & 0xF8) == 0xF0) { extra = 3; cp = c & 0x07; }
+    else { ++p; return '?'; }
+    ++p;
+    for (int i = 0; i < extra && (*p & 0xC0) == 0x80; ++i, ++p) {
+        cp = (cp << 6) | (*p & 0x3F);
+    }
+    return cp;
+}
+
+const uint8_t *cjk_glyph(const Assets &a, int cp)
+{
+    if (a.cjk_blob == nullptr || a.cjk_count == 0) return nullptr;
+    const size_t cell = size_t(a.cjk_w) * a.cjk_h;
+    const uint8_t *p = a.cjk_blob + 6;
+    for (uint16_t i = 0; i < a.cjk_count; ++i) {
+        uint32_t code = 0;
+        memcpy(&code, p, 4);
+        if (int(code) == cp) return p + 4;
+        p += 4 + cell;
+    }
+    return nullptr;
+}
+
+int utf8_width(const Assets &a, const char *text)
+{
+    int w = 0;
+    const char *p = text;
+    while (p != nullptr && *p != '\0') {
+        const int cp = utf8_next(p);
+        w += cp < 128 ? a.font.w : a.cjk_w;
+    }
+    return w;
+}
+
+void utf8_draw(const Assets &a, const char *text, int x, int y, uint16_t color)
+{
+    const char *p = text;
+    while (p != nullptr && *p != '\0') {
+        const int cp = utf8_next(p);
+        if (cp < 128) {
+            char one[2] = {char(cp), '\0'};
+            gfx_text(a.font, one, x, y, color);
+            x += a.font.w;
+        } else {
+            const uint8_t *glyph = cjk_glyph(a, cp);
+            if (glyph != nullptr) {
+                for (int gy = 0; gy < a.cjk_h; ++gy) {
+                    for (int gx = 0; gx < a.cjk_w; ++gx) {
+                        if (glyph[gy * a.cjk_w + gx]) gfx_px(x + gx, y + gy, color);
+                    }
+                }
+            }
+            x += a.cjk_w;
+        }
+    }
+}
+
+void utf8_center(const Assets &a, const char *text, int cx, int y, uint16_t color)
+{
+    utf8_draw(a, text, cx - utf8_width(a, text) / 2, y, color);
+}
+
 void draw_button(int x, int y, int w, int h, const char *label, uint16_t color,
                  int scale)
 {
@@ -1413,9 +1533,9 @@ void draw_hud(Game &g)
         const char *name = g.boss_name != nullptr
                                ? g.boss_name
                                : kBossSpell[boss->phase < 4 ? boss->phase : 0];
-        gfx_text_center(font, name, kScreenW / 2, y + 14, C_WHITE);
+        utf8_center(g.assets, name, kScreenW / 2, y + 16, C_WHITE);
         if (g.spell_name != nullptr && g.spell_timer > 0) {
-            gfx_text_center(font, g.spell_name, kScreenW / 2, y + 30, C_MAGENTA);
+            utf8_center(g.assets, g.spell_name, kScreenW / 2, y + 32, C_MAGENTA);
         }
     }
 }
@@ -1424,12 +1544,10 @@ void draw_banner(Game &g)
 {
     if (g.banner_timer <= 0 || g.mode != Mode::Playing) return;
     if (g.banner_top != nullptr) {
-        gfx_text_center(g.assets.font, g.banner_top, kScreenW / 2, 150, C_WHITE,
-                        2);
+        utf8_center(g.assets, g.banner_top, kScreenW / 2, 150, C_WHITE);
     }
     if (g.banner_bottom != nullptr) {
-        gfx_text_center(g.assets.font, g.banner_bottom, kScreenW / 2, 190, C_GRAY,
-                        1);
+        utf8_center(g.assets, g.banner_bottom, kScreenW / 2, 180, C_GRAY);
     }
 }
 

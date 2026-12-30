@@ -302,6 +302,62 @@ def bake_font(path: str, cell_w: int, cell_h: int, size: int) -> bytes:
     return header + bytes(glyphs)
 
 
+
+# ---------------------------------------------------------------------------
+# Spell card table + CJK glyphs
+# ---------------------------------------------------------------------------
+
+CJK_FONT = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
+
+
+def build_spell_table(archive: Archive) -> tuple[bytes, str]:
+    """Decode every op122 spell declaration (GBK localized names/owners)."""
+    from th08_ecl import Ecl  # local import to keep startup light
+    spells: dict[int, tuple[str, str, int, int]] = {}
+    for name in sorted(archive.entries):
+        if not name.endswith(".ecl"):
+            continue
+        try:
+            ecl = Ecl(archive.read(name))
+        except Exception:
+            continue
+        for sub in ecl.subs:
+            for ins in sub:
+                if ins.opcode != 122 or len(ins.args) < 58:
+                    continue
+                raw = b"".join(int(a).to_bytes(4, "little") for a in ins.args)
+                portrait, number, bonus = struct.unpack_from("<hHI", raw, 0)
+                raw_name = bytes(b ^ 0xAA for b in raw[8:56]).split(b"\0")[0]
+                raw_owner = bytes(b ^ 0xBB for b in raw[56:104]).split(b"\0")[0]
+                text = raw_name.decode("gb18030", "replace")
+                owner = raw_owner.decode("gb18030", "replace")
+                spells.setdefault(number, (text, owner, bonus, portrait))
+    records = bytearray(struct.pack("<I", len(spells)))
+    chars: set[str] = set()
+    for number in sorted(spells):
+        text, owner, bonus, portrait = spells[number]
+        nb = text.encode("utf-8")[:63]
+        ob = owner.encode("utf-8")[:31]
+        chars |= set(text) | set(owner)
+        records += struct.pack("<HHI64s32s", number, portrait & 0xFFFF,
+                               bonus & 0xFFFFFFFF, nb, ob)
+    return bytes(records), "".join(sorted(c for c in chars if ord(c) >= 128))
+
+
+def bake_cjk_glyphs(chars: str, cell: int = 14, size: int = 13) -> bytes:
+    from PIL import Image, ImageDraw, ImageFont
+    font = ImageFont.truetype(CJK_FONT, size)
+    out = bytearray(struct.pack("<HHH", cell, cell, len(chars)))
+    canvas = Image.new("L", (cell * 2, cell * 2), 0)
+    for ch in chars:
+        canvas = Image.new("L", (cell, cell), 0)
+        draw = ImageDraw.Draw(canvas)
+        draw.text((0, -1), ch, fill=255, font=font, anchor="la")
+        data = canvas.tobytes()
+        out += struct.pack("<I", ord(ch))
+        out += bytes(1 if v >= 96 else 0 for v in data)
+    return bytes(out)
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -418,6 +474,17 @@ def main() -> None:
         pack.add_blob(f"ecl_{stem}", data)
         ecl_total += len(data)
     print(f"ecl raw: {len(ecl_names)} files, {ecl_total} bytes")
+
+    # --- spell cards + CJK glyphs ------------------------------------------
+    try:
+        spell_blob, spell_chars = build_spell_table(archive)
+        pack.add_blob("spell_table", spell_blob)
+        print(f"spell table: {len(spell_blob)} bytes, {len(spell_chars)} glyphs")
+        cjk_blob = bake_cjk_glyphs(spell_chars)
+        pack.add_blob("cjk_font", cjk_blob)
+        print(f"cjk font: {len(cjk_blob)} bytes")
+    except Exception as exc:  # noqa: BLE001
+        print(f"spell table skipped: {exc}")
 
     # --- font --------------------------------------------------------------
     font_block = bake_font(args.font, 8, 14, 12)

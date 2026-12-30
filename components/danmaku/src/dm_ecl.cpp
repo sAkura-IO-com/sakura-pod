@@ -1342,12 +1342,6 @@ const char *const kSpellsStage2[] = {
     "LAST SPELL",
 };
 
-const char *spell_utf8_name(uint32_t number)
-{
-    (void)number;
-    return nullptr;  // pack-provided names are wired up by the spell table
-}
-
 void exec_scene(Access a, EState &st, const EInsn &ins, Game &g)
 {
     const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
@@ -1859,11 +1853,20 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
                 s_rt->current_spell = int32_t(number);
                 g.spell_number = int32_t(number);
                 g.spell_name_sjis = p + 8;
-                // Display name: original Japanese name is in SJIS. When the
-                // pack carries a UTF-8 table it is resolved by spell number;
-                // otherwise fall back to the built-in ASCII table.
-                const char *utf8 = spell_utf8_name(number);
-                if (utf8 != nullptr) g.spell_name = utf8;
+                // The user's data is the Chinese-localized archive; the pack
+                // carries UTF-8 spell names/owners decoded from GBK by spell
+                // number. Fall back to the built-in table when absent.
+                const char *utf8 = spell_card_name(number);
+                if (utf8 != nullptr && utf8[0] != '\0') {
+                    g.spell_name = utf8;
+                } else {
+                    const char *const *table = s_rt->stage_id == 2
+                        ? kSpellsStage2 : kSpellsStage1;
+                    if (g.spell_index < 0 || g.spell_index >= 4) g.spell_index = 0;
+                    g.spell_name = table[g.spell_index++];
+                }
+                const char *owner = spell_card_owner(number);
+                if (owner != nullptr && owner[0] != '\0') g.boss_name = owner;
                 g.spell_bonus = bonus;
                 g.spell_portrait = portrait & 0xFF;
             } else {
