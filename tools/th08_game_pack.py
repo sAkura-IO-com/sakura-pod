@@ -131,6 +131,64 @@ class Anm:
         return self.image.crop((x, y, x + w, y + h))
 
 
+# Animation sheets for the ANM runtime (run-time key -> th08.dat file).
+ANM_KEYS = (
+    ("en", "enemy.anm"),
+    ("s1", "stg1enm.anm"), ("s2", "stg2enm.anm"), ("s3", "stg3enm.anm"),
+    ("s4a", "stg4aenm.anm"), ("s4b", "stg4benm.anm"),
+    ("s5", "stg5enm.anm"), ("s6", "stg6enm.anm"), ("s7", "stg7enm.anm"),
+    ("s8", "stg8enm.anm"),
+    ("al", "stgenm_al.anm"), ("rm", "stgenm_rm.anm"), ("sk", "stgenm_sk.anm"),
+    ("ym", "stgenm_ym.anm"), ("yy", "stgenm_yy.anm"), ("yk", "stgenm_yk.anm"),
+    # stage title cards (text sprites + fade in/out scripts)
+    ("t1", "stg1txt.anm"), ("t2", "stg2txt.anm"), ("t3", "stg3txt.anm"),
+    ("t4a", "stg4atxt.anm"), ("t4b", "stg4btxt.anm"), ("t5", "stg5txt.anm"),
+    ("t6", "stg6txt.anm"), ("t7", "stg7txt.anm"), ("t8", "stg8txt.anm"),
+)
+
+
+def add_anm_pack(pack: "Pack", archive: Archive, key: str, name: str) -> int:
+    """Pack one ANM file: every sprite as its own entry + a script blob.
+
+    Blob layout (`anm_<key>`): u16 sprite_count, u16 script_count,
+    u32 offsets[script_count] (from blob start), then the raw script blocks.
+    Sprite entries are named `an<key>_<index>` and match the sprite order.
+    """
+    start = len(pack.entries)
+    data = archive.read(name)
+    entry, rects = next(anm_entries(data))
+    atlas = decode_anm_pixels(entry)
+    if atlas is None:
+        raise ValueError(f"{name}: no embedded texture")
+    ns, nt = struct.unpack_from("<II", entry, 0)
+    for i, (x, y, w, h) in enumerate(rects):
+        if i >= ns or w <= 0 or h <= 0:
+            continue
+        pack.add(f"an{key}_{i}", atlas.crop((x, y, x + w, y + h)), threshold=96)
+    blocks: list[bytes] = []
+    for i in range(nt):
+        off = struct.unpack_from("<I", entry, 64 + ns * 4 + i * 8 + 4)[0]
+        cur = off
+        while True:
+            op, size = struct.unpack_from("<hH", entry, cur)
+            if op == -1:
+                cur += 8
+                break
+            if size < 8:
+                raise ValueError(f"{name}: bad script {i}")
+            cur += size
+        blocks.append(entry[off:cur])
+    blob = bytearray(struct.pack("<HH", ns, nt))
+    cursor = 4 + 4 * nt
+    for b in blocks:
+        blob += struct.pack("<I", cursor)
+        cursor += len(b)
+    for b in blocks:
+        blob += b
+    pack.add_blob(f"anm_{key}", bytes(blob))
+    return len(pack.entries) - start
+
+
 # ---------------------------------------------------------------------------
 # Pack writer
 # ---------------------------------------------------------------------------
@@ -462,6 +520,11 @@ def main() -> None:
     parser.add_argument("--out", type=Path,
                         default=Path("components/danmaku/assets/game_pack.bin"))
     parser.add_argument("--font", default="/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+    parser.add_argument("--full", action="store_true",
+                        help="include the ANM enemy/boss sprite sheets + scripts "
+                             "(~3.6 MB; meant for /sdcard/th08/game_pack.bin)")
+    parser.add_argument("--no-anm", action="store_true",
+                        help="skip the ANM sheets even in --full mode")
     args = parser.parse_args()
 
     archive = Archive(args.archive)
@@ -538,6 +601,21 @@ def main() -> None:
         pack.add("bg2", stage_background(stage_bg2, 1.8))
     except Exception as exc:  # noqa: BLE001
         print(f"stage2 background skipped: {exc}")
+
+    # --- ANM enemy/boss animation sheets (full / SD pack only) -------------
+    if args.full and not args.no_anm:
+        anm_entries_before = len(pack.entries)
+        for key, name in ANM_KEYS:
+            if name not in archive.entries:
+                print(f"anm missing in archive: {name}")
+                continue
+            try:
+                added = add_anm_pack(pack, archive, key, name)
+            except Exception as exc:  # noqa: BLE001 - keep lean pack usable
+                print(f"anm skipped {name}: {exc}")
+                continue
+            print(f"anm {key}: {name} entries={added}")
+        print(f"anm total entries={len(pack.entries) - anm_entries_before}")
 
     # --- sound effects -----------------------------------------------------
     for runtime_name, archive_name in SFX.items():

@@ -282,6 +282,8 @@ struct Game {
     bool autoplay = false;
     bool demo = false;
     int stage_variant = 0;   // 0 = authored stage, 1 = original ECL stage
+    int8_t music_slot = 0;   // 0 = stage field, 1 = boss, 2 = last spell (dlg Music op)
+    int stage_intro = 0;     // frames left on the stage title card
     int autoplay_t = 0;
 
     float touch_x = 0, touch_y = 0;
@@ -345,6 +347,7 @@ const char *spell_card_name(int number);
 const char *spell_card_owner(int number);
 void game_settings_changed(bool mark_dirty);
 const char *game_debug_summary(char *buffer, size_t size);
+const char *game_bgm_name();
 bool game_exit_requested();
 
 }  // namespace dm

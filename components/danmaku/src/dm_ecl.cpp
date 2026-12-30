@@ -16,6 +16,8 @@
 
 #include "dm_game_internal.h"
 
+#include "dm_anm.h"
+
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 
@@ -188,6 +190,11 @@ struct EState {
     float rank_speed_low = 0, rank_speed_high = 0;
     int16_t rank_count_low = 0, rank_count_high = 0;
     int16_t rank_layers_low = 0, rank_layers_high = 0;
+    // ANM animation state: slot 0 = main sprite, 1/2 = satellites; pose set
+    // selected by ECL ops 55/56/59/60.
+    AnmVm anim[3];
+    int16_t poses[6] = {-1, -1, -1, -1, -1, -1};
+    int8_t pose_direction = -1;
 };
 
 constexpr int kMaxAsync = 24;
@@ -225,6 +232,13 @@ struct Runtime {
     int stage_id = 1;
     int signals[4] = {-1, -1, -1, -1};
     bool boss_seen = false;
+    // ANM animation files: 0 enemy.anm, 1..9 stage enemy sheets, 10..15 extra,
+    // 16..24 stage title cards.
+    AnmFile anm[26];
+    const AnmFile *stage_anm = nullptr;
+    const AnmFile *card_file = nullptr;
+    AnmVm card[4];
+    bool card_active = false;
 };
 
 Runtime *s_rt = nullptr;
@@ -1602,12 +1616,154 @@ void exec_boss(Access a, EState &st, const EInsn &ins)
 
 void exec_anim(Access a, EState &st, const EInsn &ins)
 {
-    // Animation scripts select sprite sets. The runtime currently maps ECL
-    // enemies onto the extracted fairy/boss sprite sheets, so only the timer
-    // and pose bookkeeping is kept.
-    (void)a;
+    const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
+    const auto load = [&](int slot, int file_flag, int script) {
+        if (slot < 0 || slot > 2) return;
+        AnmFile *f = nullptr;
+        if (file_flag) {
+            f = s_rt->stage_anm != nullptr
+                    ? const_cast<AnmFile *>(s_rt->stage_anm)
+                    : nullptr;
+            if (f == nullptr && s_rt->anm[0].base != nullptr) f = &s_rt->anm[0];
+        } else if (s_rt->anm[0].base != nullptr) {
+            f = &s_rt->anm[0];
+        }
+        if (f == nullptr) return;
+        if (script < 0) {
+            st.anim[slot].script_index = -1;
+            return;
+        }
+        anm_start(f, st.anim[slot], script);
+    };
+    switch (ins.op) {
+        case 54:  // animation slot 0 from enemy.anm
+            load(0, 0, n(0));
+            st.flags2 &= ~4;
+            break;
+        case 58:  // animation slot 0 from the stage sheet
+            load(0, 1, n(0));
+            st.flags2 |= 4;
+            break;
+        case 55:
+        case 59: {  // pose set: six consecutive scripts from [base]
+            const int base = n(0);
+            for (int i = 0; i < 6; ++i) st.poses[i] = int16_t(base + i);
+            st.pose_direction = -1;
+            if (ins.op == 59) st.flags2 |= 4;
+            else st.flags2 &= ~4;
+            break;
+        }
+        case 56:
+        case 60: {  // pose set: six explicit scripts
+            for (int i = 0; i < 6; ++i) st.poses[i] = int16_t(n(uint32_t(i)));
+            st.pose_direction = -1;
+            if (ins.op == 60) st.flags2 |= 4;
+            else st.flags2 &= ~4;
+            break;
+        }
+        case 57:
+        case 61: {  // satellite animation (slot 1/2)
+            if (ins.op == 61) st.flags2 |= 4;
+            const int slot = n(0);
+            const int script = n(1);
+            if (slot >= 0 && slot <= 1) {
+                if (script >= 0) load(slot + 1, (st.flags2 & 4) ? 1 : 0, script);
+                else st.anim[slot + 1].script_index = -1;
+            }
+            if (ins.op == 61) st.flags2 |= 4;
+            else st.flags2 &= ~4;
+            break;
+        }
+        case 62:  // slot 0 from poses[5] using the current sheet
+            load(0, (st.flags2 & 4) ? 1 : 0, st.poses[5]);
+            st.flags2 |= 4;
+            break;
+        default:
+            break;
+    }
     st.anim_timer = 0;
-    (void)ins;
+}
+
+void anm_load_slot0(EState &st, int file_flag, int script)
+{
+    AnmFile *f = nullptr;
+    if (file_flag) {
+        f = s_rt->stage_anm != nullptr ? const_cast<AnmFile *>(s_rt->stage_anm) : nullptr;
+        if (f == nullptr && s_rt->anm[0].base != nullptr) f = &s_rt->anm[0];
+    } else if (s_rt->anm[0].base != nullptr) {
+        f = &s_rt->anm[0];
+    }
+    if (f == nullptr) return;
+    if (script < 0) {
+        st.anim[0].script_index = -1;
+        return;
+    }
+    anm_start(f, st.anim[0], script);
+}
+
+// ECL animation update_pose: switch the main animation between the idle,
+// left-facing and right-facing pose scripts depending on horizontal velocity.
+void update_enemy_pose(EState &st)
+{
+    if (st.life <= 0 || st.poses[3] < 0) return;
+    int direction = 0;
+    const bool mirror = (st.flags & 0x40000) != 0;
+    if (st.vx < -0.01f) direction = mirror ? 2 : 1;
+    else if (st.vx > 0.01f) direction = mirror ? 1 : 2;
+    if (direction == st.pose_direction) return;
+    const int script = direction == 1 ? st.poses[3]
+                     : direction == 2 ? st.poses[4]
+                     : st.pose_direction == -1 ? st.poses[0]
+                     : st.pose_direction == 1 ? st.poses[1] : st.poses[2];
+    anm_load_slot0(st, (st.flags2 & 4) ? 1 : 0, script);
+    st.pose_direction = int8_t(direction);
+}
+
+void update_enemy_animations(EState &st)
+{
+    AnmVm &main_vm = st.anim[0];
+    if (main_vm.pc != nullptr) {
+        if (anm_step(main_vm)) main_vm.script_index = -1;
+    }
+    for (int slot = 1; slot < 3; ++slot) {
+        AnmVm &vm = st.anim[slot];
+        if (vm.script_index < 0) continue;
+        if (anm_step(vm)) vm.script_index = -1;
+    }
+}
+
+const AnmFile *stage_anm_for(int variant)
+{
+    if (s_rt == nullptr) return nullptr;
+    int idx = -1;
+    if (variant == 104) idx = 5;
+    else if (variant >= 1 && variant <= 8)
+        idx = (variant == 4) ? 4 : (variant >= 5 ? variant + 1 : variant);
+    else if (variant >= 11 && variant <= 18) {
+        const int st = variant - 10;
+        idx = (st == 4) ? 4 : (st >= 5 ? st + 1 : st);
+    } else if (variant >= 21 && variant <= 26) {
+        idx = 10 + (variant - 21);
+    }
+    if (idx < 0 || idx >= 16) return nullptr;
+    return s_rt->anm[idx].base != nullptr ? &s_rt->anm[idx] : nullptr;
+}
+
+// Title card sheet for a stage variant (extra stages have none).
+const AnmFile *card_anm_for(int variant)
+{
+    if (s_rt == nullptr) return nullptr;
+    int idx = -1;
+    if (variant == 104) idx = 5;
+    else if (variant >= 1 && variant <= 8)
+        idx = (variant == 4) ? 4 : (variant >= 5 ? variant + 1 : variant);
+    else if (variant >= 11 && variant <= 18) {
+        const int st = variant - 10;
+        idx = (st == 4) ? 4 : (st >= 5 ? st + 1 : st);
+    }
+    if (idx < 1 || idx > 9) return nullptr;
+    const int card_idx = idx + 15;   // 16..24
+    return s_rt->anm[card_idx].base != nullptr ? &s_rt->anm[card_idx] : nullptr;
 }
 
 void exec_native(Access a, EState &st, const EInsn &ins, Game &g);
@@ -2385,6 +2541,80 @@ bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
         ESP_LOGE(TAG, "no ECL data in pack");
         return false;
     }
+    // --- ANM animation sheets (only present in the full pack) ---------------
+    // Blob layout: u16 sprite_count, u16 script_count, u32 offsets[scripts],
+    // script byte blocks. Sprites are separate pack entries `an<key>_<index>`.
+    static const char *const kAnmKeys[25] = {
+        "en", "s1", "s2", "s3", "s4a", "s4b", "s5", "s6", "s7", "s8",
+        "al", "rm", "sk", "ym", "yy", "yk",
+        "t1", "t2", "t3", "t4a", "t4b", "t5", "t6", "t7", "t8",
+    };
+    for (uint16_t i = 0; i < count; ++i) {
+        const uint8_t *candidate = pack + 24 + size_t(i) * 32;
+        if (uint16_t(candidate[16] | (candidate[17] << 8)) != 0xFFFF) continue;
+        const char *name = reinterpret_cast<const char *>(candidate);
+        if (strncmp(name, "anm_", 4) != 0) continue;
+        for (int k = 0; k < 25; ++k) {
+            if (strcmp(name + 4, kAnmKeys[k]) != 0) continue;
+            const uint32_t off = uint32_t(candidate[20]) |
+                                 (uint32_t(candidate[21]) << 8) |
+                                 (uint32_t(candidate[22]) << 16) |
+                                 (uint32_t(candidate[23]) << 24);
+            const uint32_t span = uint32_t(candidate[24]) |
+                                  (uint32_t(candidate[25]) << 8) |
+                                  (uint32_t(candidate[26]) << 16) |
+                                  (uint32_t(candidate[27]) << 24);
+            if (span < 4 || size_t(off) + span > pack_size) break;
+            const uint8_t *payload = pack + off;
+            AnmFile &f = s_rt->anm[k];
+            f.sprite_count = uint16_t(payload[0] | (payload[1] << 8));
+            f.script_count = uint16_t(payload[2] | (payload[3] << 8));
+            f.base = payload;
+            f.offsets = reinterpret_cast<const uint32_t *>(payload + 4);
+            if (f.sprite_count > 0 && f.sprites == nullptr) {
+                f.sprites = static_cast<Sprite *>(heap_caps_calloc(
+                    f.sprite_count, sizeof(Sprite), MALLOC_CAP_SPIRAM));
+                if (f.sprites == nullptr) f.sprite_count = 0;
+            }
+            break;
+        }
+    }
+    for (uint16_t i = 0; i < count; ++i) {
+        const uint8_t *candidate = pack + 24 + size_t(i) * 32;
+        if (uint16_t(candidate[16] | (candidate[17] << 8)) == 0xFFFF) continue;
+        const char *name = reinterpret_cast<const char *>(candidate);
+        if (strncmp(name, "an", 2) != 0) continue;
+        for (int k = 0; k < 25; ++k) {
+            const size_t keylen = strlen(kAnmKeys[k]);
+            if (strncmp(name + 2, kAnmKeys[k], keylen) != 0) continue;
+            if (name[2 + keylen] != '_') continue;
+            int idx = 0;
+            const char *p = name + 3 + keylen;
+            bool digits_ok = *p != '\0';
+            for (; *p != '\0'; ++p) {
+                if (*p < '0' || *p > '9') { digits_ok = false; break; }
+                idx = idx * 10 + (*p - '0');
+                if (idx > 4096) { digits_ok = false; break; }
+            }
+            if (!digits_ok) continue;
+            AnmFile &f = s_rt->anm[k];
+            if (f.sprites == nullptr || idx < 0 || idx >= int(f.sprite_count)) break;
+            const uint32_t pix = uint32_t(candidate[20]) |
+                                 (uint32_t(candidate[21]) << 8) |
+                                 (uint32_t(candidate[22]) << 16) |
+                                 (uint32_t(candidate[23]) << 24);
+            const uint32_t mask = uint32_t(candidate[24]) |
+                                  (uint32_t(candidate[25]) << 8) |
+                                  (uint32_t(candidate[26]) << 16) |
+                                  (uint32_t(candidate[27]) << 24);
+            Sprite &s = f.sprites[idx];
+            s.pix = reinterpret_cast<const uint16_t *>(pack + pix);
+            s.mask = mask != 0 ? pack + mask : nullptr;
+            s.w = uint16_t(candidate[16] | (candidate[17] << 8));
+            s.h = uint16_t(candidate[18] | (candidate[19] << 8));
+            break;
+        }
+    }
     // Legacy alias: ecl_stage1/2 blobs from the old fixed-record compiler are
     // ignored; raw blobs are required.
     s_rt->stage_id = 1;
@@ -2438,6 +2668,9 @@ bool ecl_stage_start(Game &g)
     s_rt->boss_seen = false;
     for (int i = 0; i < 4; ++i) s_rt->signals[i] = -1;
     s_rt->diff_mask = 1u << (g.settings.difficulty & 3);
+    s_rt->stage_anm = stage_anm_for(variant);
+    s_rt->card_file = card_anm_for(variant);
+    s_rt->card_active = false;
     s_rng = 0x12345678u;
     g.spell_index = 0;
     g.spell_name = nullptr;
@@ -2501,8 +2734,10 @@ void ecl_stage_tick(Game &g)
         }
         update_motion(st);
         repeat_shot(g, st);
+        update_enemy_pose(st);
         apply_life_changes(g, st);
         if (st.enemy_slot >= 0) sync_enemy(g, st);
+        if (st.used) update_enemy_animations(st);
         if (!st.used) continue;
         if (st.ctx.finished || (!st.boss && st.phase_timer > 1200)) {
             if (st.boss && st.enemy_slot >= 0) {
@@ -2699,6 +2934,97 @@ void ecl_subtract_rank(int amount)
         s_rt->rank_fraction += 100;
     }
     if (s_rt->rank < 0) s_rt->rank = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Enemy drawing (ANM)                                                */
+/* ------------------------------------------------------------------ */
+
+namespace {
+inline float norm_angle_cl(float angle)
+{
+    constexpr float kPi = 3.1415927410125732f;
+    constexpr float kTwoPi = 6.283185482025147f;
+    while (angle > kPi) angle -= kTwoPi;
+    while (angle < -kPi) angle += kTwoPi;
+    return angle;
+}
+}  // namespace
+
+/* ------------------------------------------------------------------ */
+/* Stage title card                                                   */
+/* ------------------------------------------------------------------ */
+
+bool ecl_stage_intro_begin(const Game &g)
+{
+    (void)g;
+    if (s_rt == nullptr || s_rt->card_file == nullptr) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (!anm_start(s_rt->card_file, s_rt->card[i], i)) return false;
+    }
+    s_rt->card_active = true;
+    return true;
+}
+
+void ecl_stage_intro_tick(Game &g)
+{
+    (void)g;
+    if (s_rt == nullptr || !s_rt->card_active) return;
+    for (int i = 0; i < 4; ++i) {
+        if (s_rt->card[i].pc != nullptr) anm_step(s_rt->card[i]);
+    }
+}
+
+void ecl_stage_intro_draw(Game &g)
+{
+    (void)g;
+    if (s_rt == nullptr || !s_rt->card_active) return;
+    // The original card is authored in 640x480 display space with the
+    // 384x448 playfield at (32,16). Map onto our 460x460 surface.
+    constexpr float kOffXOrig = 32.0f;
+    constexpr float kOffYOrig = 16.0f;
+    for (int i = 0; i < 4; ++i) {
+        AnmVm copy = s_rt->card[i];
+        copy.scale_x *= kScale;
+        copy.scale_y *= kScale;
+        const float cx = kOffX + (copy.pos_x - kOffXOrig) * kScale;
+        const float cy = (copy.pos_y - kOffYOrig) * kScale;
+        anm_draw(copy, cx, cy);
+    }
+}
+
+bool ecl_draw_enemy(Game &g, const Enemy &e)
+{
+    (void)g;
+    if (s_rt == nullptr || e.ecl_slot < 0 || e.ecl_slot >= kMaxEcl) return false;
+    EState &st = s_rt->ents[e.ecl_slot];
+    if (!st.used) return false;
+    if (st.anim[0].file == nullptr) return false;
+    float dir = 0.0f;
+    if (st.vx != 0.0f || st.vy != 0.0f) dir = atan2f(st.vy, st.vx);
+    const auto place_sat = [&](int slot) {
+        const AnmVm &vm = st.anim[slot];
+        if (vm.script_index < 0) return;
+        AnmVm copy = vm;
+        if (copy.type != 0) {
+            copy.rot_z = norm_angle_cl(copy.rot_z + (slot == 1 ? dir : -dir));
+        }
+        const bool use_main = (st.flags2 & 0x100) != 0;
+        const float ox = use_main ? st.anim[0].pos2_x : copy.pos2_x;
+        const float oy = use_main ? st.anim[0].pos2_y : copy.pos2_y;
+        anm_draw(copy, e.x + ox, e.y + oy);
+    };
+    place_sat(1);
+    {
+        AnmVm copy = st.anim[0];
+        if ((st.flags & 0x2000000) != 0) {
+            copy.rot_z = norm_angle_cl(copy.rot_z + dir);
+        }
+        anm_draw(copy, e.x + copy.pos2_x, e.y + copy.pos2_y);
+    }
+    place_sat(2);
+    (void)st;
+    return true;
 }
 
 }  // namespace dm

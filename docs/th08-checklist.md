@@ -14,13 +14,13 @@
 | ECL 原始字节码（可变长指令 / op122 数据） | [x] sim | `dm_ecl.cpp` 按字节偏移执行，op122 244 字节完整 |
 | 符卡练习 `ecldata*sp` | [~] | 已打包进 pack，运行时可按 variant 11..18 加载；菜单入口未做 |
 | Extra / Last Word `ecldata_*` | [~] | 已打包（variant 21..26），Last Word 流程/解锁未做 |
-| 关卡文本 `stgNtxt.anm` 标题卡 | [ ] | 未打包、未渲染 |
+| 关卡文本 `stgNtxt.anm` 标题卡 | [x] sim | 9 张卡（1–8/4A/4B）打入 full 包；开场黑屏 560 帧播放原版 4 条脚本（Stage N / 关卡名 / 诗句 / BGM 行），点击跳过 |
 | 对话 `msg*.dat` + `face_*.anm` 立绘 | [~] sim | 33 份 msg 编译为 DLG1 UTF-8 程序，时间轴 op6/7 接入，对话框+换行+自动/点击推进；立绘/头像/语音/选择肢与文本颜色未做 |
 | 结局/Staff `.end` + JPG | [ ] | 未做 |
-| 背景：各面静态底图 | [~] | 只打包 bg/bg2（Stage1/2）；Stage3–8 借用 Stage1 底图 |
+| 背景：各面静态底图 | [~] | 只打包 bg/bg2（Stage1/2）；Stage3–8 借用 Stage1 底图（bg ANM 全是 `.std` 用噪声贴图，静态替换无意义） |
 | 背景：`.std` 动态脚本 | [ ] | 未实现 |
-| 敌人/Boss 原版 ANM 图集与动画 | [ ] | 目前用妖精/Boss 占位图集 |
-| BGM 21 首 + Boss 曲切换 | [~] | 曲表已打包；仅 3 首场景选用，无 Boss 切换/循环点/淡入淡出 |
+| 敌人/Boss 原版 ANM 图集与动画 | [~] sim | `dm_anm.*` 解释器（全 op 表）+ 16 张 enm 图集（enemy.anm、stg1–8enm、4A/4B、6 张 Extra）；ECL 54/55/56/57/58/59/60/61/62 全接、朝向姿态 update_pose、卫星动画；拖尾 op157、受击闪白(color2) 未做 |
+| BGM 21 首 + Boss 曲切换 | [~] sim | 曲表已打包；各面道中/Boss/Last Spell 按 `stage*.std` 与对话 op7 Music 切换（Extra 用 th08_16/20）；仅剩循环点/淡入淡出/Music Room |
 | 音效 39 个 | [~] | 已打包 9 个；39 个音效表未全量接入 |
 | 菜单：标题/关卡选择/设置/暂停/结算 | [x] sim | 标题 GAME START/STAGE SELECT/SETTINGS/EXIT；3x3 关卡选择；暂停 RESUME/RETRY/TITLE/SETTINGS/QUIT；通关结算页（SCORE/HI/GRAZE/TIME ORBS/CAPTURED/POINT VALUE） |
 | 菜单：角色/难度选择 | [x] sim | GAME START → 12 配置角色选择 → 难度选择 → Stage1；StageSelect 直接用当前角色 |

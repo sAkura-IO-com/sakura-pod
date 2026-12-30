@@ -115,6 +115,7 @@ int main(int argc, char **argv)
     int stage_variant = 0;
     std::vector<Tap> taps;
     std::vector<Drag> drags;
+    const char *last_bgm = nullptr;
 
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
@@ -208,6 +209,13 @@ int main(int argc, char **argv)
             }
         }
         dm::game_update(input);
+        {
+            const char *bgm = dm::game_bgm_name();
+            if (bgm != last_bgm) {
+                last_bgm = bgm;
+                printf("bgm %s (frame %d)\n", bgm, frame);
+            }
+        }
         if (frame % 60 == 0) {
             char summary[1024];
             dm::game_debug_summary(summary, sizeof(summary));

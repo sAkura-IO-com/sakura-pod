@@ -658,6 +658,8 @@ void game_start_stage(int variant)
     game_reset_to_title();
     g.mode = Mode::Playing;
     g.stage_variant = variant;
+    g.music_slot = 0;
+    g.stage_intro = 0;
     g.score = 0;
     g.frame = 0;
     g.stage_phase = 0;
@@ -727,6 +729,7 @@ void game_start_stage(int variant)
         const StageSegment &seg = kStage1Segments[0];
         set_banner(g, seg.banner_top, seg.banner_bottom, 150);
     }
+    if (ecl_stage_intro_begin(g)) g.stage_intro = 560;
     ESP_LOGI(TAG, "stage start variant=%d", variant);
 }
 
@@ -2081,6 +2084,12 @@ void game_update(const Input &input)
             g.title_frame++;
             break;
         case Mode::Playing:
+            if (g.stage_intro > 0) {
+                ecl_stage_intro_tick(g);
+                g.stage_intro--;
+                if (input.pressed) g.stage_intro = 0;
+                break;
+            }
             g.frame++;
             update_player(g);
             bomb_tick(g);
@@ -2319,6 +2328,14 @@ void dlg_tick(Game &g)
                     d.paused_frames++;
                     hold = true;
                 }
+                break;
+            }
+            case 7: {
+                // Music slot switch (0 field, 1 boss, 2 last spell) from the
+                // original message programme.
+                int32_t slot = -1;
+                if (size >= 4) memcpy(&slot, args, 4);
+                if (slot >= 0 && slot <= 2) g.music_slot = int8_t(slot);
                 break;
             }
             case 10:  // Halt: wait for input
@@ -2726,6 +2743,12 @@ void game_render(uint16_t *framebuffer)
         return;
     }
 
+    if (g.stage_intro > 0) {
+        gfx_clear(rgb(0, 0, 0));
+        ecl_stage_intro_draw(g);
+        return;
+    }
+
     gfx_copy_rows(g.assets.bg_ram, 42, kScreenH - 30);
 
     // items
@@ -2739,12 +2762,13 @@ void game_render(uint16_t *framebuffer)
     for (int i = 0; i < kMaxEnemies; ++i) {
         Enemy &e = g.enemies[i];
         if (!e.alive) continue;
-        int frame = 0;
-        if (e.frame_count > 1) frame = (e.frame_timer / 5) % e.frame_count;
-        const Sprite &spr = e.frames[frame];
         if (e.boss) {
             gfx_blit_add(g.assets.eff_magic, int(e.x) - 32, int(e.y) - 32);
         }
+        if (ecl_draw_enemy(g, e)) continue;
+        int frame = 0;
+        if (e.frame_count > 1) frame = (e.frame_timer / 5) % e.frame_count;
+        const Sprite &spr = e.frames[frame];
         gfx_blit(spr, int(e.x) - spr.w / 2, int(e.y) - spr.h / 2);
     }
 
@@ -2917,6 +2941,48 @@ const char *game_debug_summary(char *buffer, size_t size)
         }
     }
     return buffer;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Music selection                                                           */
+/* ------------------------------------------------------------------------- */
+
+// Stage BGM sets taken from the original `stage*.std` song paths: field track,
+// boss track and (stage 6/7 only) the Last Spell track.
+const char *game_bgm_name()
+{
+    static const char *const kTitle = "th08_01.wav";
+    static const char *const kStage[][3] = {
+        {"th08_00.wav", "th08_03.wav", nullptr},   // stage 1
+        {"th08_04.wav", "th08_05.wav", nullptr},   // stage 2
+        {"th08_06.wav", "th08_07.wav", nullptr},   // stage 3
+        {"th08_08.wav", "th08_09.wav", nullptr},   // stage 4A
+        {"th08_08.wav", "th08_10.wav", nullptr},   // stage 4B
+        {"th08_11.wav", "th08_12.wav", nullptr},   // stage 5
+        {"th08_13.wav", "th08_14.wav", "th08_13b.wav"},  // stage 6
+        {"th08_13.wav", "th08_15.wav", "th08_13b.wav"},  // stage 7
+        {"th08_18.wav", "th08_19.wav", nullptr},   // stage 8
+        {"th08_16.wav", "th08_20.wav", "th08_20.wav"},   // extra / last word
+    };
+    const Game &g = *s_game;
+    const Mode m = g.mode;
+    if (m != Mode::Playing && m != Mode::Paused && m != Mode::GameOver &&
+        m != Mode::Clear) {
+        return kTitle;
+    }
+    const int v = g.stage_variant;
+    int row = 0;
+    if (v >= 21) row = 9;
+    else if (v >= 11 && v <= 18) {
+        const int st = v - 10;               // 1..8
+        row = st == 4 ? 3 : (st >= 5 ? st : st - 1);
+    }
+    else if (v == 104) row = 4;
+    else if (v >= 1 && v <= 8) row = v == 4 ? 3 : (v >= 5 ? v : v - 1);
+    const int slot = g.music_slot < 0 ? 0 : (g.music_slot > 2 ? 2 : g.music_slot);
+    const char *name = kStage[row][slot];
+    if (name == nullptr) name = slot == 2 ? kStage[row][1] : kStage[row][0];
+    return name;
 }
 
 }  // namespace dm

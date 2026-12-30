@@ -1,5 +1,6 @@
 #include "dm_gfx.h"
 
+#include <math.h>
 #include <string.h>
 
 namespace dm {
@@ -29,6 +30,29 @@ inline uint16_t add565(uint16_t dst, uint16_t src)
     const int b = (d & 31) + (s & 31);
     return rgb(uint8_t((r > 31 ? 31 : r) << 3), uint8_t((g > 63 ? 63 : g) << 2),
                uint8_t((b > 31 ? 31 : b) << 3));
+}
+
+inline uint16_t mod565(uint16_t src, uint8_t cr, uint8_t cg, uint8_t cb)
+{
+    const uint16_t s = uint16_t((src >> 8) | (src << 8));
+    const int r = ((s >> 11) & 31) * cr / 255;
+    const int g = ((s >> 5) & 63) * cg / 255;
+    const int b = (s & 31) * cb / 255;
+    const uint16_t v = uint16_t((r << 11) | (g << 5) | b);
+    return uint16_t((v >> 8) | (v << 8));
+}
+
+// Additive blend with a source alpha (0..256).
+inline uint16_t add565_scaled(uint16_t dst, uint16_t src, int alpha256)
+{
+    const uint16_t d = uint16_t((dst >> 8) | (dst << 8));
+    const uint16_t s = uint16_t((src >> 8) | (src << 8));
+    const int r = ((d >> 11) & 31) + ((((s >> 11) & 31) * alpha256) >> 8);
+    const int g = ((d >> 5) & 63) + ((((s >> 5) & 63) * alpha256) >> 8);
+    const int b = (d & 31) + (((s & 31) * alpha256) >> 8);
+    const uint16_t v = uint16_t(((r > 31 ? 31 : r) << 11) |
+                                ((g > 63 ? 63 : g) << 5) | (b > 31 ? 31 : b));
+    return uint16_t((v >> 8) | (v << 8));
 }
 
 // Copy a run of opaque pixels, using 32-bit stores whenever alignment allows.
@@ -238,6 +262,87 @@ void gfx_blit_add(const Sprite &s, int x, int y)
         }
         src += s.w;
         dst += kScreenW;
+    }
+}
+
+void gfx_blit_anm(const Sprite &s, float cx, float cy, float sx, float sy,
+                  float rotation, uint8_t cr, uint8_t cg, uint8_t cb,
+                  int alpha, bool additive)
+{
+    if (s_fb == nullptr || s.pix == nullptr || alpha <= 0) return;
+    if (sx == 0.0f || sy == 0.0f) return;
+    if (alpha > 255) alpha = 255;
+    const bool modulate = cr != 255 || cg != 255 || cb != 255;
+    const int a256 = alpha == 255 ? 256 : alpha;
+    const int w = s.w;
+    const int h = s.h;
+    const float hw = float(w) * sx * 0.5f;
+    const float hh = float(h) * sy * 0.5f;
+    float minx, maxx, miny, maxy;
+    float cs = 1.0f, sn = 0.0f;
+    const bool rotated = rotation != 0.0f;
+    if (rotated) {
+        cs = cosf(rotation);
+        sn = sinf(rotation);
+        const float ax = fabsf(cs * hw) + fabsf(sn * hh);
+        const float ay = fabsf(sn * hw) + fabsf(cs * hh);
+        minx = cx - ax; maxx = cx + ax;
+        miny = cy - ay; maxy = cy + ay;
+    } else {
+        minx = cx - fabsf(hw); maxx = cx + fabsf(hw);
+        miny = cy - fabsf(hh); maxy = cy + fabsf(hh);
+    }
+    int x0 = int(floorf(minx)), x1 = int(ceilf(maxx));
+    int y0 = int(floorf(miny)), y1 = int(ceilf(maxy));
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > kScreenW) x1 = kScreenW;
+    if (y1 > kScreenH) y1 = kScreenH;
+    if (x0 >= x1 || y0 >= y1) return;
+    const float invsx = 1.0f / sx, invsy = 1.0f / sy;
+
+    const auto put = [&](uint16_t &dst, uint16_t src) {
+        if (modulate) src = mod565(src, cr, cg, cb);
+        if (additive) dst = add565_scaled(dst, src, a256);
+        else if (a256 >= 256) dst = src;
+        else dst = blend565(dst, src, a256);
+    };
+
+    if (!rotated) {
+        // Fast axis-aligned path: source coordinates step by 1/scale per pixel.
+        for (int py = y0; py < y1; ++py) {
+            const float ty = (float(py) + 0.5f - cy) * invsy + float(h) * 0.5f;
+            const int iy = int(floorf(ty));
+            if (iy < 0 || iy >= h) continue;
+            const uint16_t *srow = s.pix + iy * w;
+            const uint8_t *mrow = s.mask != nullptr ? s.mask + iy * w : nullptr;
+            uint16_t *dst = s_fb + py * kScreenW;
+            for (int px = x0; px < x1; ++px) {
+                const float tx = (float(px) + 0.5f - cx) * invsx + float(w) * 0.5f;
+                const int ix = int(floorf(tx));
+                if (ix < 0 || ix >= w) continue;
+                if (mrow != nullptr && !mrow[ix]) continue;
+                put(dst[px], srow[ix]);
+            }
+        }
+        return;
+    }
+    const float ahw = fabsf(hw), ahh = fabsf(hh);
+    for (int py = y0; py < y1; ++py) {
+        const float dy = float(py) + 0.5f - cy;
+        uint16_t *dst = s_fb + py * kScreenW;
+        for (int px = x0; px < x1; ++px) {
+            const float dx = float(px) + 0.5f - cx;
+            const float lx = dx * cs + dy * sn;
+            const float ly = -dx * sn + dy * cs;
+            if (lx < -ahw || lx >= ahw || ly < -ahh || ly >= ahh) continue;
+            const int ix = int(floorf(lx * invsx + float(w) * 0.5f));
+            const int iy = int(floorf(ly * invsy + float(h) * 0.5f));
+            if (ix < 0 || ix >= w || iy < 0 || iy >= h) continue;
+            const int idx = iy * w + ix;
+            if (s.mask != nullptr && !s.mask[idx]) continue;
+            put(dst[px], s.pix[idx]);
+        }
     }
 }
 

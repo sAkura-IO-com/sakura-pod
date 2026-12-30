@@ -416,15 +416,7 @@ extern "C" bool danmaku_session_run(void)
                                 dm::game().mode != dm::Mode::Settings);
             {
                 static const char *last_track = nullptr;
-                const dm::Mode m = dm::game().mode;
-                const bool at_title =
-                    m == dm::Mode::Title ||
-                    (m == dm::Mode::Settings && dm::game().settings_from == 0);
-                const char *want = at_title
-                                       ? "th08_01.wav"
-                                       : (dm::game().stage_variant == 2
-                                              ? "th08_04.wav"
-                                              : "th08_00.wav");
+                const char *want = dm::game_bgm_name();
                 if (want != last_track) {
                     last_track = want;
                     dm_audio::set_track(want);

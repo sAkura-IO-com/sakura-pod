@@ -51,6 +51,15 @@ void gfx_add_px(int x, int y, uint16_t color);
 
 void gfx_blit(const Sprite &sprite, int x, int y);
 void gfx_blit_add(const Sprite &sprite, int x, int y);
+/**
+ * Affine blit used by ANM animation frames: sprite centred at (cx, cy),
+ * scaled by (sx, sy) (negative = flip), optionally rotated around z
+ * (radians), colour modulated by (cr, cg, cb), composited with alpha
+ * (0..255) either normal (blend) or additive.
+ */
+void gfx_blit_anm(const Sprite &sprite, float cx, float cy, float sx, float sy,
+                  float rotation, uint8_t cr, uint8_t cg, uint8_t cb,
+                  int alpha, bool additive);
 /** Optional per-sprite global dim: 0 = invisible, 255 = normal. */
 void gfx_blit_dim(const Sprite &sprite, int x, int y, int alpha256);
 void gfx_blit_rot90(const Sprite &sprite, int x, int y);

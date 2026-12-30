@@ -25,6 +25,14 @@ void ecl_enemy_tick(Game &g, Enemy &e);
 /** Called when an ECL enemy's hp reached zero. */
 void ecl_enemy_defeated(Game &g, Enemy &e);
 
+/** Stage intro title card: begin/tick/draw (no-op when the sheet is absent). */
+bool ecl_stage_intro_begin(const Game &g);
+void ecl_stage_intro_tick(Game &g);
+void ecl_stage_intro_draw(Game &g);
+
+/** Draw an ECL enemy with its ANM animation; false = use the fallback sprite. */
+bool ecl_draw_enemy(Game &g, const Enemy &e);
+
 /** True once the timeline finished and the field is clear. */
 bool ecl_stage_complete(const Game &g);
 
