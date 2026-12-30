@@ -141,12 +141,17 @@ struct Player {
     int death_timer;
     bool focus;
     int shooting_timer = -1;
+    int bomb_active = 0;
+    int bomb_timer = 0;
+    int bomb_duration = 0;
+    int bomb_kind = 0;
+    int predead_timer = 0;
     PlayerShotLaserSlot lasers[3];
     float options[4][2] = {};
     float option_angle = 0, orbit_angle = 0;
 };
 
-enum class Mode : uint8_t { Title, StageSelect, Playing, Paused, GameOver, Clear, Settings };
+enum class Mode : uint8_t { Title, StageSelect, CharacterSelect, DifficultySelect, Playing, Paused, GameOver, Clear, Settings };
 
 struct Settings {
     uint8_t difficulty = 1;   // 0 easy, 1 normal, 2 hard, 3 lunatic
@@ -265,6 +270,16 @@ struct Game {
     const uint8_t *spell_name_sjis = nullptr;
     int32_t spell_segment_start[8] = {};
     int32_t spell_segment_end[8] = {};
+    int spell_active = 0;
+    int spell_captured = 0;
+    int spell_timeout = 0;
+    int spell_initial_timeout = 0;
+    uint32_t spell_bonus_cur = 0;
+    uint32_t spell_bonus_initial = 0;
+    uint32_t spell_bonus_decay = 0;
+    int captured_spells = 0;
+    uint16_t spell_attempts[222] = {};
+    uint8_t spell_captures[222] = {};
     int time_orbs = 0;
     int total_time_orbs = 0;
     int last_spell_requirement = 0;

@@ -657,6 +657,10 @@ void game_start_stage(int variant)
     g.player.anim_timer = 0;
     g.player.death_timer = 0;
     g.player.shooting_timer = -1;
+    g.player.bomb_active = 0;
+    g.player.bomb_timer = 0;
+    g.player.bomb_duration = 0;
+    g.player.predead_timer = 0;
     shots_reset(g);
     // Character -> .sht pair (teams 0..3 use plyNN a/as, solos 4..11 one file).
     if (g.character < 4) {
@@ -703,41 +707,102 @@ void fire_player_shots(Game &g)
     }
 }
 
-void player_bomb(Game &g)
+struct BombProfile {
+    int duration;
+    int damage;
+    int period;
+    int clear_every;
+};
+
+BombProfile bomb_profile(int kind, bool last)
 {
-    if (g.player.bombs <= 0 || g.player.death_timer > 0) return;
-    g.player.bombs--;
-    g.player.invuln = 200;
-    g.flash_timer = 12;
-    g.sfx_seq[SFX_BOMB]++;
-    clear_enemy_bullets(g, true);
-    for (int i = 0; i < kMaxEnemies; ++i) {
-        Enemy &e = g.enemies[i];
-        if (!e.alive) continue;
-        e.hp -= 160;
-        e.flash = 6;
+    static const BombProfile kBase[8] = {
+        {180, 4, 4, 12},  // Reimu  : Fantasy Seal
+        {150, 5, 6, 20},  // Yukari : boundary
+        {220, 5, 4, 16},  // Marisa : Master Spark
+        {180, 4, 5, 20},  // Alice  : dolls
+        {200, 4, 5, 14},  // Sakuya : time stop knives
+        {180, 5, 5, 16},  // Remilia: spear
+        {170, 5, 4, 14},  // Youmu  : sword slash
+        {200, 4, 5, 18},  // Yuyuko : butterflies
+    };
+    BombProfile p = kBase[kind & 7];
+    if (last) {
+        p.duration = p.duration * 4 / 3;
+        p.damage += 1;
     }
-    spawn_burst(g, g.player.x, g.player.y, C_CYAN, 18, 7.0f);
+    return p;
 }
 
-void kill_player(Game &g)
+int bomb_kind_for(int character, int type)
 {
-    if (g.player.invuln > 0 || g.player.death_timer > 0) return;
-    spawn_burst(g, g.player.x, g.player.y, C_RED, 14, 5.0f);
-    g.sfx_seq[SFX_PLAYER_DEATH]++;
-    g.player.lives--;
-    g.player.bombs = 3;
-    g.player.power = g.player.power > 32 ? g.player.power - 32 : 0;
-    g.player.invuln = 220;
-    g.player.death_timer = 28;
-    g.player.focus = false;
-    clear_enemy_bullets(g, true);
-    g.player.x = 230.0f;
-    g.player.y = 400.0f;
-    if (g.player.lives < 0) {
-        g.mode = Mode::GameOver;
-        g.gameover_frame = 0;
-        if (g.score > g.high_score) g.high_score = g.score;
+    const int team = character < 4 ? character : ((character - 4) / 2);
+    const int who = character < 4 ? (type & 1) : (character & 1);
+    return (team * 2 + who) & 7;
+}
+
+void kill_player_force(Game &g);
+
+void player_bomb(Game &g)
+{
+    Player &p = g.player;
+    if (p.death_timer > 0 || p.bomb_active) return;
+    const bool deathbomb = p.predead_timer > 0;
+    if (p.bombs <= 0) return;
+    if (deathbomb) {
+        if (p.bombs < 2) {
+            // Not enough bombs for a death bomb: fall through to normal bomb
+            // spending the last one.
+        }
+        p.bombs -= 2;
+        if (p.bombs < 0) p.bombs = 0;
+        p.predead_timer = 0;
+        p.death_timer = 0;
+    } else {
+        p.bombs--;
+    }
+    const int type = (p.focus ? 1 : 0) + (deathbomb ? 2 : 0);
+    const int kind = bomb_kind_for(g.character, type);
+    p.bomb_kind = kind;
+    p.bomb_active = 1;
+    p.bomb_timer = 0;
+    p.bomb_duration = bomb_profile(kind, deathbomb).duration;
+    p.invuln = p.invuln > p.bomb_duration + 80 ? p.invuln : p.bomb_duration + 80;
+    g.flash_timer = deathbomb ? 16 : 10;
+    g.sfx_seq[SFX_BOMB]++;
+    clear_enemy_bullets(g, false);
+    spawn_burst(g, p.x, p.y, deathbomb ? C_MAGENTA : C_CYAN, 24, 7.5f);
+    ecl_subtract_rank(200);
+    if (g.spell_active) g.spell_captured = 0;
+}
+
+void bomb_tick(Game &g)
+{
+    Player &p = g.player;
+    if (p.predead_timer > 0) {
+        p.predead_timer--;
+        if (p.predead_timer <= 0) {
+            kill_player_force(g);
+            return;
+        }
+    }
+    if (!p.bomb_active) return;
+    const BombProfile prof = bomb_profile(p.bomb_kind, p.bomb_duration > bomb_profile(p.bomb_kind, false).duration);
+    p.bomb_timer++;
+    if (prof.clear_every > 0 && (p.bomb_timer % prof.clear_every) == 0) {
+        clear_enemy_bullets(g, false);
+    }
+    if (prof.period > 0 && (p.bomb_timer % prof.period) == 0) {
+        for (int i = 0; i < kMaxEnemies; ++i) {
+            Enemy &e = g.enemies[i];
+            if (!e.alive) continue;
+            e.hp -= prof.damage;
+            e.flash = 4;
+        }
+        g.sfx_seq[SFX_HIT]++;
+    }
+    if (p.bomb_timer >= p.bomb_duration) {
+        p.bomb_active = 0;
     }
 }
 
@@ -819,6 +884,47 @@ void enemy_fire(Game &g, Enemy &e)
 }
 
 namespace {
+
+void kill_player(Game &g);
+void kill_player_force(Game &g);
+
+void kill_player_force(Game &g)
+{
+    if (g.player.death_timer > 0) return;
+    spawn_burst(g, g.player.x, g.player.y, C_RED, 14, 5.0f);
+    g.sfx_seq[SFX_PLAYER_DEATH]++;
+    g.player.lives--;
+    g.player.bombs = 3;
+    g.player.power = g.player.power > 32 ? g.player.power - 32 : 0;
+    g.player.invuln = 220;
+    g.player.death_timer = 28;
+    g.player.focus = false;
+    clear_enemy_bullets(g, true);
+    g.player.x = 230.0f;
+    g.player.y = 400.0f;
+    g.player.bomb_active = 0;
+    g.player.predead_timer = 0;
+    g.player.shooting_timer = -1;
+    if (g.spell_active) g.spell_captured = 0;
+    if (g.player.lives < 0) {
+        g.mode = Mode::GameOver;
+        g.gameover_frame = 0;
+        if (g.score > g.high_score) g.high_score = g.score;
+    }
+}
+
+void kill_player(Game &g)
+{
+    if (g.player.invuln > 0 || g.player.death_timer > 0) return;
+    if (g.player.bomb_active) return;
+    // Death-bomb window: with bombs in stock the hit starts a short window
+    // where a BOMB press becomes a death bomb (costs two bombs).
+    if (g.player.bombs > 0) {
+        if (g.player.predead_timer <= 0) g.player.predead_timer = 8;
+        return;
+    }
+    kill_player_force(g);
+}
 
 void boss_fire(Game &g, Enemy &e)
 {
@@ -1144,8 +1250,13 @@ bool gauge_human_bonus(const Game &g) { return g.gauge <= -8000; }
 bool gauge_youkai_bonus(const Game &g) { return g.gauge >= 8000; }
 
 namespace {
+void add_time_orbs_internal(Game &g, int value);
+}
+void game_add_time_orbs(Game &g, int value) { add_time_orbs_internal(g, value); }
 
-void add_time_orbs(Game &g, int value)
+namespace {
+
+void add_time_orbs_internal(Game &g, int value)
 {
     if (value < 0 && g.time_orbs < -value) {
         g.time_orbs = 0;
@@ -1255,7 +1366,7 @@ void item_time_orb(Game &g, Item *it)
     }
     (void)it;
     g.score += uint32_t(value);
-    add_time_orbs(g, 1);
+    add_time_orbs_internal(g, 1);
     // Gauge shifts while collecting a time orb: human (unfocused) moves the
     // gauge towards youkai and vice versa.
     if (g.player.death_timer == 0) {
@@ -1490,7 +1601,7 @@ void handle_input(Game &g, const Input &in)
     if (g.mode == Mode::Title) {
         if (in.pressed) {
             if (in.y >= 262.0f && in.y < 310.0f) {
-                game_start_stage(1);
+                g.mode = Mode::CharacterSelect;
             } else if (in.y >= 318.0f && in.y < 366.0f) {
                 g.mode = Mode::StageSelect;
             } else if (in.y >= 374.0f && in.y < 422.0f) {
@@ -1498,6 +1609,36 @@ void handle_input(Game &g, const Input &in)
                 g.mode = Mode::Settings;
             } else if (in.y >= 430.0f) {
                 g.exit_requested = true;
+            }
+        }
+        return;
+    }
+    if (g.mode == Mode::CharacterSelect) {
+        if (in.pressed) {
+            if (in.y >= 404.0f) {
+                g.mode = Mode::Title;
+                return;
+            }
+            const int row = int((in.y - 150.0f) / 80.0f);
+            const int col = int((in.x - 8.0f) / 112.0f);
+            if (in.y >= 150.0f && row >= 0 && row < 3 && col >= 0 && col < 4) {
+                g.character = row * 4 + col;
+                g.mode = Mode::DifficultySelect;
+            }
+        }
+        return;
+    }
+    if (g.mode == Mode::DifficultySelect) {
+        if (in.pressed) {
+            if (in.y >= 404.0f) {
+                g.mode = Mode::CharacterSelect;
+                return;
+            }
+            const int row = int((in.y - 140.0f) / 64.0f);
+            if (in.y >= 140.0f && row >= 0 && row < 4) {
+                g.settings.difficulty = uint8_t(row & 3);
+                g.settings_dirty = true;
+                game_start_stage(1);
             }
         }
         return;
@@ -1626,7 +1767,8 @@ void game_update(const Input &input)
         case Mode::Playing:
             g.frame++;
             update_player(g);
-            shots_tick(g);
+            bomb_tick(g);
+            if (g.mode == Mode::Playing) shots_tick(g);
             update_enemies(g);
             update_bullets(g);
             if (g.mode == Mode::Playing) laser_update(g);
@@ -1800,7 +1942,7 @@ void draw_hud(Game &g)
                                ? g.boss_name
                                : kBossSpell[boss->phase < 4 ? boss->phase : 0];
         utf8_center(g.assets, name, kScreenW / 2, y + 16, C_WHITE);
-        if (g.spell_name != nullptr && g.spell_timer > 0) {
+        if (g.spell_name != nullptr && (g.spell_active || g.spell_timer > 0)) {
             utf8_center(g.assets, g.spell_name, kScreenW / 2, y + 32, C_MAGENTA);
         }
     }
@@ -1847,6 +1989,53 @@ void draw_title(Game &g)
     draw_button(80, 318, 300, 48, "STAGE SELECT", C_WHITE, 2);
     draw_button(80, 374, 300, 48, "SETTINGS", C_GRAY, 2);
     draw_button(165, 430, 130, 26, "EXIT", C_DIM, 1);
+}
+
+void draw_character_select(Game &g)
+{
+    const Font &font = g.assets.font;
+    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen,
+             0, 0);
+    gfx_text_center(font, "CHARACTER SELECT", kScreenW / 2, 90, C_WHITE, 2);
+    static const char *const kLine1[12] = {
+        "REIMU", "MARISA", "SAKUYA", "YOUMU",
+        "REIMU", "YUKARI", "MARISA", "ALICE",
+        "SAKUYA", "REMILIA", "YOUMU", "YUYUKO",
+    };
+    static const char *const kLine2[12] = {
+        "YUKARI", "ALICE", "REMILIA", "YUYUKO",
+        "", "", "", "", "", "", "", "",
+    };
+    for (int i = 0; i < 12; ++i) {
+        const int row = i / 4, col = i % 4;
+        const int x = 8 + col * 112, y = 150 + row * 80;
+        const bool sel = i == g.character;
+        gfx_fill(x, y, 108, 68, sel ? COL(52, 64, 96) : COL(30, 32, 40));
+        gfx_fill(x, y, 108, 2, sel ? C_CYAN : COL(96, 96, 108));
+        if (kLine2[i][0] != '\0') {
+            gfx_text_center(font, kLine1[i], x + 54, y + 14, sel ? C_CYAN : C_WHITE, 1);
+            gfx_text_center(font, kLine2[i], x + 54, y + 32, sel ? C_CYAN : C_WHITE, 1);
+        } else {
+            gfx_text_center(font, kLine1[i], x + 54, y + 24, sel ? C_CYAN : C_WHITE, 1);
+        }
+    }
+    draw_button(130, 404, 200, 44, "BACK", C_WHITE, 2);
+}
+
+void draw_difficulty_select(Game &g)
+{
+    const Font &font = g.assets.font;
+    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen,
+             0, 0);
+    gfx_text_center(font, "DIFFICULTY", kScreenW / 2, 90, C_WHITE, 2);
+    static const char *const kNames[4] = {"EASY", "NORMAL", "HARD", "LUNATIC"};
+    static const uint16_t kColors[4] = {C_GREEN, C_CYAN, C_YELLOW, C_MAGENTA};
+    for (int i = 0; i < 4; ++i) {
+        const int y = 140 + i * 64;
+        const bool sel = int(g.settings.difficulty) == i;
+        draw_button(110, y, 240, 54, kNames[i], sel ? kColors[i] : C_GRAY, 2);
+    }
+    draw_button(130, 404, 200, 44, "BACK", C_WHITE, 2);
 }
 
 void draw_stage_select(Game &g)
@@ -1930,6 +2119,14 @@ void game_render(uint16_t *framebuffer)
     }
     if (g.mode == Mode::StageSelect) {
         draw_stage_select(g);
+        return;
+    }
+    if (g.mode == Mode::CharacterSelect) {
+        draw_character_select(g);
+        return;
+    }
+    if (g.mode == Mode::DifficultySelect) {
+        draw_difficulty_select(g);
         return;
     }
 
@@ -2081,7 +2278,7 @@ const char *game_debug_summary(char *buffer, size_t size)
     snprintf(buffer, size,
              "mode=%d frame=%d bullets=%d enemies=%d items=%d score=%u "
              "lives=%d bombs=%d power=%d graze=%d boss=%d phase=%d pframe=%d "
-             "bhp=%d bphase=%d bt=%d spell=%s",
+             "bhp=%d bphase=%d bt=%d cap=%d/%d spell=%s",
              int(g.mode), g.frame, g.bullet_count, [] {
                  int n = 0;
                  for (int i = 0; i < kMaxEnemies; ++i) n += s_game->enemies[i].alive;
@@ -2095,6 +2292,7 @@ const char *game_debug_summary(char *buffer, size_t size)
              g.phase_frame, boss != nullptr ? boss->hp : 0,
              boss != nullptr ? int(boss->phase) : -1,
              boss != nullptr ? boss->phase_timer : 0,
+             g.captured_spells, g.spell_attempts[0] + g.captured_spells * 0,
              g.spell_name != nullptr ? g.spell_name : "-");
     if (g.stage_variant >= 1) {
         const size_t used = strlen(buffer);

@@ -50,6 +50,7 @@ void shots_render(Game &g);
 
 /* Items / time / gauge ---------------------------------------------------- */
 void item_tick(Game &g);
+void game_add_time_orbs(Game &g, int value);
 void gauge_tick(Game &g);
 bool gauge_human_bonus(const Game &g);
 bool gauge_youkai_bonus(const Game &g);

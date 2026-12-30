@@ -1604,6 +1604,54 @@ void exec_anim(Access a, EState &st, const EInsn &ins)
 
 void exec_native(Access a, EState &st, const EInsn &ins, Game &g);
 
+void spell_end(Game &g)
+{
+    if (!g.spell_active) {
+        g.spell_name = nullptr;
+        g.spell_timer = 0;
+        return;
+    }
+    const bool captured = g.spell_captured != 0;
+    g.spell_active = 0;
+    if (captured) {
+        g.score += g.spell_bonus_cur;
+        const int threshold = g.spell_initial_timeout - g.spell_initial_timeout / 7;
+        const int remaining = g.spell_timeout;
+        int items;
+        if (remaining >= threshold) {
+            items = 1000;
+        } else if (remaining < 180) {
+            items = 100;
+        } else {
+            const int divisor = threshold - 180;
+            items = divisor != 0 ? 100 + (remaining - 180) * 900 / divisor : 100;
+        }
+        game_add_time_orbs(g, items);
+        g.captured_spells++;
+        s_rt->captured_spells = g.captured_spells;
+        if (g.spell_number >= 0 && g.spell_number < 222) {
+            g.spell_captures[g.spell_number] = 1;
+        }
+    }
+    g.spell_name = nullptr;
+    g.spell_timer = 0;
+    g.spell_timeout = 0;
+    g.spell_captured = 0;
+}
+
+void spell_tick(Game &g)
+{
+    if (!g.spell_active) return;
+    if (g.spell_timeout > 0) g.spell_timeout--;
+    if (g.spell_bonus_decay != 0 && g.spell_bonus_cur > 0) {
+        const uint32_t step = g.spell_bonus_decay / 60;
+        g.spell_bonus_cur = g.spell_bonus_cur > step ? g.spell_bonus_cur - step : 0;
+        g.spell_bonus_cur -= g.spell_bonus_cur % 10;
+    }
+    g.spell_timer = g.spell_timeout;
+    if (g.spell_timeout <= 0) spell_end(g);
+}
+
 bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
 {
     Access a{ctx, st};
@@ -1850,11 +1898,11 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
         case 122: {
             // Original spell declaration: 12-byte header followed by
             // i16 portrait, u16 number, u32 bonus, then XOR-encrypted names.
+            uint16_t number = 0;
+            int16_t portrait = 0;
+            uint32_t bonus = 0;
             if (ins.size >= 0xf4) {
                 const uint8_t *p = reinterpret_cast<const uint8_t *>(&ins.args[0]);
-                int16_t portrait = 0;
-                uint16_t number = 0;
-                uint32_t bonus = 0;
                 memcpy(&portrait, p, 2);
                 memcpy(&number, p + 2, 2);
                 memcpy(&bonus, p + 4, 4);
@@ -1864,9 +1912,6 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
                 s_rt->current_spell = int32_t(number);
                 g.spell_number = int32_t(number);
                 g.spell_name_sjis = p + 8;
-                // The user's data is the Chinese-localized archive; the pack
-                // carries UTF-8 spell names/owners decoded from GBK by spell
-                // number. Fall back to the built-in table when absent.
                 const char *utf8 = spell_card_name(number);
                 if (utf8 != nullptr && utf8[0] != '\0') {
                     g.spell_name = utf8;
@@ -1887,6 +1932,22 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
                 g.spell_name = table[g.spell_index++];
                 g.spell_number = (s_rt->stage_id == 2 ? 30 : 10) + g.spell_index;
                 g.spell_bonus = 1000000;
+                number = uint16_t(g.spell_number);
+                bonus = 1000000;
+                g.spell_name_sjis = nullptr;
+            }
+            // Spell state machine (original requires a boss timeout timer).
+            const int timeout = st.timeout > 0 ? st.timeout : (st.timeout == 0 ? 1800 : 0);
+            if (timeout > 0 && number < 222) {
+                g.spell_active = 1;
+                g.spell_captured = 0;
+                g.spell_timeout = timeout;
+                g.spell_initial_timeout = timeout;
+                g.spell_bonus_cur = bonus;
+                g.spell_bonus_initial = bonus;
+                g.spell_bonus_decay = (bonus - bonus / 7) / uint32_t(timeout / 60);
+                g.spell_attempts[number]++;
+                clear_enemy_bullets(g, true);
             }
             g.spell_timer = 300;
             g.flash_timer = 6;
@@ -1894,8 +1955,7 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
             break;
         }
         case 123:
-            g.spell_name = nullptr;
-            g.spell_timer = 0;
+            spell_end(g);
             break;
         case 127: case 129: case 130: case 131: case 132: case 133:
         case 134: case 138: case 160: case 175: case 177:
@@ -1973,7 +2033,8 @@ void native_run(Game &g, EState &st, Ctx &ctx, int id, const uint32_t *args)
             g.spell_timer = 0;
             break;
         case 24:
-            ctx.vi[0] = s_rt->captured_spells;
+            ctx.vi[0] = g.captured_spells;
+            s_rt->captured_spells = g.captured_spells;
             break;
         case 30:
             break;
@@ -2252,6 +2313,12 @@ bool ecl_stage_start(Game &g)
     g.spell_index = 0;
     g.spell_name = nullptr;
     g.boss_name = nullptr;
+    g.spell_active = 0;
+    g.spell_captured = 0;
+    g.spell_timeout = 0;
+    g.spell_timer = 0;
+    g.captured_spells = 0;
+    s_rt->captured_spells = 0;
     if (variant == 2) {
         set_banner(g, "STAGE 2", "NIGHT BIRD", 150);
     } else {
@@ -2266,6 +2333,7 @@ void ecl_stage_tick(Game &g)
     if (s_rt == nullptr || !s_rt->started) return;
     s_rt->player_x = (g.player.x - kOffX) / kScale;
     s_rt->player_y = g.player.y / kScale;
+    spell_tick(g);
     step_timeline(g);
 
     for (int i = 0; i < kMaxEcl; ++i) {
@@ -2391,6 +2459,10 @@ void ecl_enemy_defeated(Game &g, Enemy &e)
     g.sfx_seq[SFX_ENEMY_DEATH]++;
     g.score += uint32_t(e.score > 0 ? e.score : 100);
     if (e.boss) {
+        if (g.spell_active) {
+            g.spell_captured = 1;
+            spell_end(g);
+        }
         clear_enemy_bullets(g, true);
         g.boss_alive = 0;
         set_banner(g, "BOSS DOWN", nullptr, 120);
