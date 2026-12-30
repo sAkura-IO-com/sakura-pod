@@ -39,6 +39,7 @@ struct Bullet {
     uint16_t extra_repeat;
     uint16_t extra_timer;
     uint8_t extra_mode;  // 0 none, 1 angle+delta, 2 aim+delta
+    uint8_t reisen;      // illusion state (natives 12 / 14)
     uint8_t r;      // collision radius
     uint8_t flags;
     uint8_t life;   // 0 = infinite

@@ -182,6 +182,7 @@ struct EState {
     int phase_timer = 0;
     bool pending_phase = false;
     Laser *laser_slots[32] = {};
+    Laser *big_laser = nullptr;
     int32_t laser_slot = 0;
     int16_t async_slot[4] = {-1, -1, -1, -1};
     float rank_speed_low = 0, rank_speed_high = 0;
@@ -2022,6 +2023,69 @@ void native_run(Game &g, EState &st, Ctx &ctx, int id, const uint32_t *args)
         case 20:
             g.flash_timer = 4;
             break;
+        case 4:
+        case 7:
+        case 21:
+            warp_bullets(g, id);
+            break;
+        case 9:
+        case 11:
+        case 25: {
+            // Giant presentation lasers: 590 px long, 160/240/288 wide,
+            // refreshed every frame (expires shortly after the callback ends).
+            if (st.big_laser != nullptr && !st.big_laser->used) {
+                st.big_laser = nullptr;
+            }
+            if (st.big_laser == nullptr) st.big_laser = laser_create(g);
+            Laser *l = st.big_laser;
+            if (l == nullptr) break;
+            const float origin_x = st.x - ctx.vf[0];
+            const float origin_y = st.y - ctx.vf[1];
+            l->x = origin_x + 295.0f;
+            l->y = origin_y;
+            l->angle = 0.0f;
+            l->speed = 0.0f;
+            l->start_off = 0.0f;
+            l->end_off = 590.0f;
+            l->length = 590.0f;
+            l->width = id == 9 ? 160.0f : (id == 11 ? 240.0f : 288.0f);
+            l->width2 = l->width;
+            l->start = 0;
+            l->duration = 2;
+            l->stop = 2;
+            l->hit_start = 0;
+            l->hit_stop = 2;
+            l->color = 1;
+            l->flags = 0;
+            l->state = 1;
+            l->timer = 0;
+            l->used = 1;
+            break;
+        }
+        case 12:
+        case 14: {
+            // Reisen's illusion bullets (stage 5): temporarily redirect every
+            // bullet at the angle/speed given in the ECL locals; id 14 restores
+            // the original heading and speed.
+            const float swap_angle = ctx.vf[0];
+            const float swap_speed = ctx.vf[1] * kScale;
+            for (int i = 0; i < kMaxBullets; ++i) {
+                Bullet &b = g.bullets[i];
+                if (!b.alive) continue;
+                if (id == 12) {
+                    if (b.reisen != 0) continue;
+                    b.reisen = 1;
+                    b.vx = cosf(swap_angle) * swap_speed;
+                    b.vy = sinf(swap_angle) * swap_speed;
+                } else if (b.reisen != 0) {
+                    b.reisen = 0;
+                    const float ang = b.angle * (kPi / 180.0f);
+                    b.vx = cosf(ang) * b.speed;
+                    b.vy = sinf(ang) * b.speed;
+                }
+            }
+            break;
+        }
         case 18: {
             const int32_t divisor = int32_t(args[0]);
             s_rt->enemy_rate = divisor != 0 ? 1.0f / float(divisor) : 1.0f;

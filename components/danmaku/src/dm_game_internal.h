@@ -39,6 +39,7 @@ Enemy *find_boss(Game &g);
 void spawn_item(Game &g, float x, float y, int kind);
 Laser *laser_create(Game &g);
 void laser_update(Game &g);
+void warp_bullets(Game &g, int id);
 
 /* Player shot system (.sht streams) --------------------------------------- */
 void shots_load(Game &g);

@@ -1298,6 +1298,61 @@ GaugeCfg gauge_config(int character)
     return c;
 }
 
+void warp_bullets(Game &g, int id)
+{
+    // Reisen's barrier warp (natives 4 / 7 / 21): inner <-> outer zone
+    // reflection with a radial rescale between the two ring boxes.
+    struct WarpPattern {
+        float inner[4];
+        float outer[4];
+        float inner_r, outer_r, center_y, prev_left;
+    };
+    static const WarpPattern kPatterns[3] = {
+        {{124.117744f, 259.88226f, 140.11774f, 275.88226f},
+         {56.23549f, 327.76453f, 72.23549f, 343.76453f},
+         67.882256f, 135.76451f, 208.0f, 56.23549f},
+        {{56.23549f, 327.76453f, 88.23549f, 359.76453f},
+         {-32.0f, 416.0f, 0.0f, 448.0f},
+         135.76451f, 224.0f, 224.0f, -31.100006f},
+        {{33.60807f, 350.39194f, 49.60807f, 366.39194f},
+         {112.80403f, 271.19595f, 128.80403f, 287.19595f},
+         79.19597f, 158.39194f, 208.0f, 33.60807f},
+    };
+    const WarpPattern &p = kPatterns[id == 4 ? 0 : (id == 7 ? 1 : 2)];
+    float prev_outer[4];
+    memcpy(prev_outer, p.outer, sizeof(prev_outer));
+    prev_outer[0] = p.prev_left;
+    const float pscale = float(kScreenW) / 448.0f;
+    const float off = (float(kScreenW) - 384.0f * pscale) * 0.5f;
+    auto inside = [](float x, float y, const float *box) {
+        return x > box[0] && x < box[1] && y > box[2] && y < box[3];
+    };
+    for (int i = 0; i < kMaxBullets; ++i) {
+        Bullet &b = g.bullets[i];
+        if (!b.alive) continue;
+        const float ex = (b.x - off) / pscale;
+        const float ey = b.y / pscale;
+        const float vx = b.vx / pscale, vy = b.vy / pscale;
+        const float pex = ex - vx, pey = ey - vy;
+        const int cur_zone = inside(ex, ey, p.inner) ? 0
+                             : inside(ex, ey, p.outer) ? 1 : 2;
+        const int prev_zone = inside(pex, pey, p.inner) ? 0
+                              : inside(pex, pey, prev_outer) ? 1 : 2;
+        if (cur_zone == prev_zone) continue;
+        b.vx = -b.vx;
+        b.vy = -b.vy;
+        const bool expand = (cur_zone == 2) || (prev_zone == 2);
+        const float num = expand ? p.outer_r : p.inner_r;
+        const float den = expand ? p.inner_r : p.outer_r;
+        const float nex = (ex - 192.0f) * num / den + 192.0f;
+        const float ney = (ey - p.center_y) * num / den + p.center_y;
+        b.x = off + nex * pscale;
+        b.y = ney * pscale;
+        b.angle += 180.0f;
+        if (b.angle >= 360.0f) b.angle -= 360.0f;
+    }
+}
+
 bool gauge_human_bonus(const Game &g)
 {
     const GaugeCfg c = gauge_config(g.character);
