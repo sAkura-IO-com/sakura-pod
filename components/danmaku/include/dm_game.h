@@ -16,6 +16,7 @@ constexpr int kMaxEnemies = 48;
 constexpr int kMaxShots = 96;
 constexpr int kMaxItems = 96;
 constexpr int kMaxParticles = 192;
+constexpr int kMaxLasers = 64;
 
 enum BulletFlags : uint8_t {
     BF_GRAZE = 1,
@@ -78,6 +79,19 @@ struct Item {
     uint8_t kind;   // 0 point, 1 power, 2 big power
     uint8_t alive;
     uint16_t t;
+};
+
+struct Laser {
+    float x = 0, y = 0;        // ECL-space origin
+    float angle = 0;           // radians
+    float speed = 0;           // end offset growth per frame
+    float start_off = 0, end_off = 0, length = 0;
+    float width = 0, width2 = 0;
+    int32_t start = 0, duration = 0, stop = 0, hit_start = 0, hit_stop = 0;
+    int32_t timer = 0;
+    uint16_t flags = 0;
+    int16_t color = 0;
+    uint8_t used = 0, state = 0;
 };
 
 struct Particle {
@@ -160,6 +174,7 @@ struct Game {
     Shot shots[kMaxShots];
     int shot_count = 0;
     Item items[kMaxItems];
+    Laser lasers[kMaxLasers];
     Particle particles[kMaxParticles];
 
     uint32_t score = 0;

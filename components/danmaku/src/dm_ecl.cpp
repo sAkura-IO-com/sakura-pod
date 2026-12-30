@@ -178,6 +178,11 @@ struct EState {
     float last_dx = 0, last_dy = 0;
     int phase_timer = 0;
     bool pending_phase = false;
+    Laser *laser_slots[32] = {};
+    int32_t laser_slot = 0;
+    float rank_speed_low = 0, rank_speed_high = 0;
+    int16_t rank_count_low = 0, rank_count_high = 0;
+    int16_t rank_layers_low = 0, rank_layers_high = 0;
 };
 
 struct Runtime {
@@ -191,6 +196,7 @@ struct Runtime {
     bool started = false;
     uint32_t unsupported = 0;
     int item_power = 0;
+    int32_t rank = 0;
     float player_x = 0, player_y = 0;  // ECL coordinates
     bool waiting = false;
     uint32_t diff_mask = 2;
@@ -511,21 +517,47 @@ void emit_bullets(Game &g, EState &e, const EInsn &ins)
     const float spread = float_operand(a, ins, 6);
     const uint32_t flags = raw_arg(ins, 7);
     if (count <= 0 || count > 256) return;
-    const int use_layers = layers < 1 ? 1 : (layers > 8 ? 8 : layers);
+    // Player-protection range (op 82): no bullets while the player is inside.
+    if (e.protect > 0.0f) {
+        const float pdx = s_rt->player_x - e.x, pdy = s_rt->player_y - e.y;
+        if (pdx * pdx + pdy * pdy <= e.protect * e.protect) return;
+    }
+    int adj_count = count;
+    int adj_layers = layers;
+    float adj_speed = speed;
+    float adj_end = end_speed;
+    if ((e.rank_count_low || e.rank_count_high) && s_rt->rank != 0) {
+        adj_count = int(int16_t(uint16_t(adj_count) +
+            uint16_t(int32_t(uint32_t(int32_t(e.rank_count_high - e.rank_count_low) * s_rt->rank) / 32) + e.rank_count_low)));
+    }
+    if ((e.rank_layers_low || e.rank_layers_high) && s_rt->rank != 0) {
+        adj_layers = int(int16_t(uint16_t(adj_layers) +
+            uint16_t(int32_t(uint32_t(int32_t(e.rank_layers_high - e.rank_layers_low) * s_rt->rank) / 32) + e.rank_layers_low)));
+    }
+    if (s_rt->rank != 0 && (e.rank_speed_low != 0 || e.rank_speed_high != 0)) {
+        const float delta = (e.rank_speed_high - e.rank_speed_low) * float(s_rt->rank) / 32.0f + e.rank_speed_low;
+        if (adj_speed != 0) { adj_speed += delta; if (adj_speed < 0.3f) adj_speed = 0.3f; }
+        adj_end += delta * 0.5f; if (adj_end < 0.3f) adj_end = 0.3f;
+    }
+    if (adj_count < 1) adj_count = 1;
+    if (adj_layers < 1) adj_layers = 1;
+    if (adj_count > 256) adj_count = 256;
+    if (adj_layers > 8) adj_layers = 8;
+    const int use_layers = adj_layers;
     const float aim = atan2f(s_rt->player_y - e.y, s_rt->player_x - e.x);
     const float ex = e.x + e.em_ox;
     const float ey = e.y + e.em_oy;
     const Sprite *spr = bullet_sprite(g, type, color);
     const uint8_t radius = bullet_radius(type);
     for (int layer = 0; layer < use_layers; ++layer) {
-        float layer_speed = speed;
+        float layer_speed = adj_speed;
         if (use_layers >= 2 && layers > 0) {
-            layer_speed = speed - (speed - end_speed) * float(layer) / float(use_layers);
+            layer_speed = adj_speed - (adj_speed - adj_end) * float(layer) / float(use_layers);
         }
-        for (int index = 0; index < count; ++index) {
+        for (int index = 0; index < adj_count; ++index) {
             float a_deg = 0;
             float out_speed = layer_speed;
-            const float ring = float(index) * 2.0f * kPi / float(count);
+            const float ring = float(index) * 2.0f * kPi / float(adj_count);
             switch (int(ins.op) - 96) {
                 case 0:
                 case 1: {
@@ -541,26 +573,26 @@ void emit_bullets(Game &g, EState &e, const EInsn &ins)
                 case 3: {
                     const float base = (int(ins.op) - 96 == 2) ? aim : 0.0f;
                     a_deg = base + float(layer) * spread + angle +
-                            float(index) * 2.0f * kPi / float(count);
+                            float(index) * 2.0f * kPi / float(adj_count);
                     break;
                 }
                 case 4:
                 case 5: {
                     const float base = (int(ins.op) - 96 == 4) ? aim : 0.0f;
                     a_deg = base + kPi / float(count) +
-                            float(index) * 2.0f * kPi / float(count) + angle;
+                            float(index) * 2.0f * kPi / float(adj_count) + angle;
                     break;
                 }
                 case 6:
                     a_deg = rnd_range(angle - spread) + spread;
                     break;
                 case 7:
-                    out_speed = rnd_range(speed - end_speed) + end_speed;
+                    out_speed = rnd_range(adj_speed - adj_end) + adj_end;
                     a_deg = float(layer) * spread + angle + ring;
                     break;
                 default:
                     a_deg = rnd_range(angle - spread) + spread;
-                    out_speed = rnd_range(speed - end_speed) + end_speed;
+                    out_speed = rnd_range(adj_speed - adj_end) + adj_end;
                     break;
             }
             const float rad = a_deg;
@@ -1156,6 +1188,84 @@ void exec_lifecycle(Access a, EState &st, const EInsn &ins, Game &g)
     }
 }
 
+void exec_laser(Access a, EState &st, const EInsn &ins, Game &g)
+{
+    const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
+    const auto f = [&](uint32_t x) { return float_operand(a, ins, x); };
+    if (ins.op == 114 || ins.op == 115) {
+        if (ins.size < 64) return;
+        Laser *l = laser_create(g);
+        if (l == nullptr) return;
+        l->x = st.x + st.em_ox;
+        l->y = st.y + st.em_oy;
+        const uint32_t packed = raw_arg(ins, 0);
+        l->color = int16_t((packed >> 16) & 0xFFFF);
+        l->angle = f(1);
+        l->speed = f(2);
+        l->start_off = f(3);
+        l->end_off = f(4);
+        l->length = f(5);
+        l->width = f(6);
+        l->width2 = l->width;
+        l->start = n(7);
+        l->duration = n(8);
+        l->stop = n(9);
+        l->hit_start = n(10);
+        l->hit_stop = n(11);
+        l->flags = uint16_t(raw_arg(ins, 12));
+        if (ins.op == 115) {
+            l->angle += atan2f(s_rt->player_y - l->y, s_rt->player_x - l->x);
+        }
+        l->state = l->start == 0 ? 1 : 0;
+        l->timer = 0;
+        st.laser_slots[st.laser_slot & 31] = l;
+        return;
+    }
+    if (ins.op == 116) {
+        const int32_t slot = n(0);
+        if (slot >= 0 && slot < 32) st.laser_slot = slot;
+        return;
+    }
+    if (ins.op == 154) {
+        memset(st.laser_slots, 0, sizeof(st.laser_slots));
+        return;
+    }
+    const int32_t slot = n(0);
+    if (ins.op == 120) {
+        Laser *l = (slot >= 0 && slot < 32) ? st.laser_slots[slot] : nullptr;
+        a.ctx.vc[2] = (l != nullptr && l->used) ? 1 : 0;
+        return;
+    }
+    if (slot < 0 || slot >= 32) return;
+    Laser *l = st.laser_slots[slot];
+    if (l == nullptr || !l->used) return;
+    switch (ins.op) {
+        case 117: l->angle += f(1); break;
+        case 118:
+            l->angle = atan2f(s_rt->player_y - l->y, s_rt->player_x - l->x) + f(1);
+            break;
+        case 119:
+            l->x = st.x + f(1);
+            l->y = st.y + f(2);
+            break;
+        case 121:
+            if (l->state < 2) {
+                l->state = 2;
+                l->timer = 0;
+                l->width = l->width2;
+            }
+            break;
+        case 167: l->angle = f(1); break;
+        case 170: break;
+        case 171: l->length = f(1); break;
+        case 172:
+            l->start_off = f(1);
+            l->end_off = f(2);
+            break;
+        default: break;
+    }
+}
+
 void exec_control(Access a, EState &st, const EInsn &ins)
 {
     const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
@@ -1169,7 +1279,14 @@ void exec_control(Access a, EState &st, const EInsn &ins)
         case 145: break;
         case 149: case 150: break;
         case 151: break;
-        case 152: break;
+        case 152:
+            st.rank_speed_low = f(0);
+            st.rank_speed_high = f(1);
+            st.rank_count_low = int16_t(n(2));
+            st.rank_count_high = int16_t(n(3));
+            st.rank_layers_low = int16_t(n(4));
+            st.rank_layers_high = int16_t(n(5));
+            break;
         case 153:
             st.timeout_sub = st.death_sub;
             st.lifetime = 0;
@@ -1201,8 +1318,23 @@ void exec_scene(Access a, EState &st, const EInsn &ins, Game &g)
     const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
     const auto f = [&](uint32_t x) { return float_operand(a, ins, x); };
     switch (ins.op) {
-        case 95:
+        case 95: {
+            // Clear all enemies (with cancel score) except the caller.
+            for (int i = 0; i < kMaxEcl; ++i) {
+                EState &other = s_rt->ents[i];
+                if (other.used && &other != &st) {
+                    if (other.enemy_slot >= 0) {
+                        Enemy &e = g.enemies[other.enemy_slot];
+                        if (e.alive) {
+                            g.score += 8000;
+                            spawn_burst(g, e.x, e.y, rgb(255, 160, 60), 6, 3.0f);
+                        }
+                    }
+                    despawn(g, other);
+                }
+            }
             break;
+        }
         case 124:
             break;
         case 128:
@@ -1575,7 +1707,7 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
         case 79: case 80: case 81: case 82: case 83:
             return true;
         case 86: case 87: case 88: case 89:
-        case 124: case 125: case 126: case 135:
+        case 125: case 126: case 135:
             exec_boss(a, st, ins);
             return true;
         case 90: case 91: case 92: case 93: case 94: {
@@ -1646,11 +1778,17 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
         case 166: case 169: case 173:
             exec_control(a, st, ins);
             return true;
+        case 124:
         case 139: case 140: case 141: case 142: case 146: case 147:
         case 148: case 158: case 161: case 162: case 163: case 164:
         case 168: case 174: case 176: case 179: case 180: case 181:
         case 184:
             exec_scene(a, st, ins, g);
+            return true;
+        case 114: case 115: case 116: case 117: case 118: case 119:
+        case 120: case 121: case 154: case 167: case 170: case 171:
+        case 172:
+            exec_laser(a, st, ins, g);
             return true;
         default:
             unsupported(ins.op);
@@ -1900,8 +2038,8 @@ bool ecl_stage_start(Game &g)
 void ecl_stage_tick(Game &g)
 {
     if (s_rt == nullptr || !s_rt->started) return;
-    s_rt->player_x = g.player.x;
-    s_rt->player_y = g.player.y;
+    s_rt->player_x = (g.player.x - kOffX) / kScale;
+    s_rt->player_y = g.player.y / kScale;
     step_timeline(g);
 
     for (int i = 0; i < kMaxEcl; ++i) {

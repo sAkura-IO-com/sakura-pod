@@ -37,6 +37,8 @@ Enemy *spawn_enemy(Game &g, const Sprite *frames, int frame_count,
 Enemy *spawn_boss(Game &g, float x, float y, int hp);
 Enemy *find_boss(Game &g);
 void spawn_item(Game &g, float x, float y, int kind);
+Laser *laser_create(Game &g);
+void laser_update(Game &g);
 void spawn_burst(Game &g, float x, float y, uint16_t color, int count,
                  float speed);
 void set_banner(Game &g, const char *top, const char *bottom, int frames);

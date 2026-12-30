@@ -519,6 +519,7 @@ void game_reset_to_title()
     g.shot_count = 0;
     memset(g.enemies, 0, sizeof(g.enemies));
     memset(g.items, 0, sizeof(g.items));
+    memset(g.lasers, 0, sizeof(g.lasers));
     memset(g.particles, 0, sizeof(g.particles));
     g.boss_alive = 0;
     g.midboss_alive = 0;
@@ -976,6 +977,94 @@ void update_shots(Game &g)
     g.shot_count = dst;
 }
 
+}  // namespace
+
+constexpr float kEclScale = float(kScreenW) / 448.0f;
+constexpr float kEclOff = (float(kScreenW) - 384.0f * kEclScale) * 0.5f;
+
+Laser *laser_create(Game &g)
+{
+    for (int i = 0; i < kMaxLasers; ++i) {
+        Laser &l = g.lasers[i];
+        if (l.used) continue;
+        memset(&l, 0, sizeof(l));
+        l.used = 1;
+        return &l;
+    }
+    return nullptr;
+}
+
+void laser_update(Game &g)
+{
+    Player &p = g.player;
+    const float px = (p.x - kEclOff) / kEclScale;
+    const float py = p.y / kEclScale;
+    for (int i = 0; i < kMaxLasers; ++i) {
+        Laser &l = g.lasers[i];
+        if (!l.used) continue;
+        l.end_off += l.speed;
+        if (l.length < l.end_off - l.start_off) l.start_off = l.end_off - l.length;
+        if (l.start_off < 0) l.start_off = 0;
+        const bool hit_active =
+            (l.state == 1) || (l.state == 0 && l.timer >= l.hit_start) ||
+            (l.state == 2 && l.timer < l.hit_stop);
+        if (hit_active && p.death_timer == 0) {
+            // Distance from the player point to the laser segment.
+            const float d0 = l.start_off, d1 = l.end_off;
+            const float dx = cosf(l.angle), dy = sinf(l.angle);
+            const float rx = px - l.x, ry = py - l.y;
+            float t = rx * dx + ry * dy;
+            if (t < d0) t = d0;
+            if (t > d1) t = d1;
+            const float ex = l.x + dx * t, ey = l.y + dy * t;
+            const float dist = sqrtf((px - ex) * (px - ex) + (py - ey) * (py - ey));
+            const float half = l.width * 0.5f;
+            if (dist < half + 3.0f && p.invuln == 0) {
+                kill_player(g);
+                if (g.mode != Mode::Playing) return;
+                continue;
+            }
+            if (dist < half + 26.0f && (l.timer % 20) == 0) {
+                p.graze++;
+                g.score += 1000;
+                g.sfx_seq[SFX_GRAZE]++;
+            }
+        }
+        if (l.state == 0) {
+            if (l.timer >= l.start) {
+                l.timer = 0;
+                l.state = 1;
+                l.width2 = l.width;
+            }
+        } else if (l.state == 1) {
+            if (l.timer >= l.duration) {
+                l.timer = 0;
+                if (l.stop == 0) {
+                    l.used = 0;
+                    continue;
+                }
+                l.state = 2;
+            }
+        } else if (l.state == 2) {
+            if (l.stop > 0) {
+                const float w = l.width - float(l.timer) * l.width / float(l.stop);
+                if (w > 0.0f) l.width = w;
+            }
+            if (l.timer >= l.stop) {
+                l.used = 0;
+                continue;
+            }
+        }
+        if (l.start_off >= 640.0f) {
+            l.used = 0;
+            continue;
+        }
+        l.timer++;
+    }
+}
+
+namespace {
+
 void update_items(Game &g)
 {
     for (int i = 0; i < kMaxItems; ++i) {
@@ -1231,6 +1320,7 @@ void game_update(const Input &input)
             update_player(g);
             update_enemies(g);
             update_bullets(g);
+            if (g.mode == Mode::Playing) laser_update(g);
             update_shots(g);
             update_items(g);
             update_particles(g);
@@ -1468,6 +1558,33 @@ void game_render(uint16_t *framebuffer)
     }
 
     draw_player(g);
+
+    // Enemy lasers: a bright ribbon along the laser segment.
+    for (int i = 0; i < kMaxLasers; ++i) {
+        const Laser &l = g.lasers[i];
+        if (!l.used) continue;
+        const float dx = cosf(l.angle), dy = sinf(l.angle);
+        static const uint16_t kLaserColors[6] = {
+            COL(255, 90, 90), COL(120, 170, 255), COL(120, 255, 160),
+            COL(255, 220, 90), COL(240, 120, 255), COL(120, 240, 255),
+        };
+        uint16_t color = kLaserColors[(l.color < 0 ? 0 : l.color) % 6];
+        const float d0 = l.start_off, d1 = l.end_off;
+        int steps = int((d1 - d0) / 6.0f) + 1;
+        if (steps > 220) steps = 220;
+        const float half = l.width * 0.5f;
+        for (int k = 0; k < steps; ++k) {
+            const float d = d0 + (d1 - d0) * (float(k) / float(steps ? steps : 1));
+            const float cx = kEclOff + (l.x + dx * d) * kEclScale;
+            const float cy = (l.y + dy * d) * kEclScale;
+            const float w = half * kEclScale;
+            const int x0 = int(cx - w), y0 = int(cy - w);
+            const int size = int(w * 2.0f) + 1;
+            gfx_fill_blend(x0, y0, size, size, color, 150);
+            gfx_fill_blend(x0 + size / 4, y0 + size / 4, size / 2 + 1,
+                           size / 2 + 1, C_WHITE, 210);
+        }
+    }
 
     // Enemy bullets, drawn back-to-front in Y order. Sorting by the sprite
     // centre keeps the framebuffer cache lines hot: neighbouring bullets hit
