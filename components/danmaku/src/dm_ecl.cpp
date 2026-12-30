@@ -1621,6 +1621,8 @@ void spell_end(Game &g)
     }
     const bool captured = g.spell_captured != 0;
     g.spell_active = 0;
+    g.spell_result_kind = captured ? 1 : 2;
+    g.spell_result_timer = captured ? 90 : 70;
     if (captured) {
         g.score += g.spell_bonus_cur;
         const int threshold = g.spell_initial_timeout - g.spell_initial_timeout / 7;
@@ -1649,6 +1651,7 @@ void spell_end(Game &g)
 
 void spell_tick(Game &g)
 {
+    if (g.spell_result_timer > 0) g.spell_result_timer--;
     if (!g.spell_active) return;
     if (g.spell_timeout > 0) g.spell_timeout--;
     if (g.spell_bonus_decay != 0 && g.spell_bonus_cur > 0) {

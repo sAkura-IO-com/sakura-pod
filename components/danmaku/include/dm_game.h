@@ -315,6 +315,8 @@ struct Game {
     int captured_spells = 0;
     uint16_t spell_attempts[222] = {};
     uint8_t spell_captures[222] = {};
+    int spell_result_timer = 0;
+    int spell_result_kind = 0;  // 1 = capture, 2 = failed
     int time_orbs = 0;
     int total_time_orbs = 0;
     int last_spell_requirement = 0;

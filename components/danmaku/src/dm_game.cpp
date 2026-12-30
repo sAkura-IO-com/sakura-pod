@@ -2464,6 +2464,12 @@ void draw_hud(Game &g)
         snprintf(bonus_text, sizeof(bonus_text), "BONUS %u",
                  unsigned(g.spell_bonus_cur));
         gfx_text_center(font, bonus_text, kScreenW / 2, 440 + 0, C_YELLOW);
+    } else if (g.spell_result_timer > 0) {
+        if (g.spell_result_kind == 1) {
+            gfx_text_center(font, "CAPTURE!", kScreenW / 2, 100, C_YELLOW, 2);
+        } else {
+            gfx_text_center(font, "BONUS FAILED", kScreenW / 2, 100, C_RED, 1);
+        }
     }
 
     // Boss gauge
