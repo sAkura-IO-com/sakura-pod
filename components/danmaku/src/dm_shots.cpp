@@ -439,7 +439,7 @@ void shots_damage_enemy(Game &g, Enemy &e)
             }
         }
     }
-    if (g.character & 1) total = total * 106 / 100;
+    if (gauge_youkai_bonus(g)) total = total * 106 / 100;
     if (total > 0) {
         e.hp -= total;
         e.flash = 3;

@@ -210,6 +210,9 @@ struct Runtime {
     uint32_t unsupported = 0;
     int item_power = 0;
     int32_t rank = 0;
+    int32_t rank_fraction = 0;
+    int32_t drop_enemies = 0;
+    int32_t drop_item_index = 0;
     int32_t current_spell = -1;
     int32_t captured_spells = 0;
     float enemy_rate = 1.0f;
@@ -1373,16 +1376,22 @@ void exec_scene(Access a, EState &st, const EInsn &ins, Game &g)
         case 139:
         case 140:
             break;
-        case 141:
-            spawn_item(g, screen_x(st.x), screen_y(st.y), 0);
+        case 141: {
+            const int type = n(0);
+            if (type >= 0 && type <= 8) {
+                spawn_item(g, screen_x(st.x), screen_y(st.y), type);
+            }
             break;
+        }
         case 142:
         case 168: {
             const int count = n(0);
             for (int i = 0; i < count; ++i) {
                 const float px = st.x + rnd_unit() * 128.0f - 64.0f;
                 const float py = st.y + rnd_unit() * 128.0f - 64.0f;
-                spawn_item(g, screen_x(px), screen_y(py), i == 0 ? 2 : 0);
+                const int type = (ins.op == 168 || g.player.power >= 128)
+                                     ? 1 : (i ? 0 : 2);
+                spawn_item(g, screen_x(px), screen_y(py), type);
             }
             break;
         }
@@ -2232,6 +2241,10 @@ bool ecl_stage_start(Game &g)
     s_rt->started = true;
     s_rt->unsupported = 0;
     s_rt->item_power = 0;
+    s_rt->rank = 0;
+    s_rt->rank_fraction = 0;
+    s_rt->drop_enemies = 0;
+    s_rt->drop_item_index = 0;
     s_rt->boss_seen = false;
     for (int i = 0; i < 4; ++i) s_rt->signals[i] = -1;
     s_rt->diff_mask = 1u << (g.settings.difficulty & 3);
@@ -2380,13 +2393,39 @@ void ecl_enemy_defeated(Game &g, Enemy &e)
     if (e.boss) {
         clear_enemy_bullets(g, true);
         g.boss_alive = 0;
-        for (int i = 0; i < 14; ++i) {
-            spawn_item(g, e.x, e.y, i % 3 == 0 ? 1 : 0);
-        }
         set_banner(g, "BOSS DOWN", nullptr, 120);
         g.score += 200000;
-    } else {
-        for (int i = 0; i < 2; ++i) spawn_item(g, e.x, e.y, i == 0 ? 0 : 1);
+    }
+    // Original enemy drop rules (EnemyDrops): item_reward >= 0 drops that
+    // item type; -1 drops a cycling power/point sequence every third enemy;
+    // power_items/point_items scatter around the enemy.
+    const int reward = st != nullptr ? int(st->item) : 1;
+    if (reward >= 0 && reward <= 8) {
+        spawn_item(g, e.x, e.y, reward);
+    } else if (reward == -1) {
+        static const uint8_t kCycle[32] = {
+            0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0,
+            1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0,
+        };
+        if ((s_rt->drop_enemies % 3) == 0) {
+            spawn_item(g, e.x, e.y, kCycle[s_rt->drop_item_index & 31]);
+            s_rt->drop_item_index = (s_rt->drop_item_index + 1) & 31;
+        }
+        s_rt->drop_enemies++;
+    }
+    if (st != nullptr) {
+        for (int i = 0; i < st->power_items; ++i) {
+            const float px = e.x + (rnd_unit() * 128.0f - 64.0f) * kScale;
+            const float py = e.y + (rnd_unit() * 128.0f - 64.0f) * kScale;
+            spawn_item(g, px, py, g.player.power < 128 ? 0 : 1);
+        }
+        for (int i = 0; i < st->point_items; ++i) {
+            const float px = e.x + (rnd_unit() * 128.0f - 64.0f) * kScale;
+            const float py = e.y + (rnd_unit() * 128.0f - 64.0f) * kScale;
+            spawn_item(g, px, py, 1);
+        }
+        st->power_items = 0;
+        st->point_items = 0;
     }
     if (st != nullptr) {
         st->life = 0;
@@ -2437,6 +2476,28 @@ bool ecl_stage_complete(const Game &g)
         if (s_rt->ents[i].used) return false;
     }
     return true;
+}
+
+void ecl_add_rank(int amount)
+{
+    if (s_rt == nullptr) return;
+    s_rt->rank_fraction += amount;
+    while (s_rt->rank_fraction > 99) {
+        s_rt->rank++;
+        s_rt->rank_fraction -= 100;
+    }
+    if (s_rt->rank > 32) s_rt->rank = 32;
+}
+
+void ecl_subtract_rank(int amount)
+{
+    if (s_rt == nullptr) return;
+    s_rt->rank_fraction -= amount;
+    while (s_rt->rank_fraction < 0) {
+        s_rt->rank--;
+        s_rt->rank_fraction += 100;
+    }
+    if (s_rt->rank < 0) s_rt->rank = 0;
 }
 
 }  // namespace dm

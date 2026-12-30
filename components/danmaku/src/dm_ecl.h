@@ -34,4 +34,8 @@ bool ecl_stage_available(int variant);
 /** Compact diagnostic dump of the first live scripts (host debugging). */
 void ecl_debug_summary(char *out, size_t size);
 
+/** Rank adjustments from graze/items (GameRank semantics). */
+void ecl_add_rank(int amount);
+void ecl_subtract_rank(int amount);
+
 }  // namespace dm

@@ -101,11 +101,14 @@ struct ShotStreamRT {
 };
 
 struct Item {
-    float x, y, vx, vy;
-    const Sprite *spr;
-    uint8_t kind;   // 0 point, 1 power, 2 big power
-    uint8_t alive;
-    uint16_t t;
+    float x = 0, y = 0, vx = 0, vy = 0;
+    const Sprite *spr = nullptr;
+    uint8_t kind = 0;     // 0 power 1 point 2 big power 3 bomb piece 4 full power
+                          // 5 extend 6 graze point 7 time orb 8 small point
+    uint8_t alive = 0;
+    uint8_t state = 0;    // 0 falling, 1 homing, 3 spawned (drifting)
+    uint8_t max_value = 0;
+    uint16_t t = 0;
 };
 
 struct Laser {
@@ -262,6 +265,18 @@ struct Game {
     const uint8_t *spell_name_sjis = nullptr;
     int32_t spell_segment_start[8] = {};
     int32_t spell_segment_end[8] = {};
+    int time_orbs = 0;
+    int total_time_orbs = 0;
+    int last_spell_requirement = 0;
+    int clock_time = 0;
+    int point_value = 10000;
+    int points = 0;
+    int points_stage = 0;
+    int point_extends = 0;
+    int next_point_extend = 100;
+    int gauge = 0;
+    int power_items = 0;
+    int point_items = 0;
 };
 
 bool game_init(const uint8_t *pack, size_t pack_size);

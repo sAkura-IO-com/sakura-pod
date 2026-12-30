@@ -47,6 +47,12 @@ void shots_tick(Game &g);
 bool shots_ready(const Game &g);
 void shots_damage_enemy(Game &g, Enemy &e);
 void shots_render(Game &g);
+
+/* Items / time / gauge ---------------------------------------------------- */
+void item_tick(Game &g);
+void gauge_tick(Game &g);
+bool gauge_human_bonus(const Game &g);
+bool gauge_youkai_bonus(const Game &g);
 void spawn_burst(Game &g, float x, float y, uint16_t color, int count,
                  float speed);
 void set_banner(Game &g, const char *top, const char *bottom, int frames);

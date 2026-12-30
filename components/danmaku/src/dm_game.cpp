@@ -507,16 +507,32 @@ Enemy *find_boss(Game &g)
 
 void spawn_item(Game &g, float x, float y, int kind)
 {
+    if (x < -64.0f || x > kScreenW + 64.0f) return;
+    if ((kind == 0 || kind == 2) && g.player.power >= 128) kind = 8;
+    if (kind < 0 || kind > 8) return;
+    static uint32_t s_item_seq = 0;
     for (int i = 0; i < kMaxItems; ++i) {
         Item &it = g.items[i];
         if (it.alive) continue;
         memset(&it, 0, sizeof(it));
         it.x = x;
         it.y = y;
-        it.vx = (float((i * 2654435761u) % 200) - 100.0f) * 0.005f;
-        it.vy = -1.2f - float((i * 7) % 5) * 0.05f;
         it.kind = uint8_t(kind);
-        it.spr = kind == 0 ? &g.assets.item_point : &g.assets.item_power;
+        it.spr = (kind == 0 || kind == 3 || kind == 6)
+                     ? &g.assets.item_power
+                     : (kind == 1 || kind == 8) ? &g.assets.item_point
+                                                 : &g.assets.item_big;
+        const float scale = float(kScreenW) / 448.0f;
+        it.vy = -2.2f * scale;
+        if (kind == 7) {
+            it.state = 3;
+            s_item_seq++;
+            const float r = float((s_item_seq * 2654435761u) % 1000) / 1000.0f;
+            it.vy = (-2.0f - r * 0.2f) * scale;
+            it.vx = (r - 0.5f) * 1.2f * scale;
+        } else {
+            it.state = 0;
+        }
         it.alive = 1;
         return;
     }
@@ -608,6 +624,27 @@ void game_start_stage(int variant)
     g.score = 0;
     g.frame = 0;
     g.stage_phase = 0;
+    g.time_orbs = 0;
+    g.total_time_orbs = 0;
+    g.clock_time = 0;
+    g.point_value = 10000;
+    g.points = 0;
+    g.points_stage = 0;
+    g.point_extends = 0;
+    g.next_point_extend = 100;
+    g.gauge = 0;
+    {
+        constexpr int kQuotas[40] = {
+            2000, 2500, 2700, 3000, 6500, 7200, 7200, 7200, 7500, 8500,
+            8800, 8800, 9999, 9999, 9999, 9999, 7500, 8500, 8500, 8500,
+            9999, 9999, 9999, 9999, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            10, 0, 0, 0,
+        };
+        const int st = variant == 104 ? 4 : (variant > 8 ? 4 : variant);
+        const int di = g.settings.difficulty & 3;
+        const int slot = (st >= 0 && st < 10 ? st : 1) * 4 + di;
+        g.last_spell_requirement = kQuotas[slot];
+    }
     g.phase_frame = 0;
     g.player.x = 230.0f;
     g.player.y = 400.0f;
@@ -1103,43 +1140,233 @@ void laser_update(Game &g)
     }
 }
 
+bool gauge_human_bonus(const Game &g) { return g.gauge <= -8000; }
+bool gauge_youkai_bonus(const Game &g) { return g.gauge >= 8000; }
+
 namespace {
 
-void update_items(Game &g)
+void add_time_orbs(Game &g, int value)
 {
+    if (value < 0 && g.time_orbs < -value) {
+        g.time_orbs = 0;
+        return;
+    }
+    g.time_orbs += value;
+    g.total_time_orbs += value;
+    if (value > 0) {
+        const int half = (value + (g.total_time_orbs & 1)) / 2;
+        g.point_value += half * 10;
+    }
+}
+
+void point_extend_threshold(Game &g)
+{
+    static const int normal[] = {100, 250, 500, 800, 1100, 9999};
+    static const int extra[] = {200, 666, 9999};
+    const uint32_t n = uint32_t(g.point_extends);
+    if (g.settings.difficulty < 4) {
+        g.next_point_extend = n < 6 ? normal[n] : int((n - 5) * 500) + 9999;
+    } else {
+        g.next_point_extend = n < 3 ? extra[n] : 99999;
+    }
+}
+
+void item_extend(Game &g)
+{
+    if (g.player.lives < 8) {
+        g.player.lives++;
+        g.sfx_seq[SFX_ITEM]++;
+    } else if (g.player.bombs < 8) {
+        g.player.bombs++;
+        g.sfx_seq[SFX_ITEM]++;
+    }
+    ecl_add_rank(200);
+}
+
+void item_power(Game &g, bool big)
+{
+    Player &p = g.player;
+    if (p.power < 128) {
+        const int before = p.power;
+        p.power += big ? 8 : 1;
+        if (p.power > 128) p.power = 128;
+        if (p.power >= 128) {
+            // Full power: convert remaining power items to small points and
+            // cancel bullets into items.
+            for (int i = 0; i < kMaxItems; ++i) {
+                Item &other = g.items[i];
+                if (other.alive && (other.kind == 0 || other.kind == 2)) {
+                    other.kind = 8;
+                    other.spr = &g.assets.item_point;
+                }
+            }
+            clear_enemy_bullets(g, false);
+        }
+        g.score += 10;
+        if (before < 128 && p.power >= 128) g.sfx_seq[SFX_POWER]++;
+    }
+    if (!big) ecl_add_rank(1);
+}
+
+void item_point(Game &g, Item &it, bool small)
+{
+    const int collect_line = 150;
+    const int maximum = g.point_value;
+    int value = maximum;
+    if (it.y >= float(collect_line)) {
+        value = maximum / 2 - int((it.y - float(collect_line)) * (g.point_value / 1000));
+    }
+    if (it.max_value == 1) value = maximum;
+    if (small) {
+        int v = maximum / 10;
+        v -= v % 10;
+        value = value / 10 - (value / 10) % 10;
+        value = value < 0 ? 0 : value;
+        (void)v;
+    } else {
+        value -= value % 10;
+    }
+    if (value < 0) value = 0;
+    if (gauge_human_bonus(g)) value += value;
+    g.score += uint32_t(value);
+    if (small) {
+        if (value >= maximum) it.max_value = 1;
+        return;
+    }
+    g.points++;
+    g.points_stage++;
+    ecl_add_rank(value < maximum ? 3 : 10);
+    for (;;) {
+        point_extend_threshold(g);
+        if (g.points < g.next_point_extend) break;
+        item_extend(g);
+        g.point_extends++;
+    }
+}
+
+void item_time_orb(Game &g, Item *it)
+{
+    int value = 100;
+    if (g.points_stage < 2000) {
+        value = (g.points / 2) * 10;
+        if (value < 100) value = 100;
+    } else {
+        value = 10000;
+    }
+    (void)it;
+    g.score += uint32_t(value);
+    add_time_orbs(g, 1);
+    // Gauge shifts while collecting a time orb: human (unfocused) moves the
+    // gauge towards youkai and vice versa.
+    if (g.player.death_timer == 0) {
+        g.gauge += g.player.focus ? 111 : -111;
+        if (g.gauge > 10000) g.gauge = 10000;
+        if (g.gauge < -10000) g.gauge = -10000;
+    }
+}
+
+void item_collect(Game &g, Item &it)
+{
+    switch (it.kind) {
+        case 0: item_power(g, false); break;
+        case 1: item_point(g, it, false); break;
+        case 2: item_power(g, true); break;
+        case 3:
+            if (g.player.bombs < 8) g.player.bombs++;
+            ecl_add_rank(5);
+            break;
+        case 4:
+            if (g.player.power < 128) clear_enemy_bullets(g, false);
+            g.player.power = 128;
+            g.score += 1000;
+            break;
+        case 5: item_extend(g); break;
+        case 6: {
+            int value = g.player.death_timer > 0 ? 100
+                                                 : (g.player.graze / 40) * 10 + 300;
+            if (g.player.death_timer == 0 && value < 1) value = 10;
+            g.score += uint32_t(value);
+            break;
+        }
+        case 7: item_time_orb(g, &it); break;
+        case 8: item_point(g, it, true); break;
+        default: break;
+    }
+    g.sfx_seq[SFX_ITEM]++;
+}
+
+void gauge_tick_impl(Game &g)
+{
+    Player &p = g.player;
+    if (p.death_timer > 0) return;
+    // Shooting pushes the gauge towards youkai when unfocused and towards
+    // human when focused; idling slowly returns it to the centre.
+    if (p.shooting_timer >= 0) {
+        g.gauge += p.focus ? -1 : 1;
+    } else {
+        if (g.gauge > 9) g.gauge -= 2;
+        else if (g.gauge < -9) g.gauge += 2;
+        else g.gauge = 0;
+    }
+    if (g.gauge > 10000) g.gauge = 10000;
+    if (g.gauge < -10000) g.gauge = -10000;
+}
+
+void item_tick_impl(Game &g)
+{
+    Player &p = g.player;
+    const bool collect_line = p.y < 150.0f;
     for (int i = 0; i < kMaxItems; ++i) {
         Item &it = g.items[i];
         if (!it.alive) continue;
         it.t++;
-        const bool collect = g.player.y < 150.0f || g.player.death_timer > 0;
-        if (collect) {
-            const float dx = g.player.x - it.x;
-            const float dy = g.player.y - it.y;
-            const float dist = sqrtf(dx * dx + dy * dy) + 0.001f;
-            it.x += dx / dist * 7.0f;
-            it.y += dy / dist * 7.0f;
-        } else {
-            it.vy += 0.045f;
-            if (it.vy > 2.4f) it.vy = 2.4f;
-            it.x += it.vx;
-            it.y += it.vy;
-        }
-        const float dx = it.x - g.player.x;
-        const float dy = it.y - g.player.y;
-        if (length2(dx, dy) < 22.0f * 22.0f) {
-            it.alive = 0;
-            if (it.kind == 0) {
-                g.score += 1200;
-                g.sfx_seq[SFX_ITEM]++;
+        bool common_motion = true;
+        bool can_collect = true;
+        if (it.state == 3) {
+            it.vy += 0.05f;
+            if (it.vy > 0 || false) {
+                it.state = 1;
             } else {
-                g.player.power += it.kind == 2 ? 8 : 1;
-                g.sfx_seq[SFX_POWER]++;
-                if (g.player.power > 128) g.player.power = 128;
-                g.score += 200;
+                it.x += it.vx;
+                it.y += it.vy;
+                common_motion = false;
+                can_collect = false;
             }
+        } else if (it.state == 1 ||
+                   (collect_line && (p.power >= 128 || p.focus || collect_line))) {
+            if (p.death_timer == 0) {
+                const float dx = p.x - it.x, dy = p.y - it.y;
+                const float dist = sqrtf(dx * dx + dy * dy) + 0.001f;
+                it.vx = dx / dist * 7.2f;
+                it.vy = dy / dist * 7.2f;
+                it.state = 1;
+                it.x += it.vx;
+                it.y += it.vy;
+                common_motion = false;
+            } else {
+                it.vy = -0.7f;
+                it.state = 0;
+            }
+        }
+        if (common_motion) {
+            it.vx = 0;
+            if (it.state == 0) {
+                if (it.vy < -2.2f) it.vy = -2.2f;
+                it.y += it.vy;
+                if (it.vy < 3.0f) it.vy += 0.03f;
+                if (it.y > float(kScreenH) + 16.0f) {
+                    it.alive = 0;
+                    ecl_subtract_rank(3);
+                    continue;
+                }
+            }
+        }
+        const float dx = it.x - p.x, dy = it.y - p.y;
+        if (can_collect && it.state != 3 && length2(dx, dy) < 22.0f * 22.0f) {
+            it.alive = 0;
+            item_collect(g, it);
             continue;
         }
-        if (it.y > kScreenH + 20.0f) it.alive = 0;
     }
 }
 
@@ -1190,6 +1417,9 @@ void advance_stage(Game &g)
 }
 
 }  // namespace
+
+void item_tick(Game &g) { item_tick_impl(g); }
+void gauge_tick(Game &g) { gauge_tick_impl(g); }
 
 /* ------------------------------------------------------------------------- */
 /* Input                                                                     */
@@ -1363,7 +1593,8 @@ void game_update(const Input &input)
             update_bullets(g);
             if (g.mode == Mode::Playing) laser_update(g);
             update_shots(g);
-            update_items(g);
+            item_tick(g);
+            gauge_tick(g);
             update_particles(g);
             if (g.mode == Mode::Playing) advance_stage(g);
             if (g.flash_timer > 0) g.flash_timer--;
@@ -1494,6 +1725,12 @@ void draw_hud(Game &g)
         gfx_text(font, buffer, 8, kScreenH - 22, C_YELLOW);
         snprintf(buffer, sizeof(buffer), "GRAZE %d", g.player.graze);
         gfx_text(font, buffer, 150, kScreenH - 22, C_PURPLE);
+        snprintf(buffer, sizeof(buffer), "TIME %d/%d", g.time_orbs,
+                 g.last_spell_requirement);
+        gfx_text(font, buffer, 250, kScreenH - 22,
+                 g.time_orbs >= g.last_spell_requirement ? C_YELLOW : C_WHITE);
+        snprintf(buffer, sizeof(buffer), "PT %d", g.point_value);
+        gfx_text(font, buffer, 390, kScreenH - 22, C_GRAY);
         if (g.settings.show_fps) {
             snprintf(buffer, sizeof(buffer), "%d FPS", g.fps_display);
             gfx_text(font, buffer, kScreenW - 8 - 6 * 8, kScreenH - 22,
