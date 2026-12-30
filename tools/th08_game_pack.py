@@ -57,6 +57,8 @@ SFX = {
     "sfx_graze": "se_graze.wav",
     "sfx_spell": "se_timeout.wav",
     "sfx_power": "se_powerup.wav",
+    "sfx_select": "se_select00.wav",
+    "sfx_ok": "se_ok00.wav",
 }
 
 
@@ -646,10 +648,13 @@ def compile_message(data: bytes) -> tuple[bytes, set[str]]:
                 text = text.strip()
                 if op == 3:
                     line_index = 0
+                    color = 0
                     if len(args) >= 4:
+                        color = struct.unpack_from("<h", args, 0)[0]
                         line_index = struct.unpack_from("<h", args, 2)[0]
                     line_index = max(0, min(3, line_index))
-                    payload = bytes([line_index]) + text.encode("utf-8")[:250]
+                    color = max(0, min(3, color))
+                    payload = bytes([line_index, color]) + text.encode("utf-8")[:250]
                 else:
                     payload = text.encode("utf-8")[:250]
                 body += struct.pack("<HBB", time, op, len(payload)) + payload
@@ -663,7 +668,15 @@ def compile_message(data: bytes) -> tuple[bytes, set[str]]:
                 need = 20 if op == 15 else (8 if op == 17 else 4)
                 raw = (args + b"\0" * need)[:need]
                 body += struct.pack("<HBB", time, op, need) + raw
-            elif op in (0, 6, 9, 10, 11):
+            elif op in (13, 18):
+                # Skippable / TextboxVisible: single flag byte.
+                payload = bytes([(args[0] if size > 0 else 0) & 0xFF])
+                body += struct.pack("<HBB", time, op, 1) + payload
+            elif op == 14:
+                # FadeScreen: i32 frames, u32 colour, i32 priority.
+                raw = (args + b"\0" * 12)[:12]
+                body += struct.pack("<HBB", time, op, 12) + raw
+            elif op in (0, 6, 8, 9, 10, 11, 12, 22):
                 body += struct.pack("<HBB", time, op, 0)
             else:
                 # nop (keep timing slot so sequences stay aligned)

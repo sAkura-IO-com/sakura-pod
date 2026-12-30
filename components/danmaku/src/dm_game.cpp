@@ -2049,7 +2049,15 @@ void handle_input(Game &g, const Input &in)
 
     // Playing
     if (dlg_active(g)) {
-        if (in.pressed) dlg_advance(g);
+        if (in.pressed) {
+            if (g.dlg.selecting) {
+                // Touch picks the option row under the finger, then confirms.
+                const int row_h = int(g.assets.cjk_h) + 4;
+                const int top = 318 + 8;
+                dlg_select(g, in.y >= float(top + row_h) ? 1 : 0);
+            }
+            dlg_advance(g);
+        }
         return;
     }
     if (in.bomb_pressed) player_bomb(g);
@@ -2250,6 +2258,15 @@ bool dlg_active(const Game &g) { return g.dlg.active != 0; }
 
 void dlg_advance(Game &g) { g.dlg.advance = 1; }
 
+void dlg_select(Game &g, int index)
+{
+    DialogueState &d = g.dlg;
+    if (!d.selecting || index < 0 || index > 1) return;
+    if (d.selected == index) return;
+    d.selected = int8_t(index);
+    g.sfx_seq[SFX_SELECT]++;
+}
+
 static void dlg_copy_line(char *dst, size_t cap, const uint8_t *src, size_t len)
 {
     const size_t n = len < cap - 1 ? len : cap - 1;
@@ -2257,10 +2274,31 @@ static void dlg_copy_line(char *dst, size_t cap, const uint8_t *src, size_t len)
     dst[n] = '\0';
 }
 
+// Original erase_second(): writes a blank over line 1 when line 0 is rewritten.
+static void dlg_erase_second(DialogueState &d, int color)
+{
+    if (d.lines[1][0] != '\0') {
+        d.lines[1][0] = '\0';
+        d.line_color[1] = uint8_t(color & 3);
+    }
+}
+
 void dlg_read(Game &g, int entry)
 {
     DialogueState &d = g.dlg;
-    if (d.blob == nullptr || entry < 0 || uint32_t(entry) >= d.entry_count) {
+    if (d.blob == nullptr) {
+        d.active = 0;
+        d.message = -1;
+        return;
+    }
+    if (entry == 10 && g.stage_variant == 5) {
+        // Stage 5 ending: the original maps entry 10 through save records
+        // (FinalA / FinalB / choose again). Without save data it defaults to
+        // entry 1 (FinalA).
+        entry = 1;
+        g.dialogue_branch = 0;
+    }
+    if (entry < 0 || uint32_t(entry) >= d.entry_count) {
         d.active = 0;
         d.message = -1;
         return;
@@ -2285,8 +2323,17 @@ void dlg_read(Game &g, int entry)
     d.paused_frames = 0;
     d.advance = 0;
     d.next_line = 0;
+    d.color = 0;
+    d.reset_lines = 1;
+    d.skippable = 1;
+    d.textbox_visible = 1;
+    d.minimum_wait = 6;
+    d.selecting = 0;
+    d.selected = 0;
+    d.selection_wait = 0;
     d.active = 1;
     memset(d.lines, 0, sizeof(d.lines));
+    memset(d.line_color, 0, sizeof(d.line_color));
     // Original dialogue start clears bullets (and enemies) before talking.
     clear_enemy_bullets(g, true);
 }
@@ -2321,40 +2368,103 @@ void dlg_tick(Game &g)
             case 3: {
                 if (size > 0) {
                     const int idx = args[0] & 3;
-                    dlg_copy_line(d.lines[idx], sizeof(d.lines[idx]), args + 1,
-                                  size - 1);
+                    const int color = size >= 2 ? (args[1] & 3) : 0;
+                    if (idx == 0) dlg_erase_second(d, color);
+                    dlg_copy_line(d.lines[idx], sizeof(d.lines[idx]),
+                                  size >= 2 ? args + 2 : args + 1,
+                                  size >= 2 ? size - 2 : size - 1);
+                    d.line_color[idx] = uint8_t(color);
                     if (idx >= d.next_line) d.next_line = idx + 1;
+                    d.paused_frames = 0;
                 }
                 break;
             }
             case 16: {
-                if (d.next_line < 4) {
-                    dlg_copy_line(d.lines[d.next_line],
-                                  sizeof(d.lines[d.next_line]), args, size);
-                    d.next_line++;
+                if (d.reset_lines) {
+                    dlg_erase_second(d, d.color);
+                    d.next_line = 0;
                 }
+                d.reset_lines = 0;
+                if (d.next_line >= 4) {
+                    d.active = 0;
+                    d.message = -1;
+                    d.pc = d.end;
+                    return;
+                }
+                dlg_copy_line(d.lines[d.next_line],
+                              sizeof(d.lines[d.next_line]), args, size);
+                d.line_color[d.next_line] = uint8_t(d.color & 3);
+                d.next_line++;
+                d.paused_frames = 0;
                 break;
             }
             case 19:
                 dlg_copy_line(d.lines[0], sizeof(d.lines[0]), args, size);
+                d.line_color[0] = 0;
+                d.paused_frames = 0;
                 break;
             case 20:
                 dlg_copy_line(d.lines[1], sizeof(d.lines[1]), args, size);
+                d.line_color[1] = 0;
+                d.paused_frames = 0;
                 break;
-            case 4:
-            case 21: {
+            case 4: {  // Wait (advance / timeout, with the original min-wait gate)
                 int32_t max_wait = 0;
                 if (size >= 4) memcpy(&max_wait, args, 4);
                 if (max_wait < 0) max_wait = 0;
-                if (d.advance != 0 || d.paused_frames >= max_wait) {
-                    d.advance = 0;
-                    d.paused_frames = 0;
+                if (d.advance == 0 || d.paused_frames < d.minimum_wait) {
+                    if (d.paused_frames >= max_wait) {
+                        d.reset_lines = 1;
+                        d.minimum_wait = 30;
+                    } else {
+                        d.paused_frames++;
+                        hold = true;
+                    }
                 } else {
-                    d.paused_frames++;
-                    hold = true;
+                    d.advance = 0;
+                    d.reset_lines = 1;
+                    d.minimum_wait = 8;
                 }
                 break;
             }
+            case 21: {  // Selection: pick one of the two option lines
+                int32_t max_wait = 0;
+                if (size >= 4) memcpy(&max_wait, args, 4);
+                if (max_wait < 0) max_wait = 0;
+                d.selection_wait = max_wait;
+                if (!d.selecting) {
+                    d.selecting = 1;
+                    d.paused_frames = 0;
+                }
+                if (d.advance == 0 || d.paused_frames < 60) {
+                    if (d.paused_frames >= max_wait) {
+                        d.reset_lines = 1;
+                        d.minimum_wait = 30;
+                    } else {
+                        d.paused_frames++;
+                        hold = true;
+                    }
+                } else {
+                    d.advance = 0;
+                    d.selecting = 0;
+                    d.reset_lines = 1;
+                    d.minimum_wait = 8;
+                    g.sfx_seq[SFX_OK]++;
+                }
+                break;
+            }
+            case 22: {  // ReadSelected: continue in entry selected+1
+                g.dialogue_branch = uint8_t(d.selected & 1);
+                const int target = int(d.selected) + 1;
+                dlg_read(g, target);
+                return;
+            }
+            case 13:  // Skippable
+                if (size >= 1) d.skippable = args[0] != 0;
+                break;
+            case 18:  // TextboxVisible
+                if (size >= 1) d.textbox_visible = args[0] != 0;
+                break;
             case 7: {
                 // Music slot switch (0 field, 1 boss, 2 last spell) from the
                 // original message programme.
@@ -2452,6 +2562,21 @@ void dlg_tick(Game &g)
     }
 }
 
+// Original speaker palette (Dialogue::read colours[] = 0xe8f0ff, 0xf0e8ff,
+// 0xffe8f0, 0xffe8f0 in RGB). Selection highlights the chosen line in white
+// and dims the other with 0xe0606060.
+static uint16_t dlg_line_color(const DialogueState &d, int line)
+{
+    static const uint16_t kColors[4] = {
+        COL(0xe8, 0xf0, 0xff), COL(0xf0, 0xe8, 0xff),
+        COL(0xff, 0xe8, 0xf0), COL(0xff, 0xe8, 0xf0),
+    };
+    if (d.selecting) {
+        return d.selected == line ? C_WHITE : COL(0x60, 0x60, 0x60);
+    }
+    return kColors[d.line_color[line] & 3];
+}
+
 void draw_dialogue(Game &g)
 {
     const DialogueState &d = g.dlg;
@@ -2475,15 +2600,18 @@ void draw_dialogue(Game &g)
         anm_draw(copy, cx, cy);
     }
     const int x0 = 14, x1 = kScreenW - 14, y0 = 318, y1 = 426;
-    gfx_fill_blend(x0, y0, x1 - x0, y1 - y0, C_BLACK, 185);
-    gfx_fill(x0, y0, x1 - x0, 2, C_CYAN);
-    gfx_fill(x0, y1 - 2, x1 - x0, 2, C_CYAN);
+    if (d.textbox_visible) {
+        gfx_fill_blend(x0, y0, x1 - x0, y1 - y0, C_BLACK, 185);
+        gfx_fill(x0, y0, x1 - x0, 2, C_CYAN);
+        gfx_fill(x0, y1 - 2, x1 - x0, 2, C_CYAN);
+    }
     const int max_x = x1 - 8;
     int y = y0 + 8;
     const int line_h = int(a.cjk_h) + 4;
     for (int i = 0; i < 4; ++i) {
         const char *p = d.lines[i];
         if (p[0] == '\0') continue;
+        const uint16_t color = dlg_line_color(d, i);
         int x = x0 + 10;
         while (*p != '\0') {
             const char *before = p;
@@ -2496,7 +2624,7 @@ void draw_dialogue(Game &g)
             if (y + a.cjk_h > y1 - 12) break;
             if (cp < 128) {
                 char one[2] = {char(cp), '\0'};
-                gfx_text(a.font, one, x, y, i == 0 ? C_WHITE : COL(232, 240, 255));
+                gfx_text(a.font, one, x, y, color);
             } else {
                 const uint8_t *glyph = cjk_glyph(a, cp);
                 if (glyph != nullptr) {
@@ -2504,8 +2632,7 @@ void draw_dialogue(Game &g)
                         for (int gx = 0; gx < a.cjk_w; ++gx) {
                             const int bit = gy * a.cjk_w + gx;
                             if (glyph[bit >> 3] & (0x80 >> (bit & 7))) {
-                                gfx_px(x + gx, y + gy,
-                                       i == 0 ? C_WHITE : COL(232, 240, 255));
+                                gfx_px(x + gx, y + gy, color);
                             }
                         }
                     }
@@ -3026,7 +3153,7 @@ const char *game_debug_summary(char *buffer, size_t size)
     snprintf(buffer, size,
              "mode=%d frame=%d bullets=%d enemies=%d items=%d score=%u "
              "lives=%d bombs=%d power=%d graze=%d boss=%d phase=%d pframe=%d "
-             "bhp=%d bphase=%d bt=%d cap=%d/%d spell=%s",
+             "bhp=%d bphase=%d bt=%d cap=%d/%d spell=%s dlg=%d.%d.%d.%d",
              int(g.mode), g.frame, g.bullet_count, [] {
                  int n = 0;
                  for (int i = 0; i < kMaxEnemies; ++i) n += s_game->enemies[i].alive;
@@ -3041,7 +3168,8 @@ const char *game_debug_summary(char *buffer, size_t size)
              boss != nullptr ? int(boss->phase) : -1,
              boss != nullptr ? boss->phase_timer : 0,
              g.captured_spells, g.spell_attempts[0] + g.captured_spells * 0,
-             g.spell_name != nullptr ? g.spell_name : "-");
+             g.spell_name != nullptr ? g.spell_name : "-", g.dlg.active,
+             g.dlg.message, g.dlg.selecting, g.dlg.selected);
     if (g.stage_variant >= 1) {
         const size_t used = strlen(buffer);
         if (used + 3 < size) {

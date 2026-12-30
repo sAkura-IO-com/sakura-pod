@@ -186,6 +186,18 @@ struct DialogueState {
     int advance = 0;
     int next_line = 0;
     char lines[4][160] = {};
+    // Text colours: 0..3 match the original speaker palette (see draw_dialogue);
+    // each line stores the colour slot it was written with.
+    uint8_t line_color[4] = {0, 0, 0, 0};
+    int8_t color = 0;          // current speaker colour slot (set by Configure*)
+    int8_t reset_lines = 1;    // next SpeakerText starts a fresh line block
+    int8_t skippable = 1;
+    int8_t textbox_visible = 1;
+    int minimum_wait = 6;
+    // Selection opcode state (two option lines; left/right or tap).
+    int8_t selecting = 0;
+    int8_t selected = 0;
+    int selection_wait = 0;
     // Dialogue portraits (4 slots): ANM VMs driven by message ops 1/2/5/15/17.
     AnmVm portraits[4];
     const AnmFile *faces[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -210,6 +222,8 @@ enum SfxId : int {
     SFX_GRAZE,
     SFX_SPELL,
     SFX_POWER,
+    SFX_SELECT,
+    SFX_OK,
     SFX_COUNT,
 };
 
@@ -289,6 +303,7 @@ struct Game {
     int stage_variant = 0;   // 0 = authored stage, 1 = original ECL stage
     int8_t music_slot = 0;   // 0 = stage field, 1 = boss, 2 = last spell (dlg Music op)
     int stage_intro = 0;     // frames left on the stage title card
+    uint8_t dialogue_branch = 0;  // dialogue selection branch (FinalA=0/FinalB=1)
     int autoplay_t = 0;
 
     float touch_x = 0, touch_y = 0;

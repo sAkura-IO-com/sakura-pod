@@ -16,7 +16,7 @@ namespace dm_audio {
 namespace {
 
 constexpr const char *TAG = "dm_audio";
-constexpr int kSfxCount = 9;
+constexpr int kSfxCount = 11;
 constexpr int kBlock = 512;
 constexpr int kChannels = 2;
 constexpr int kBgmBuffer = 16 * 1024;
@@ -320,7 +320,8 @@ bool start(const uint8_t *pack, size_t pack_size)
         {"sfx_enemy_death", 2}, {"sfx_item", 3},
         {"sfx_pdeath", 4},     {"sfx_bomb", 5},
         {"sfx_graze", 6},       {"sfx_spell", 7},
-        {"sfx_power", 8},
+        {"sfx_power", 8},       {"sfx_select", 9},
+        {"sfx_ok", 10},
     };
     for (const auto &blob : kBlobs) {
         PackBlob view{};

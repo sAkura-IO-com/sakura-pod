@@ -55,6 +55,7 @@ bool dlg_active(const Game &g);
 void dlg_read(Game &g, int entry);
 void dlg_tick(Game &g);
 void dlg_advance(Game &g);
+void dlg_select(Game &g, int index);
 void dlg_load_blob(Game &g, const uint8_t *blob);
 
 /* Items / time / gauge ---------------------------------------------------- */

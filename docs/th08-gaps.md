@@ -126,3 +126,13 @@ Stage1/2 能运行，但 Stage3–8 需要补激光、异步脚本、中断、�
 - 菜单：标题 + 关卡选择 + 设置 + 暂停/结算（简易）；角色选择、难度选择、
   Practice/Spell Practice/Replay/Music Room/Options/Result/Ending 未做。
 - 音频：仍为 9 音效 + 3 首 BGM；Boss 曲切换/其余音效/Music Room 未做。
+
+## 2026-12-31 第七轮更新（对话收尾）
+
+- 对话：op3 文本颜色与 4 色多说话人着色（ConfigureAll/Portrait 更新色槽）、
+  Selection/ReadSelected 选择肢（FinalA/FinalB，高亮/压灰 + 触屏点选）、
+  Skippable/TextboxVisible 已接入；Stage 5 结尾 entry 10 默认映射 entry 1（FinalA）；
+  对话音效新增 se_select00（选项移动）与 se_ok00（确认）。原版 TH08 没有配音，
+  对话发声只有这两条选择音效。
+- 仍未做：Intro(8) 的 intro 立绘、StageResults(9) 结算演出、FadeMusic(12)/FadeScreen(14)
+  的淡入淡出、ResumeEcl(6) 的"对话未完即放行时间轴"语义（目前只保留记录）。

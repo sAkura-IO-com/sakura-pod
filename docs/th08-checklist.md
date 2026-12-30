@@ -15,7 +15,7 @@
 | 符卡练习 `ecldata*sp` | [~] | 已打包进 pack，运行时可按 variant 11..18 加载；菜单入口未做 |
 | Extra / Last Word `ecldata_*` | [~] | 已打包（variant 21..26），Last Word 流程/解锁未做 |
 | 关卡文本 `stgNtxt.anm` 标题卡 | [x] sim | 9 张卡（1–8/4A/4B）打入 full 包；开场黑屏 560 帧播放原版 4 条脚本（Stage N / 关卡名 / 诗句 / BGM 行），点击跳过 |
-| 对话 `msg*.dat` + `face_*.anm` 立绘 | [~] sim | 33 份 msg 编译为 DLG1 UTF-8 程序，时间轴 op6/7 接入，对话框+换行+自动/点击推进；4 槽立绘 `face_*.anm`（19 个文件，126×254 / 254×254 表情差分）经对话指令 1/2/5/15/17 驱动、ANM 脚本滑入/淡入/压暗/退场，按 shot 与关卡选脸；语音/选择肢/文本颜色未做 |
+| 对话 `msg*.dat` + `face_*.anm` 立绘 | [~] sim | 33 份 msg 编译为 DLG1 UTF-8 程序，时间轴 op6/7 接入，对话框+换行+自动/点击推进；4 槽立绘 `face_*.anm`（19 个文件，126×254 / 254×254 表情差分）经对话指令 1/2/5/15/17 驱动、ANM 脚本滑入/淡入/压暗/退场，按 shot 与关卡选脸；op3 文本颜色（4 色说话人调色板，Configure 更新说话人色槽）+ Selection/ReadSelected 选择肢（两行高亮/压灰、触屏点选、FinalA/FinalB 分支）+ Skippable/TextboxVisible 已接，选择移动/确认音效 se_select00/se_ok00 已播；原版无配音资源 |
 | 结局/Staff `.end` + JPG | [ ] | 未做 |
 | 背景：各面静态底图 | [~] | 只打包 bg/bg2（Stage1/2）；Stage3–8 借用 Stage1 底图（bg ANM 全是 `.std` 用噪声贴图，静态替换无意义） |
 | 背景：`.std` 动态脚本 | [ ] | 未实现 |

@@ -482,7 +482,7 @@ extern "C" bool danmaku_session_run(void)
                 frames_since = 0;
                 fps_window = after;
                 dm::game().fps_display = fps;
-                char summary[512];
+                char summary[1024];
                 dm::game_debug_summary(summary, sizeof(summary));
                 ESP_LOGI(TAG,
                          "fps=%d render=%lldus wait=%lldus steps=%u %s",
