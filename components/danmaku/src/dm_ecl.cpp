@@ -2092,6 +2092,61 @@ void native_run(Game &g, EState &st, Ctx &ctx, int id, const uint32_t *args)
             }
             break;
         }
+        case 16: {
+            // Bullets hit familiars: mark the familiar's counters[2] = 60 and
+            // copy the owner's integers[7].  Flags mask comes from the callback
+            // raw(1) argument (usually 0x100000).
+            const uint32_t mask = args[0] != 0 ? args[0] : 0x100000u;
+            const int self = int(&st - &s_rt->ents[0]);
+            for (int bi = 0; bi < kMaxBullets; ++bi) {
+                const Bullet &b = g.bullets[bi];
+                if (!b.alive || !(b.ex_bflags & mask)) continue;
+                const float ex = (b.x - kOffX) / kScale;
+                const float ey = b.y / kScale;
+                for (int ei = 0; ei < kMaxEcl; ++ei) {
+                    EState &other = s_rt->ents[ei];
+                    if (!other.used || other.parent != int16_t(self)) continue;
+                    const float dx = ex - other.x, dy = ey - other.y;
+                    if (dx * dx + dy * dy < 4096.0f) {
+                        other.ctx.vc[2] = 60;
+                        other.ctx.vi[7] = ctx.vi[7];
+                    }
+                }
+            }
+            break;
+        }
+        case 27: {
+            // Turn flagged bullets into enemies (sub from counters[2], life 800,
+            // item -2, score 10).
+            const uint32_t mask = args[0] != 0 ? args[0] : 0x100000u;
+            const int sub = int(ctx.vc[2]);
+            for (int bi = 0; bi < kMaxBullets; ++bi) {
+                Bullet &b = g.bullets[bi];
+                if (!b.alive || !(b.ex_bflags & mask)) continue;
+                b.ex_bflags &= ~mask;
+                const float ex = (b.x - kOffX) / kScale;
+                const float ey = b.y / kScale;
+                EState *ns = alloc_state();
+                if (ns != nullptr && sub >= 0 && sub < s_rt->stage.sub_count) {
+                    ctx.vf[0] = atan2f(s_rt->player_y - ey, s_rt->player_x - ex);
+                    spawn_ecl_enemy(g, *ns, sub, ex, ey, 800, -2, 10);
+                }
+            }
+            break;
+        }
+        case 28:
+        case 29: {
+            // Slowdown zoom: divide or restore global rate; restore cancels all
+            // current slowdowns.
+            const int32_t divisor = int32_t(args[0]);
+            if (id == 28) {
+                s_rt->enemy_rate = divisor != 0 ? 1.0f / float(divisor) : 1.0f;
+            } else {
+                s_rt->enemy_rate = 1.0f;
+            }
+            g.flash_timer = 4;
+            break;
+        }
         case 18: {
             const int32_t divisor = int32_t(args[0]);
             s_rt->enemy_rate = divisor != 0 ? 1.0f / float(divisor) : 1.0f;

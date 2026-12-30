@@ -1139,6 +1139,17 @@ void bullet_extras_activate(Game &g, Bullet &b)
         const BulletExtraDef &d = b.ex_defs[b.ex_cur];
         if (d.flags == 0) return;
         if (d.mode == 0 && b.ex_flags != 0) return;
+        if (d.flags == 0x2000) {
+            // Despawn protection: keep the bullet alive off-screen for N frames.
+            b.despawn_protect = uint16_t(d.ia < 0 ? 0 : d.ia);
+            b.ex_cur++;
+            continue;
+        }
+        if (d.flags == 0x80000 || d.flags == 0x4000 || d.flags == 0x1000000) {
+            // Sound-only / template / re-emit extras: not modelled visually.
+            b.ex_cur++;
+            continue;
+        }
         if ((b.ex_bflags & d.flags) == 0) {
             b.ex_cur++;
             continue;
@@ -1299,8 +1310,10 @@ void update_bullets(Game &g)
             g.bullets[i] = g.bullets[--g.bullet_count];
             continue;
         }
-        if ((b.x < -40.0f || b.x > kScreenW + 40.0f || b.y < -60.0f ||
-             b.y > kScreenH + 40.0f) && !bullet_has_bounce(b)) {
+        if (b.despawn_protect > 0) {
+            b.despawn_protect--;
+        } else if ((b.x < -40.0f || b.x > kScreenW + 40.0f || b.y < -60.0f ||
+                    b.y > kScreenH + 40.0f) && !bullet_has_bounce(b)) {
             g.bullets[i] = g.bullets[--g.bullet_count];
             continue;
         }

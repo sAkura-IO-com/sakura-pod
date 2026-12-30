@@ -51,6 +51,7 @@ struct Bullet {
     uint32_t ex_bflags = 0;   // bullet flags word (op arg7 / op113)
     uint8_t ex_count = 0;
     uint8_t ex_cur = 0;
+    uint16_t despawn_protect = 0;
     uint16_t ex_timer = 0;
     uint16_t ex_timer2 = 0;
     int32_t ex_counter = 0;
