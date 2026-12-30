@@ -213,6 +213,12 @@ struct Game {
     int settings_from = 0;   // 0 = title, 1 = pause
     const char *boss_name = nullptr;
     int spell_index = 0;
+    int spell_number = -1;
+    int spell_portrait = 0;
+    uint32_t spell_bonus = 0;
+    const uint8_t *spell_name_sjis = nullptr;
+    int32_t spell_segment_start[8] = {};
+    int32_t spell_segment_end[8] = {};
 };
 
 bool game_init(const uint8_t *pack, size_t pack_size);

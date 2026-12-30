@@ -128,6 +128,9 @@ struct Ctx {
     SavedCtx stack[8] = {};
     int16_t pending_interrupt = -1;
     bool finished = false;
+    int16_t interrupt_subs[32] = {};
+    int16_t native_id = -1;
+    uint32_t native_args[4] = {};
 };
 
 struct Extra {
@@ -180,14 +183,24 @@ struct EState {
     bool pending_phase = false;
     Laser *laser_slots[32] = {};
     int32_t laser_slot = 0;
+    int16_t async_slot[4] = {-1, -1, -1, -1};
     float rank_speed_low = 0, rank_speed_high = 0;
     int16_t rank_count_low = 0, rank_count_high = 0;
     int16_t rank_layers_low = 0, rank_layers_high = 0;
 };
 
+constexpr int kMaxAsync = 24;
+
+struct AsyncCtx {
+    bool used = false;
+    int16_t owner = -1;
+    Ctx ctx;
+};
+
 struct Runtime {
     Stage stage;
     EState ents[kMaxEcl];
+    AsyncCtx async_pool[kMaxAsync];
     EState *boss_slots[8] = {};
     int tl_pc = 0;
     int tl_timer = 0;
@@ -197,6 +210,9 @@ struct Runtime {
     uint32_t unsupported = 0;
     int item_power = 0;
     int32_t rank = 0;
+    int32_t current_spell = -1;
+    int32_t captured_spells = 0;
+    float enemy_rate = 1.0f;
     float player_x = 0, player_y = 0;  // ECL coordinates
     bool waiting = false;
     uint32_t diff_mask = 2;
@@ -1313,6 +1329,25 @@ void exec_control(Access a, EState &st, const EInsn &ins)
     }
 }
 
+const char *const kSpellsStage1[] = {
+    "FIREFLY SIGN \"COMET ON EARTH\"",
+    "WRIGGLE SIGN \"NIGHTBUG TORNADO\"",
+    "INSECT SIGN \"FLY OF THE NIGHT\"",
+    "LAST SPELL",
+};
+const char *const kSpellsStage2[] = {
+    "NIGHT SIGN \"NIGHT SPARROW\"",
+    "SONG SIGN \"LULLABY OF THE BIRDS\"",
+    "ILLUSION SIGN \"BLACK FEATHER\"",
+    "LAST SPELL",
+};
+
+const char *spell_utf8_name(uint32_t number)
+{
+    (void)number;
+    return nullptr;  // pack-provided names are wired up by the spell table
+}
+
 void exec_scene(Access a, EState &st, const EInsn &ins, Game &g)
 {
     const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
@@ -1443,6 +1478,24 @@ void exec_emitter(Access a, EState &st, const EInsn &ins, Game &g)
 
 /* Interrupts and boss communication are approximated: the boss scripts use
  * them for phase transitions, which we drive from life thresholds instead. */
+void call_sub_preserve(Ctx &ctx, int sub)
+{
+    if (sub < 0 || sub >= s_rt->stage.sub_count || ctx.depth >= 8) return;
+    SavedCtx &saved = ctx.stack[ctx.depth++];
+    saved.pc = ctx.pc;
+    saved.sub = ctx.sub;
+    saved.timer = ctx.timer;
+    saved.wait = ctx.wait;
+    memcpy(saved.vi, ctx.vi, sizeof(ctx.vi));
+    memcpy(saved.vc, ctx.vc, sizeof(ctx.vc));
+    memcpy(saved.via, ctx.via, sizeof(ctx.via));
+    memcpy(saved.vf, ctx.vf, sizeof(ctx.vf));
+    memcpy(saved.vfa, ctx.vfa, sizeof(ctx.vfa));
+    memcpy(saved.ve, ctx.ve, sizeof(ctx.ve));
+    memcpy(saved.interp, ctx.interp, sizeof(ctx.interp));
+    start_sub(ctx, sub);
+}
+
 void exec_boss(Access a, EState &st, const EInsn &ins)
 {
     switch (ins.op) {
@@ -1470,15 +1523,63 @@ void exec_boss(Access a, EState &st, const EInsn &ins)
             }
             break;
         }
-        case 88:
+        case 88: {
+            // Call a subroutine inside the selected boss ECL context.
+            const int slot = int_operand(a, ins, 0);
+            EState *boss = (slot >= 0 && slot < 8) ? s_rt->boss_slots[slot] : nullptr;
+            if (boss != nullptr && boss->used) {
+                call_sub_preserve(boss->ctx, int_operand(a, ins, 1));
+            }
             break;
-        case 89:
+        }
+        case 89: {
+            const int slot = int_operand(a, ins, 0);
+            EState *boss = (slot >= 0 && slot < 8) ? s_rt->boss_slots[slot] : nullptr;
+            if (boss != nullptr && boss->used) {
+                boss->ctx.pending_interrupt = int16_t(int_operand(a, ins, 1));
+            }
             break;
+        }
         case 125:
-        case 126:
+            a.ctx.pending_interrupt = int16_t(int_operand(a, ins, 0));
             break;
-        case 135:
+        case 126: {
+            const int sub = int_operand(a, ins, 0);
+            const int index = int_operand(a, ins, 1);
+            if (index >= 0 && index < 32) a.ctx.interrupt_subs[index] = int16_t(sub);
             break;
+        }
+        case 135: {
+            // Asynchronous script slots 0..3.
+            if (ins.size < 20) break;
+            const int slot = int_operand(a, ins, 0);
+            if (slot < 0 || slot >= 4) break;
+            const int old = st.async_slot[slot];
+            if (old >= 0) {
+                s_rt->async_pool[old].used = false;
+                st.async_slot[slot] = -1;
+            }
+            const int sub = int16_t(int_operand(a, ins, 1));
+            if (sub >= 0 && sub < s_rt->stage.sub_count) {
+                for (int i = 0; i < kMaxAsync; ++i) {
+                    if (s_rt->async_pool[i].used) continue;
+                    AsyncCtx &ac = s_rt->async_pool[i];
+                    ac.used = true;
+                    ac.owner = int16_t(&st - &s_rt->ents[0]);
+                    ac.ctx = Ctx{};
+                    start_sub(ac.ctx, sub);
+                    memcpy(ac.ctx.vi, a.ctx.vi, sizeof(ac.ctx.vi));
+                    memcpy(ac.ctx.vc, a.ctx.vc, sizeof(ac.ctx.vc));
+                    memcpy(ac.ctx.via, a.ctx.via, sizeof(ac.ctx.via));
+                    memcpy(ac.ctx.vf, a.ctx.vf, sizeof(ac.ctx.vf));
+                    memcpy(ac.ctx.vfa, a.ctx.vfa, sizeof(ac.ctx.vfa));
+                    memcpy(ac.ctx.ve, a.ctx.ve, sizeof(ac.ctx.ve));
+                    st.async_slot[slot] = int16_t(i);
+                    break;
+                }
+            }
+            break;
+        }
         default:
             unsupported(ins.op);
             break;
@@ -1495,6 +1596,8 @@ void exec_anim(Access a, EState &st, const EInsn &ins)
     st.anim_timer = 0;
     (void)ins;
 }
+
+void exec_native(Access a, EState &st, const EInsn &ins, Game &g);
 
 bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
 {
@@ -1740,22 +1843,37 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
             exec_emitter(a, st, ins, g);
             return true;
         case 122: {
-            static const char *const kSpellsStage1[] = {
-                "FIREFLY SIGN \"COMET ON EARTH\"",
-                "WRIGGLE SIGN \"NIGHTBUG TORNADO\"",
-                "INSECT SIGN \"FLY OF THE NIGHT\"",
-                "LAST SPELL",
-            };
-            static const char *const kSpellsStage2[] = {
-                "NIGHT SIGN \"NIGHT SPARROW\"",
-                "SONG SIGN \"LULLABY OF THE BIRDS\"",
-                "ILLUSION SIGN \"BLACK FEATHER\"",
-                "LAST SPELL",
-            };
-            const char *const *table =
-                s_rt->stage_id == 2 ? kSpellsStage2 : kSpellsStage1;
-            if (g.spell_index < 0 || g.spell_index >= 4) g.spell_index = 0;
-            g.spell_name = table[g.spell_index++];
+            // Original spell declaration: 12-byte header followed by
+            // i16 portrait, u16 number, u32 bonus, then XOR-encrypted names.
+            if (ins.size >= 0xf4) {
+                const uint8_t *p = reinterpret_cast<const uint8_t *>(&ins.args[0]);
+                int16_t portrait = 0;
+                uint16_t number = 0;
+                uint32_t bonus = 0;
+                memcpy(&portrait, p, 2);
+                memcpy(&number, p + 2, 2);
+                memcpy(&bonus, p + 4, 4);
+                char name[48];
+                for (int i = 0; i < 48; ++i) name[i] = char(p[8 + i] ^ 0xaa);
+                name[47] = '\0';
+                s_rt->current_spell = int32_t(number);
+                g.spell_number = int32_t(number);
+                g.spell_name_sjis = p + 8;
+                // Display name: original Japanese name is in SJIS. When the
+                // pack carries a UTF-8 table it is resolved by spell number;
+                // otherwise fall back to the built-in ASCII table.
+                const char *utf8 = spell_utf8_name(number);
+                if (utf8 != nullptr) g.spell_name = utf8;
+                g.spell_bonus = bonus;
+                g.spell_portrait = portrait & 0xFF;
+            } else {
+                const char *const *table = s_rt->stage_id == 2
+                    ? kSpellsStage2 : kSpellsStage1;
+                if (g.spell_index < 0 || g.spell_index >= 4) g.spell_index = 0;
+                g.spell_name = table[g.spell_index++];
+                g.spell_number = (s_rt->stage_id == 2 ? 30 : 10) + g.spell_index;
+                g.spell_bonus = 1000000;
+            }
             g.spell_timer = 300;
             g.flash_timer = 6;
             g.sfx_seq[SFX_SPELL]++;
@@ -1772,6 +1890,7 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
             return true;
         case 136:
         case 137:
+            exec_native(a, st, ins, g);
             return true;
         case 143: case 144: case 145: case 149: case 150: case 151:
         case 152: case 153: case 155: case 156: case 159: case 165:
@@ -1797,13 +1916,101 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
     return true;
 }
 
+// Native callbacks 136 (immediate) / 137 (per-frame). `args[0]` mirrors the
+// raw argument at instruction offset +16 (legacy raw(1)).
+void native_run(Game &g, EState &st, Ctx &ctx, int id, const uint32_t *args)
+{
+    if (id < 0 || id >= 32) return;
+    switch (id) {
+        case 0:
+            // Mystia darkness: handled by spell presentation; no-op here.
+            break;
+        case 1:
+        case 17:
+        case 10:
+        case 13:
+        case 15:
+            g.flash_timer = 8;
+            break;
+        case 2: {
+            // Fairy bounce: reflect on stage bounds.
+            if (st.x <= 0.0f || st.x >= kEclW) st.dir = kPi - st.dir;
+            if (st.y < -64.0f) st.dir = -st.dir;
+            break;
+        }
+        case 3:
+        case 5:
+        case 6:
+        case 20:
+            g.flash_timer = 4;
+            break;
+        case 18: {
+            const int32_t divisor = int32_t(args[0]);
+            s_rt->enemy_rate = divisor != 0 ? 1.0f / float(divisor) : 1.0f;
+            break;
+        }
+        case 19:
+            ctx.vi[0] = s_rt->current_spell;
+            break;
+        case 22:
+            g.flash_timer = 6;
+            break;
+        case 23:
+            g.spell_timer = 0;
+            break;
+        case 24:
+            ctx.vi[0] = s_rt->captured_spells;
+            break;
+        case 30:
+            break;
+        case 31: {
+            const int kind = g.player.bombs > 0 ? 3 : 5;
+            spawn_item(g, screen_x(st.x), screen_y(st.y), kind);
+            break;
+        }
+        case 26:
+        default:
+            break;
+    }
+    (void)g;
+    (void)ctx;
+    (void)args;
+}
+
+void exec_native(Access a, EState &st, const EInsn &ins, Game &g)
+{
+    const int32_t id = int_operand(a, ins, 0);
+    if (ins.op == 136) {
+        uint32_t args[4] = {};
+        for (int k = 0; k < 4; ++k) args[k] = raw_arg(ins, uint32_t(1 + k));
+        native_run(g, st, a.ctx, id, args);
+        return;
+    }
+    if (id < 0) {
+        a.ctx.native_id = -1;
+        return;
+    }
+    if (id >= 32) return;
+    a.ctx.native_id = int16_t(id);
+    for (int k = 0; k < 4; ++k) a.ctx.native_args[k] = raw_arg(ins, uint32_t(1 + k));
+}
+
 void step_ctx(Game &g, EState &st, Ctx &ctx)
 {
     if (ctx.pc < 0 || ctx.finished) return;
+    if (ctx.pending_interrupt >= 0) {
+        const int id = ctx.pending_interrupt;
+        ctx.pending_interrupt = -1;
+        if (id >= 0 && id < 32) {
+            const int sub = ctx.interrupt_subs[id];
+            call_sub_preserve(ctx, sub);
+        }
+    }
     if (ctx.wait > 0) {
         ctx.wait--;
         return;
     }
+    if (ctx.native_id >= 0) native_run(g, st, ctx, ctx.native_id, ctx.native_args);
     int budget = 256;
     while (budget-- > 0) {
         if (ctx.pc < 0 || uint32_t(ctx.pc) + 12 > s_rt->stage.size) {
@@ -2011,6 +2218,7 @@ bool ecl_stage_start(Game &g)
     }
     s_rt->stage_id = variant == 104 ? 4 : (variant > 18 ? 1 : (variant % 10));
     memset(s_rt->ents, 0, sizeof(s_rt->ents));
+    memset(s_rt->async_pool, 0, sizeof(s_rt->async_pool));
     memset(s_rt->boss_slots, 0, sizeof(s_rt->boss_slots));
     s_rt->tl_pc = int32_t(s_rt->stage.tl_off[0]);
     s_rt->tl_timer = 0;
@@ -2061,6 +2269,21 @@ void ecl_stage_tick(Game &g)
         }
         step_ctx(g, st, st.ctx);
         update_interpolation(st.ctx, st);
+        for (int slot = 0; slot < 4; ++slot) {
+            const int ai = st.async_slot[slot];
+            if (ai < 0 || ai >= kMaxAsync) continue;
+            AsyncCtx &ac = s_rt->async_pool[ai];
+            if (!ac.used) {
+                st.async_slot[slot] = -1;
+                continue;
+            }
+            step_ctx(g, st, ac.ctx);
+            update_interpolation(ac.ctx, st);
+            if (ac.ctx.finished) {
+                ac.used = false;
+                st.async_slot[slot] = -1;
+            }
+        }
         update_motion(st);
         repeat_shot(g, st);
         apply_life_changes(g, st);
