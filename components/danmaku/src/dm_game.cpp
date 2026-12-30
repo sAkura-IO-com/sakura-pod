@@ -1820,13 +1820,17 @@ void handle_input(Game &g, const Input &in)
     }
     if (g.mode == Mode::Paused) {
         if (in.pressed) {
-            if (in.y >= 240.0f && in.y < 300.0f) {
+            if (in.y >= 200.0f && in.y < 246.0f) {
                 g.mode = Mode::Playing;
-            } else if (in.y >= 306.0f && in.y < 366.0f) {
+            } else if (in.y >= 250.0f && in.y < 296.0f) {
+                game_start_stage(g.stage_variant);
+            } else if (in.y >= 300.0f && in.y < 346.0f) {
+                game_reset_to_title();
+            } else if (in.y >= 350.0f && in.y < 396.0f) {
                 g.settings_from = 1;
                 g.mode = Mode::Settings;
-            } else if (in.y >= 372.0f && in.y < 432.0f) {
-                g.exit_requested = true;
+            } else if (in.y >= 400.0f) {
+                game_reset_to_title();
             }
         }
         return;
@@ -1897,7 +1901,10 @@ void game_update(const Input &input)
             item_tick(g);
             gauge_tick(g);
             update_particles(g);
-            if (dlg_active(g)) dlg_tick(g);
+            if (dlg_active(g)) {
+                if (g.autoplay) dlg_advance(g);
+                dlg_tick(g);
+            }
             if (g.mode == Mode::Playing) advance_stage(g);
             if (g.flash_timer > 0) g.flash_timer--;
             if (g.banner_timer > 0) g.banner_timer--;
@@ -2604,19 +2611,34 @@ void game_render(uint16_t *framebuffer)
 
     if (g.mode == Mode::Paused) {
         draw_overlay_text(g, "PAUSED", nullptr);
-        draw_button(130, 240, 200, 56, "RESUME", C_WHITE, 2);
-        draw_button(130, 306, 200, 56, "SETTINGS", C_GRAY, 2);
-        draw_button(130, 372, 200, 56, "QUIT", C_RED, 2);
+        draw_button(130, 200, 200, 44, "RESUME", C_WHITE, 2);
+        draw_button(130, 250, 200, 44, "RETRY", C_CYAN, 2);
+        draw_button(130, 300, 200, 44, "TITLE", C_GRAY, 2);
+        draw_button(130, 350, 200, 44, "SETTINGS", C_GRAY, 2);
+        draw_button(130, 400, 200, 44, "QUIT", C_RED, 2);
     } else if (g.mode == Mode::GameOver) {
         draw_overlay_text(g, "GAME OVER", "TOUCH TO RETRY");
         char buffer[48];
         snprintf(buffer, sizeof(buffer), "SCORE %08u", unsigned(g.score));
         gfx_text_center(g.assets.font, buffer, kScreenW / 2, 340, C_WHITE, 1);
     } else if (g.mode == Mode::Clear) {
-        draw_overlay_text(g, "STAGE CLEAR", "TOUCH TO CONTINUE");
-        char buffer[48];
+        draw_overlay_text(g, "STAGE CLEAR", nullptr);
+        const Font &font = g.assets.font;
+        char buffer[64];
         snprintf(buffer, sizeof(buffer), "SCORE %08u", unsigned(g.score));
-        gfx_text_center(g.assets.font, buffer, kScreenW / 2, 340, C_WHITE, 1);
+        gfx_text_center(font, buffer, kScreenW / 2, 200, C_WHITE, 1);
+        snprintf(buffer, sizeof(buffer), "HI    %08u", unsigned(g.high_score));
+        gfx_text_center(font, buffer, kScreenW / 2, 222, C_GRAY, 1);
+        snprintf(buffer, sizeof(buffer), "GRAZE %d", g.player.graze);
+        gfx_text_center(font, buffer, kScreenW / 2, 250, C_PURPLE, 1);
+        snprintf(buffer, sizeof(buffer), "TIME ORBS %d/%d", g.time_orbs,
+                 g.last_spell_requirement);
+        gfx_text_center(font, buffer, kScreenW / 2, 272, C_YELLOW, 1);
+        snprintf(buffer, sizeof(buffer), "CAPTURED SPELLS %d", g.captured_spells);
+        gfx_text_center(font, buffer, kScreenW / 2, 294, C_MAGENTA, 1);
+        snprintf(buffer, sizeof(buffer), "POINT VALUE %d", g.point_value);
+        gfx_text_center(font, buffer, kScreenW / 2, 316, C_WHITE, 1);
+        gfx_text_center(font, "TOUCH TO CONTINUE", kScreenW / 2, 380, C_CYAN, 1);
     }
 }
 

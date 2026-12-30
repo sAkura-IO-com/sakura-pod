@@ -22,7 +22,7 @@
 | 敌人/Boss 原版 ANM 图集与动画 | [ ] | 目前用妖精/Boss 占位图集 |
 | BGM 21 首 + Boss 曲切换 | [~] | 曲表已打包；仅 3 首场景选用，无 Boss 切换/循环点/淡入淡出 |
 | 音效 39 个 | [~] | 已打包 9 个；39 个音效表未全量接入 |
-| 菜单：标题/关卡选择/设置/暂停/结算 | [x] sim | 标题 GAME START/STAGE SELECT/SETTINGS/EXIT；3x3 关卡选择 |
+| 菜单：标题/关卡选择/设置/暂停/结算 | [x] sim | 标题 GAME START/STAGE SELECT/SETTINGS/EXIT；3x3 关卡选择；暂停 RESUME/RETRY/TITLE/SETTINGS/QUIT；通关结算页（SCORE/HI/GRAZE/TIME ORBS/CAPTURED/POINT VALUE） |
 | 菜单：角色/难度选择 | [x] sim | GAME START → 12 配置角色选择 → 难度选择 → Stage1；StageSelect 直接用当前角色 |
 | 菜单：Practice / Spell Practice / Replay / Music Room / Options / Result / Ending | [ ] | 未做 |
 
