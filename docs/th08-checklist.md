@@ -24,7 +24,7 @@
 | 音效 39 个 | [~] | 已打包 9 个；39 个音效表未全量接入 |
 | 菜单：标题/关卡选择/设置/暂停/结算 | [x] sim | 标题 GAME START/STAGE SELECT/SETTINGS/EXIT；3x3 关卡选择；暂停 RESUME/RETRY/TITLE/SETTINGS/QUIT；通关结算页（SCORE/HI/GRAZE/TIME ORBS/CAPTURED/POINT VALUE） |
 | 菜单：角色/难度选择 | [x] sim | GAME START → 12 配置角色选择 → 难度选择 → Stage1；StageSelect 直接用当前角色 |
-| 菜单：Practice / Spell Practice / Replay / Music Room / Options / Result / Ending | [ ] | 未做 |
+| 菜单：Extra / Practice 等 | [~] sim | 标题新增 EXTRA（6 角色 Extra/Last Word：variant 21–26）与 SPELL PRACTICE（1–8 面 variant 11–18）页面；Replay/Music Room/Options/Ending 未做 |
 
 ## 2. 玩法系统
 
@@ -35,7 +35,7 @@
 | 敌人拖尾 op157 | [ ] | 仅分派为空操作 |
 | 动画槽 54–62 | [ ] | 空操作（无 ANM 执行器） |
 | 子弹池 / 9 弹型 / 层 / rank 修正 | [~] | 池 1400，96–104 弹型按层/rank；子弹 extra 仅 0x40/0x100 |
-| 子弹 extras 全量（0x1/0x10/0x20/0x400/0x800/0x4000/0x400000 等） | [ ] | 未做 |
+| 子弹 extras 全量 | [~] sim | 按 BulletCreation/BulletMotion 语义移植：0x1 加速、0x10 恒力、0x20 旋转加减速、0x40/0x80/0x100 间歇变换、0x400/0x800/0xc00 边界反弹、0x400000/0x800000 越界环绕、0x20000 定时清除、3 级 extra 链式激活；0x4000 换模板/0x1000000 再发射/0x2000 保护未做 |
 | 自机碰撞/擦弹/擦弹计分 | [~] | 半径固定；擦弹 +120 分；未按 .sht/难度区分 |
 | 激光池 64 + 状态机 + 碰撞/擦弹 + 渲染 | [x] sim | op114/115 创建；蓄力/持续/收缩；矩形段碰撞 |
 | 自机 12 套配置（4 队 + 8 单人） | [~] | .sht 已按 character 映射；无角色选择 UI；单人子机固定 4 点布局 |

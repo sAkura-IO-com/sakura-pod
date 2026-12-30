@@ -444,6 +444,22 @@ void add_bullet_ex(Game &g, float x, float y, float angle, float speed,
     b.flags = flags;
     b.life = life;
     b.alive = 1;
+    b.extra_mode = 0;
+    b.extra_timer = 0;
+    b.extra_speed = 0;
+    b.extra_angle = 0;
+    b.extra_delay = 0;
+    b.extra_repeat = 0;
+    b.reisen = 0;
+    b.ex_flags = 0;
+    b.ex_bflags = 0;
+    b.ex_count = 0;
+    b.ex_cur = 0;
+    b.ex_timer = 0;
+    b.ex_timer2 = 0;
+    b.ex_counter = 0;
+    b.ex_vx = 0;
+    b.ex_vy = 0;
 }
 
 void add_bullet(Game &g, float x, float y, float angle, float speed,
@@ -1108,39 +1124,174 @@ void update_enemies(Game &g)
 /* Bullets                                                                   */
 /* ------------------------------------------------------------------------- */
 
+// -------------------------------------------------------------------------
+// Bullet extras (original BulletMotion semantics, per-bullet chain of up to 3)
+// -------------------------------------------------------------------------
+
+constexpr float kPi = 3.14159265358979f;
+constexpr float kExScale = float(kScreenW) / 448.0f;
+constexpr float kExOff = (float(kScreenW) - 384.0f * kExScale) * 0.5f;
+
+void bullet_extras_activate(Game &g, Bullet &b)
+{
+    (void)g;
+    while (b.ex_cur < b.ex_count) {
+        const BulletExtraDef &d = b.ex_defs[b.ex_cur];
+        if (d.flags == 0) return;
+        if (d.mode == 0 && b.ex_flags != 0) return;
+        if ((b.ex_bflags & d.flags) == 0) {
+            b.ex_cur++;
+            continue;
+        }
+        b.ex_flags |= d.flags;
+        b.ex_timer = 0;
+        b.ex_counter = 0;
+        b.ex_vx = 0;
+        b.ex_vy = 0;
+        if (d.flags == 0x10) {
+            const float ang = d.fb > -990.0f ? d.fb : b.angle * (kPi / 180.0f);
+            b.ex_vx = fcos(ang * 180.0f / kPi) * d.fa * kExScale;
+            b.ex_vy = fsin(ang * 180.0f / kPi) * d.fa * kExScale;
+        } else if (d.flags == 0x400000 || d.flags == 0x800000 ||
+                   d.flags == 0x20000) {
+            b.ex_timer2 = uint16_t(d.ia < 0 ? 0 : d.ia);
+        }
+        b.ex_cur++;
+        return;
+    }
+}
+
+void bullet_extras_step(Game &g, Bullet &b)
+{
+    if (b.ex_flags == 0 || b.ex_cur == 0) return;
+    const BulletExtraDef &d = b.ex_defs[b.ex_cur - 1];
+    const uint32_t flag = d.flags;
+    const float deg = 180.0f / kPi;
+    if (flag == 1) {
+        if (b.ex_timer <= 16) {
+            const float boost = 5.0f - float(b.ex_timer) * 5.0f / 16.0f;
+            const float sp = boost * kExScale + b.speed;
+            b.vx = fcos(b.angle) * sp;
+            b.vy = fsin(b.angle) * sp;
+        } else {
+            b.ex_flags &= ~1u;
+        }
+        b.ex_timer++;
+    } else if (flag == 0x10) {
+        if (int(b.ex_timer) >= d.ia) {
+            b.ex_flags &= ~0x10u;
+        } else {
+            b.vx += b.ex_vx;
+            b.vy += b.ex_vy;
+            if (fabsf(b.vx) > 0.0001f || fabsf(b.vy) > 0.0001f) {
+                b.angle = atan2f(b.vy, b.vx) * deg;
+            }
+        }
+        b.ex_timer++;
+    } else if (flag == 0x20) {
+        if (int(b.ex_timer) >= d.ia) {
+            b.ex_flags &= ~0x20u;
+        } else {
+            b.angle += d.fb * deg;
+            b.speed += d.fa * kExScale;
+            b.vx = fcos(b.angle) * b.speed;
+            b.vy = fsin(b.angle) * b.speed;
+        }
+        b.ex_timer++;
+    } else if (flag == 0x40 || flag == 0x80 || flag == 0x100) {
+        const float angle_val = d.fa * deg;
+        const float sp = d.fb > -999.0f ? d.fb * kExScale : b.speed;
+        if (int(b.ex_timer) >= d.ia) {
+            b.ex_counter++;
+            if (b.ex_counter >= d.ib) {
+                b.ex_flags &= ~flag;
+            }
+            if (flag == 0x40) {
+                b.angle += angle_val;
+            } else if (flag == 0x100) {
+                b.angle = angle_val;
+            } else {
+                b.angle = aim_at(g, b.x, b.y) + angle_val;
+            }
+            b.speed = sp;
+            b.vx = fcos(b.angle) * sp;
+            b.vy = fsin(b.angle) * sp;
+            b.ex_timer = 0;
+        } else {
+            const float div = d.ia > 0 ? float(d.ia) : 1.0f;
+            const float cur_speed = b.speed - float(b.ex_timer) * b.speed / div;
+            b.vx = fcos(b.angle) * cur_speed;
+            b.vy = fsin(b.angle) * cur_speed;
+        }
+        b.ex_timer++;
+    } else if (flag == 0x400 || flag == 0x800 || flag == 0xc00) {
+        const float ex = (b.x - kExOff) / kExScale;
+        const float ey = b.y / kExScale;
+        const bool out_x = ex < 0.0f || ex >= 384.0f;
+        const bool out_y = ey < 0.0f || (ey >= 448.0f && (flag & 0x400));
+        if (out_x || out_y) {
+            if (out_x) {
+                b.angle = -(b.angle * (kPi / 180.0f) + kPi) * deg;
+            }
+            if (out_y) b.angle = -b.angle;
+            b.speed = d.fa >= 0.0f ? d.fa * kExScale : b.speed;
+            b.vx = fcos(b.angle) * b.speed;
+            b.vy = fsin(b.angle) * b.speed;
+            b.ex_counter++;
+            if (b.ex_counter >= d.ia) b.ex_flags &= ~flag;
+        }
+    } else if (flag == 0x400000 || flag == 0x800000) {
+        float ex = (b.x - kExOff) / kExScale;
+        float ey = b.y / kExScale;
+        if (flag == 0x400000) {
+            if (ex < 0.0f) ex += 384.0f;
+            else if (ex > 384.0f) ex -= 384.0f;
+        } else {
+            if (ey < 0.0f) ey += 448.0f;
+            else if (ey > 448.0f) ey -= 448.0f;
+        }
+        b.x = kExOff + ex * kExScale;
+        b.y = ey * kExScale;
+        if (b.ex_timer2 <= 0) {
+            b.ex_flags &= ~flag;
+        } else {
+            b.ex_timer2--;
+        }
+    } else if (flag == 0x20000) {
+        if (b.ex_timer2 <= 0) {
+            b.ex_flags &= ~flag;
+        } else {
+            b.ex_timer2--;
+        }
+    }
+}
+
+bool bullet_has_bounce(const Bullet &b)
+{
+    if (b.ex_flags & (0x400u | 0x800u | 0xc00u)) return true;
+    for (int i = 0; i < b.ex_count && i < 3; ++i) {
+        if (b.ex_defs[i].flags & (0x400u | 0x800u | 0xc00u)) return true;
+    }
+    return false;
+}
+
 void update_bullets(Game &g)
 {
     Player &p = g.player;
     for (int i = 0; i < g.bullet_count;) {
         Bullet &b = g.bullets[i];
-        if (b.extra_mode != 0) {
-            if (b.extra_timer < b.extra_delay) {
-                b.extra_timer++;
-            } else {
-                if (b.extra_mode == 2) {
-                    b.angle = aim_at(g, b.x, b.y) + b.extra_angle;
-                } else {
-                    b.angle += b.extra_angle;
-                }
-                b.speed = b.extra_speed;
+        bullet_extras_activate(g, b);
+        if (b.ex_flags != 0) bullet_extras_step(g, b);
+        if (b.ex_flags == 0) {
+            if (b.curve != 0.0f) {
+                b.angle += b.curve;
                 b.vx = fcos(b.angle) * b.speed;
                 b.vy = fsin(b.angle) * b.speed;
-                b.extra_timer = 0;
-                if (b.extra_repeat > 0) {
-                    b.extra_repeat--;
-                    if (b.extra_repeat == 0) b.extra_mode = 0;
-                } else {
-                    b.extra_mode = 0;
-                }
+            } else if (b.accel != 0.0f) {
+                b.speed += b.accel;
+                b.vx = fcos(b.angle) * b.speed;
+                b.vy = fsin(b.angle) * b.speed;
             }
-        } else if (b.curve != 0.0f) {
-            b.angle += b.curve;
-            b.vx = fcos(b.angle) * b.speed;
-            b.vy = fsin(b.angle) * b.speed;
-        } else if (b.accel != 0.0f) {
-            b.speed += b.accel;
-            b.vx = fcos(b.angle) * b.speed;
-            b.vy = fsin(b.angle) * b.speed;
         }
         b.x += b.vx;
         b.y += b.vy;
@@ -1148,8 +1299,8 @@ void update_bullets(Game &g)
             g.bullets[i] = g.bullets[--g.bullet_count];
             continue;
         }
-        if (b.x < -40.0f || b.x > kScreenW + 40.0f || b.y < -60.0f ||
-            b.y > kScreenH + 40.0f) {
+        if ((b.x < -40.0f || b.x > kScreenW + 40.0f || b.y < -60.0f ||
+             b.y > kScreenH + 40.0f) && !bullet_has_bounce(b)) {
             g.bullets[i] = g.bullets[--g.bullet_count];
             continue;
         }
@@ -1717,15 +1868,42 @@ void handle_input(Game &g, const Input &in)
 {
     if (g.mode == Mode::Title) {
         if (in.pressed) {
-            if (in.y >= 262.0f && in.y < 310.0f) {
+            if (in.y >= 258.0f && in.y < 288.0f) {
                 g.mode = Mode::CharacterSelect;
-            } else if (in.y >= 318.0f && in.y < 366.0f) {
+            } else if (in.y >= 290.0f && in.y < 320.0f) {
                 g.mode = Mode::StageSelect;
-            } else if (in.y >= 374.0f && in.y < 422.0f) {
+            } else if (in.y >= 322.0f && in.y < 352.0f) {
+                g.mode = Mode::ExtraSelect;
+            } else if (in.y >= 354.0f && in.y < 384.0f) {
+                g.mode = Mode::PracticeSelect;
+            } else if (in.y >= 386.0f && in.y < 416.0f) {
                 g.settings_from = 0;
                 g.mode = Mode::Settings;
-            } else if (in.y >= 430.0f) {
+            } else if (in.y >= 418.0f) {
                 g.exit_requested = true;
+            }
+        }
+        return;
+    }
+    if (g.mode == Mode::ExtraSelect) {
+        if (in.pressed) {
+            if (in.y >= 404.0f) { g.mode = Mode::Title; return; }
+            const int row = int((in.y - 140.0f) / 84.0f);
+            const int col = in.x < 230.0f ? 0 : 1;
+            if (in.y >= 140.0f && row >= 0 && row < 3) {
+                game_start_stage(21 + row * 2 + col);
+            }
+        }
+        return;
+    }
+    if (g.mode == Mode::PracticeSelect) {
+        if (in.pressed) {
+            if (in.y >= 404.0f) { g.mode = Mode::Title; return; }
+            const int row = int((in.y - 130.0f) / 66.0f);
+            const int col = in.x < 230.0f ? 0 : 1;
+            if (in.y >= 130.0f && row >= 0 && row < 4) {
+                const int stage = row * 2 + col + 1;
+                if (stage >= 1 && stage <= 8) game_start_stage(10 + stage);
             }
         }
         return;
@@ -2343,10 +2521,12 @@ void draw_title(Game &g)
     char buffer[48];
     snprintf(buffer, sizeof(buffer), "HI SCORE  %08u", unsigned(g.high_score));
     gfx_text_center(g.assets.font, buffer, kScreenW / 2, 262, C_GRAY, 1);
-    draw_button(80, 262, 300, 48, "GAME START", C_CYAN, 2);
-    draw_button(80, 318, 300, 48, "STAGE SELECT", C_WHITE, 2);
-    draw_button(80, 374, 300, 48, "SETTINGS", C_GRAY, 2);
-    draw_button(165, 430, 130, 26, "EXIT", C_DIM, 1);
+    draw_button(80, 258, 300, 30, "GAME START", C_CYAN, 1);
+    draw_button(80, 290, 300, 30, "STAGE SELECT", C_WHITE, 1);
+    draw_button(80, 322, 300, 30, "EXTRA", C_MAGENTA, 1);
+    draw_button(80, 354, 300, 30, "SPELL PRACTICE", C_YELLOW, 1);
+    draw_button(80, 386, 300, 30, "SETTINGS", C_GRAY, 1);
+    draw_button(165, 418, 130, 26, "EXIT", C_DIM, 1);
 }
 
 void draw_character_select(Game &g)
@@ -2392,6 +2572,37 @@ void draw_difficulty_select(Game &g)
         const int y = 140 + i * 64;
         const bool sel = int(g.settings.difficulty) == i;
         draw_button(110, y, 240, 54, kNames[i], sel ? kColors[i] : C_GRAY, 2);
+    }
+    draw_button(130, 404, 200, 44, "BACK", C_WHITE, 2);
+}
+
+void draw_extra_select(Game &g)
+{
+    const Font &font = g.assets.font;
+    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen, 0, 0);
+    gfx_text_center(font, "EXTRA / LAST WORD", kScreenW / 2, 80, C_MAGENTA, 2);
+    static const char *const kNames[6] = {
+        "ALICE", "REMILIA", "SAKUYA", "YOUMU", "YUYUKO", "YUKARI",
+    };
+    for (int i = 0; i < 6; ++i) {
+        const int row = i / 2, col = i % 2;
+        draw_button(20 + col * 220, 140 + row * 84, 200, 70, kNames[i], C_MAGENTA, 2);
+    }
+    draw_button(130, 404, 200, 44, "BACK", C_WHITE, 2);
+}
+
+void draw_practice_select(Game &g)
+{
+    const Font &font = g.assets.font;
+    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen, 0, 0);
+    gfx_text_center(font, "SPELL PRACTICE", kScreenW / 2, 75, C_YELLOW, 2);
+    static const char *const kNames[8] = {
+        "STAGE 1", "STAGE 2", "STAGE 3", "STAGE 4",
+        "STAGE 5", "STAGE 6", "STAGE 7", "STAGE 8",
+    };
+    for (int i = 0; i < 8; ++i) {
+        const int row = i / 2, col = i % 2;
+        draw_button(20 + col * 220, 130 + row * 66, 200, 54, kNames[i], C_YELLOW, 2);
     }
     draw_button(130, 404, 200, 44, "BACK", C_WHITE, 2);
 }
@@ -2485,6 +2696,14 @@ void game_render(uint16_t *framebuffer)
     }
     if (g.mode == Mode::DifficultySelect) {
         draw_difficulty_select(g);
+        return;
+    }
+    if (g.mode == Mode::ExtraSelect) {
+        draw_extra_select(g);
+        return;
+    }
+    if (g.mode == Mode::PracticeSelect) {
+        draw_practice_select(g);
         return;
     }
 

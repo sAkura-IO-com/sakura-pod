@@ -24,6 +24,13 @@ enum BulletFlags : uint8_t {
     BF_ADD = 4,
 };
 
+struct BulletExtraDef {
+    uint32_t flags = 0;
+    int32_t mode = 0;
+    int32_t ia = 0, ib = 0;
+    float fa = 0, fb = 0;
+};
+
 struct Bullet {
     float x, y;
     float vx, vy;
@@ -40,6 +47,15 @@ struct Bullet {
     uint16_t extra_timer;
     uint8_t extra_mode;  // 0 none, 1 angle+delta, 2 aim+delta
     uint8_t reisen;      // illusion state (natives 12 / 14)
+    uint32_t ex_flags = 0;    // active bullet-extra transform flags
+    uint32_t ex_bflags = 0;   // bullet flags word (op arg7 / op113)
+    uint8_t ex_count = 0;
+    uint8_t ex_cur = 0;
+    uint16_t ex_timer = 0;
+    uint16_t ex_timer2 = 0;
+    int32_t ex_counter = 0;
+    float ex_vx = 0, ex_vy = 0;
+    BulletExtraDef ex_defs[3];
     uint8_t r;      // collision radius
     uint8_t flags;
     uint8_t life;   // 0 = infinite
@@ -152,7 +168,7 @@ struct Player {
     float option_angle = 0, orbit_angle = 0;
 };
 
-enum class Mode : uint8_t { Title, StageSelect, CharacterSelect, DifficultySelect, Playing, Paused, GameOver, Clear, Settings };
+enum class Mode : uint8_t { Title, StageSelect, CharacterSelect, DifficultySelect, Playing, Paused, GameOver, Clear, Settings, ExtraSelect, PracticeSelect };
 
 struct DialogueState {
     const uint8_t *blob = nullptr;

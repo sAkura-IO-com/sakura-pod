@@ -24,7 +24,7 @@ namespace {
 
 constexpr const char *TAG = "dm_ecl";
 constexpr int kMaxEcl = kMaxEnemies;
-constexpr int kMaxExtras = 4;
+constexpr int kMaxExtras = 10;
 constexpr float kPi = 3.14159265358979f;
 constexpr float kEclW = 384.0f;
 constexpr float kEclH = 448.0f;
@@ -500,26 +500,29 @@ uint8_t bullet_radius(int type)
     return 4;
 }
 
-void apply_extras(const EState &e, Bullet &b)
+void apply_extras(const EState &e, Bullet &b, uint32_t bullet_flags)
 {
-    for (const Extra &ex : e.extras) {
-        if (ex.flags == 0) continue;
-        if (ex.flags & 0x40) {
-            b.extra_mode = 1;
-            b.extra_delay = uint16_t(ex.ia < 0 ? 0 : ex.ia);
-            b.extra_repeat = uint16_t(ex.ib < 0 ? 0 : ex.ib);
-            b.extra_speed = ex.fa;
-            b.extra_angle = ex.fb;
-            return;
-        }
-        if (ex.flags & 0x100) {
-            b.extra_mode = 2;
-            b.extra_delay = uint16_t(ex.ia < 0 ? 0 : ex.ia);
-            b.extra_repeat = uint16_t(ex.ib < 0 ? 0 : ex.ib);
-            b.extra_speed = ex.fa;
-            b.extra_angle = ex.fb;
-            return;
-        }
+    b.ex_flags = 0;
+    b.ex_bflags = bullet_flags;
+    b.ex_cur = 0;
+    b.ex_count = 0;
+    b.ex_timer = 0;
+    b.ex_timer2 = 0;
+    b.ex_counter = 0;
+    for (int i = 0; i < kMaxExtras && b.ex_count < 3; ++i) {
+        const Extra &ex = e.extras[i];
+        if (ex.flags == 0) break;
+        BulletExtraDef &d = b.ex_defs[b.ex_count++];
+        d.flags = ex.flags;
+        d.mode = ex.mode;
+        d.ia = ex.ia;
+        d.ib = ex.ib;
+        d.fa = ex.fa;
+        d.fb = ex.fb;
+    }
+    // Append a terminator slot so activation stops cleanly.
+    if (b.ex_count < 3) {
+        b.ex_defs[b.ex_count].flags = 0;
     }
 }
 
@@ -624,7 +627,7 @@ void emit_bullets(Game &g, EState &e, const EInsn &ins)
                           spr, radius, BF_GRAZE, 0);
             if (g.bullet_count > before) {
                 b = &g.bullets[before];
-                apply_extras(e, *b);
+                apply_extras(e, *b, flags);
                 if (flags & 0x100) {
                     // bullet is cancelled on bomb / off-field: keep default.
                 }
