@@ -1223,6 +1223,14 @@ void exec_lifecycle(Access a, EState &st, const EInsn &ins, Game &g)
             break;
         case 177:
             break;
+        case 182:
+            // Satellite rendering: attach to the main animation's position
+            // offset (bit 8 of flags2) when the argument is non-zero.
+            st.flags2 = (st.flags2 & ~0x100) | ((n(0) & 1) << 8);
+            break;
+        case 183:
+            st.flags = (st.flags & ~0x80000000u) | (uint32_t(n(0)) << 31);
+            break;
         default:
             unsupported(ins.op);
             break;
