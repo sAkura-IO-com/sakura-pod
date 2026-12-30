@@ -48,6 +48,14 @@ bool shots_ready(const Game &g);
 void shots_damage_enemy(Game &g, Enemy &e);
 void shots_render(Game &g);
 
+/* Dialogue (compiled msg*.dat programmes) -------------------------------- */
+bool dlg_available(const Game &g);
+bool dlg_active(const Game &g);
+void dlg_read(Game &g, int entry);
+void dlg_tick(Game &g);
+void dlg_advance(Game &g);
+void dlg_load_blob(Game &g, const uint8_t *blob);
+
 /* Items / time / gauge ---------------------------------------------------- */
 void item_tick(Game &g);
 void game_add_time_orbs(Game &g, int value);

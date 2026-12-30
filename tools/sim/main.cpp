@@ -209,11 +209,11 @@ int main(int argc, char **argv)
         }
         dm::game_update(input);
         if (frame % 60 == 0) {
-            char summary[320];
+            char summary[1024];
             dm::game_debug_summary(summary, sizeof(summary));
             printf("frame=%d %s\n", frame, summary);
             if (getenv("DM_ECL_DEBUG") != nullptr) {
-                char dbg[512];
+                char dbg[1024];
                 dm::ecl_debug_summary(dbg, sizeof(dbg));
                 printf("  ecl %s\n", dbg);
             }

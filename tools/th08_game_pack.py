@@ -347,16 +347,110 @@ def build_spell_table(archive: Archive) -> tuple[bytes, str]:
 def bake_cjk_glyphs(chars: str, cell: int = 14, size: int = 13) -> bytes:
     from PIL import Image, ImageDraw, ImageFont
     font = ImageFont.truetype(CJK_FONT, size)
+    stride = (cell * cell + 7) // 8
     out = bytearray(struct.pack("<HHH", cell, cell, len(chars)))
-    canvas = Image.new("L", (cell * 2, cell * 2), 0)
     for ch in chars:
         canvas = Image.new("L", (cell, cell), 0)
         draw = ImageDraw.Draw(canvas)
         draw.text((0, -1), ch, fill=255, font=font, anchor="la")
         data = canvas.tobytes()
+        bits = bytearray(stride)
+        for i, v in enumerate(data):
+            if v >= 96:
+                bits[i >> 3] |= 0x80 >> (i & 7)
         out += struct.pack("<I", ord(ch))
-        out += bytes(1 if v >= 96 else 0 for v in data)
+        out += bits
     return bytes(out)
+
+
+MSG_TABLE = (
+    ("msg1a", "msg1b", "msg1c", "msg1d"),
+    ("msg2a", "msg2b", "msg2c", "msg2d"),
+    ("msg3a", "msg3b", "msg3c", "msg3d"),
+    ("msg4dm", "msg4ab", "msg4ac", "msg4dm"),
+    ("msg4ba", "msg4dm", "msg4dm", "msg4bd"),
+    ("msg5a", "msg5b", "msg5c", "msg5d"),
+    ("msg6a", "msg6b", "msg6c", "msg6d"),
+    ("msg7a", "msg7b", "msg7c", "msg7d"),
+    ("msg8a", "msg8b", "msg8c", "msg8d"),
+)
+
+
+def _msg_text(data: bytes, offset: int, size: int, prefix: int) -> str:
+    raw = bytes(b ^ 0x77 for b in data[offset:offset + size][prefix:])
+    text = raw.split(b"\0")[0].decode("gb18030", "replace")
+    return "".join(c for c in text if ord(c) >= 32)
+
+
+def compile_message(data: bytes) -> tuple[bytes, set[str]]:
+    """Compile one msg*.dat into a simplified UTF-8 programme (DLG1)."""
+    count = struct.unpack_from("<I", data, 0)[0]
+    offsets = list(struct.unpack_from("<%dI" % count, data, 4))
+    chars: set[str] = set()
+    entries = []
+    for idx, start in enumerate(offsets):
+        end = offsets[idx + 1] if idx + 1 < count else len(data)
+        body = bytearray()
+        p = start
+        while p + 4 <= end:
+            time, op, size = struct.unpack_from("<HBB", data, p)
+            args = data[p + 4:p + 4 + size]
+            nxt = p + 4 + size
+            if op in (3, 16, 19, 20):
+                text = _msg_text(data, p + 4, size, 4 if op == 3 else 0)
+                chars |= set(text)
+                text = text.strip()
+                if op == 3:
+                    line_index = 0
+                    if len(args) >= 4:
+                        line_index = struct.unpack_from("<h", args, 2)[0]
+                    line_index = max(0, min(3, line_index))
+                    payload = bytes([line_index]) + text.encode("utf-8")[:250]
+                else:
+                    payload = text.encode("utf-8")[:250]
+                body += struct.pack("<HBB", time, op, len(payload)) + payload
+            elif op in (4, 21, 7):
+                val = struct.unpack_from("<i", args + b"\0\0\0\0", 0)[0] if size < 4 else struct.unpack_from("<i", args, 0)[0]
+                payload = struct.pack("<i", val)
+                body += struct.pack("<HBB", time, op, 4) + payload
+            elif op in (0, 6, 9, 10, 11):
+                body += struct.pack("<HBB", time, op, 0)
+            else:
+                # nop (keep timing slot so sequences stay aligned)
+                body += struct.pack("<HBB", time, 255, 0)
+            p = nxt
+            if op == 0:
+                break
+        entries.append(bytes(body))
+    table_size = 4 + 4 + 4 + count * 4
+    cursor = table_size
+    table = bytearray()
+    bodies = bytearray()
+    for body in entries:
+        table += struct.pack("<I", cursor)
+        bodies += body
+        cursor += len(body)
+    header = b"DLG1" + struct.pack("<II", count, cursor)
+    return bytes(header + table + bodies), chars
+
+
+def build_dialogues(archive: Archive) -> tuple[list[tuple[str, bytes]], set[str]]:
+    blobs = []
+    chars: set[str] = set()
+    seen = set()
+    for row in MSG_TABLE:
+        for stem in row:
+            if stem in seen:
+                continue
+            seen.add(stem)
+            name = stem + ".dat"
+            if name not in archive.entries:
+                continue
+            blob, more = compile_message(archive.read(name))
+            chars |= more
+            blobs.append(("dlg_" + stem, blob))
+    return blobs, chars
+
 
 # ---------------------------------------------------------------------------
 # Main
@@ -484,16 +578,27 @@ def main() -> None:
         else:
             print(f"sht missing in archive: {name}")
 
-    # --- spell cards + CJK glyphs ------------------------------------------
+    # --- spell cards + dialogue + CJK glyphs --------------------------------
+    all_chars: set[str] = set()
     try:
         spell_blob, spell_chars = build_spell_table(archive)
         pack.add_blob("spell_table", spell_blob)
+        all_chars |= set(spell_chars)
         print(f"spell table: {len(spell_blob)} bytes, {len(spell_chars)} glyphs")
-        cjk_blob = bake_cjk_glyphs(spell_chars)
-        pack.add_blob("cjk_font", cjk_blob)
-        print(f"cjk font: {len(cjk_blob)} bytes")
     except Exception as exc:  # noqa: BLE001
         print(f"spell table skipped: {exc}")
+    try:
+        dlg_blobs, dlg_chars = build_dialogues(archive)
+        for name, blob in dlg_blobs:
+            pack.add_blob(name, blob)
+        all_chars |= dlg_chars
+        print(f"dialogues: {len(dlg_blobs)} files, {len(dlg_chars)} glyphs")
+    except Exception as exc:  # noqa: BLE001
+        print(f"dialogues skipped: {exc}")
+    if all_chars:
+        cjk_blob = bake_cjk_glyphs("".join(sorted(all_chars)))
+        pack.add_blob("cjk_font", cjk_blob)
+        print(f"cjk font: {len(cjk_blob)} bytes, {len(all_chars)} glyphs")
 
     # --- font --------------------------------------------------------------
     font_block = bake_font(args.font, 8, 14, 12)

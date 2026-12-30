@@ -237,6 +237,27 @@ bool game_init(const uint8_t *pack, size_t pack_size)
                     break;
                 }
             }
+        } else if (strncmp(name, "dlg_", 4) == 0) {
+            static const char *const kMsgTable[9][4] = {
+                {"msg1a", "msg1b", "msg1c", "msg1d"},
+                {"msg2a", "msg2b", "msg2c", "msg2d"},
+                {"msg3a", "msg3b", "msg3c", "msg3d"},
+                {"msg4dm", "msg4ab", "msg4ac", "msg4dm"},
+                {"msg4ba", "msg4dm", "msg4dm", "msg4bd"},
+                {"msg5a", "msg5b", "msg5c", "msg5d"},
+                {"msg6a", "msg6b", "msg6c", "msg6d"},
+                {"msg7a", "msg7b", "msg7c", "msg7d"},
+                {"msg8a", "msg8b", "msg8c", "msg8d"},
+            };
+            for (int r = 0; r < 9; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    const size_t len = strlen(kMsgTable[r][c]);
+                    if (strncmp(name + 4, kMsgTable[r][c], len) == 0 &&
+                        name[4 + len] == '\0') {
+                        a.dlg_stage[r][c] = payload;
+                    }
+                }
+            }
         }
     }
 
@@ -671,6 +692,12 @@ void game_start_stage(int variant)
         g.shot_data[0] = g.shot_data[1] = (k < 8) ? g.assets.sht[k] : nullptr;
     }
     shots_load(g);
+    {
+        const int stage_idx = variant == 104 ? 4
+            : (variant >= 1 && variant <= 8 ? variant - 1 : 0);
+        const int team = g.character < 4 ? g.character : (g.character - 4) / 2;
+        dlg_load_blob(g, g.assets.dlg_stage[stage_idx & 8][team & 3]);
+    }
     if (variant >= 1) {
         if (!ecl_stage_start(g)) {
             ESP_LOGE(TAG, "ECL stage %d unavailable", variant);
@@ -1751,6 +1778,10 @@ void handle_input(Game &g, const Input &in)
     }
 
     // Playing
+    if (dlg_active(g)) {
+        if (in.pressed) dlg_advance(g);
+        return;
+    }
     if (in.bomb_pressed) player_bomb(g);
     if (in.pause_pressed || (in.pressed && in.y < 44.0f && in.x > 380.0f)) {
         g.mode = Mode::Paused;
@@ -1811,6 +1842,7 @@ void game_update(const Input &input)
             item_tick(g);
             gauge_tick(g);
             update_particles(g);
+            if (dlg_active(g)) dlg_tick(g);
             if (g.mode == Mode::Playing) advance_stage(g);
             if (g.flash_timer > 0) g.flash_timer--;
             if (g.banner_timer > 0) g.banner_timer--;
@@ -1856,7 +1888,7 @@ int utf8_next(const char *&p)
 const uint8_t *cjk_glyph(const Assets &a, int cp)
 {
     if (a.cjk_blob == nullptr || a.cjk_count == 0) return nullptr;
-    const size_t cell = size_t(a.cjk_w) * a.cjk_h;
+    const size_t cell = (size_t(a.cjk_w) * a.cjk_h + 7) / 8;
     const uint8_t *p = a.cjk_blob + 6;
     for (uint16_t i = 0; i < a.cjk_count; ++i) {
         uint32_t code = 0;
@@ -1892,7 +1924,10 @@ void utf8_draw(const Assets &a, const char *text, int x, int y, uint16_t color)
             if (glyph != nullptr) {
                 for (int gy = 0; gy < a.cjk_h; ++gy) {
                     for (int gx = 0; gx < a.cjk_w; ++gx) {
-                        if (glyph[gy * a.cjk_w + gx]) gfx_px(x + gx, y + gy, color);
+                        const int bit = gy * a.cjk_w + gx;
+                        if (glyph[bit >> 3] & (0x80 >> (bit & 7))) {
+                            gfx_px(x + gx, y + gy, color);
+                        }
                     }
                 }
             }
@@ -1905,6 +1940,205 @@ void utf8_center(const Assets &a, const char *text, int cx, int y, uint16_t colo
 {
     utf8_draw(a, text, cx - utf8_width(a, text) / 2, y, color);
 }
+
+// -------------------------------------------------------------------------
+// Dialogue (compiled msg*.dat programmes)
+// -------------------------------------------------------------------------
+
+}  // namespace
+
+void dlg_load_blob(Game &g, const uint8_t *blob)
+{
+    DialogueState &d = g.dlg;
+    memset(&d, 0, sizeof(d));
+    d.message = -1;
+    if (blob == nullptr || memcmp(blob, "DLG1", 4) != 0) return;
+    uint32_t count = 0, total = 0;
+    memcpy(&count, blob + 4, 4);
+    memcpy(&total, blob + 8, 4);
+    if (count == 0 || count > 4096) return;
+    d.blob = blob;
+    d.entry_count = count;
+    d.blob_size = total;
+    d.offsets = blob + 12;
+}
+
+bool dlg_available(const Game &g) { return g.dlg.blob != nullptr; }
+bool dlg_active(const Game &g) { return g.dlg.active != 0; }
+
+void dlg_advance(Game &g) { g.dlg.advance = 1; }
+
+static void dlg_copy_line(char *dst, size_t cap, const uint8_t *src, size_t len)
+{
+    const size_t n = len < cap - 1 ? len : cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+void dlg_read(Game &g, int entry)
+{
+    DialogueState &d = g.dlg;
+    if (d.blob == nullptr || entry < 0 || uint32_t(entry) >= d.entry_count) {
+        d.active = 0;
+        d.message = -1;
+        return;
+    }
+    uint32_t off = 0, next = 0;
+    memcpy(&off, d.offsets + entry * 4, 4);
+    if (uint32_t(entry + 1) < d.entry_count) {
+        memcpy(&next, d.offsets + (entry + 1) * 4, 4);
+    } else {
+        next = d.blob_size;
+    }
+    if (off >= d.blob_size || next > d.blob_size) {
+        d.active = 0;
+        return;
+    }
+    d.message = entry;
+    d.pc = d.blob + off;
+    d.end = d.blob + next;
+    d.timer = 0;
+    d.paused_frames = 0;
+    d.advance = 0;
+    d.next_line = 0;
+    d.active = 1;
+    memset(d.lines, 0, sizeof(d.lines));
+    // Original dialogue start clears bullets (and enemies) before talking.
+    clear_enemy_bullets(g, true);
+}
+
+void dlg_tick(Game &g)
+{
+    DialogueState &d = g.dlg;
+    if (!d.active) return;
+    d.timer++;
+    int budget = 512;
+    while (d.pc + 4 <= d.end && budget-- > 0) {
+        uint16_t time = 0;
+        memcpy(&time, d.pc, 2);
+        const uint8_t op = d.pc[2];
+        const uint8_t size = d.pc[3];
+        if (d.timer < int(time)) return;
+        if (d.pc + 4 + size > d.end) {
+            d.pc = d.end;
+            break;
+        }
+        const uint8_t *args = d.pc + 4;
+        bool hold = false;
+        switch (op) {
+            case 0:
+                d.active = 0;
+                d.message = -1;
+                d.pc = d.end;
+                return;
+            case 3: {
+                if (size > 0) {
+                    const int idx = args[0] & 3;
+                    dlg_copy_line(d.lines[idx], sizeof(d.lines[idx]), args + 1,
+                                  size - 1);
+                    if (idx >= d.next_line) d.next_line = idx + 1;
+                }
+                break;
+            }
+            case 16: {
+                if (d.next_line < 4) {
+                    dlg_copy_line(d.lines[d.next_line],
+                                  sizeof(d.lines[d.next_line]), args, size);
+                    d.next_line++;
+                }
+                break;
+            }
+            case 19:
+                dlg_copy_line(d.lines[0], sizeof(d.lines[0]), args, size);
+                break;
+            case 20:
+                dlg_copy_line(d.lines[1], sizeof(d.lines[1]), args, size);
+                break;
+            case 4:
+            case 21: {
+                int32_t max_wait = 0;
+                if (size >= 4) memcpy(&max_wait, args, 4);
+                if (max_wait < 0) max_wait = 0;
+                if (d.advance != 0 || d.paused_frames >= max_wait) {
+                    d.advance = 0;
+                    d.paused_frames = 0;
+                } else {
+                    d.paused_frames++;
+                    hold = true;
+                }
+                break;
+            }
+            case 10:  // Halt: wait for input
+            case 11:  // StageEnd
+                if (d.advance != 0) {
+                    d.advance = 0;
+                } else {
+                    hold = true;
+                }
+                break;
+            default:
+                break;
+        }
+        if (hold) return;
+        d.pc += 4 + size;
+    }
+    if (d.pc + 4 > d.end) {
+        d.active = 0;
+        d.message = -1;
+    }
+}
+
+void draw_dialogue(Game &g)
+{
+    const DialogueState &d = g.dlg;
+    if (!d.active) return;
+    const Assets &a = g.assets;
+    const int x0 = 14, x1 = kScreenW - 14, y0 = 318, y1 = 426;
+    gfx_fill_blend(x0, y0, x1 - x0, y1 - y0, C_BLACK, 185);
+    gfx_fill(x0, y0, x1 - x0, 2, C_CYAN);
+    gfx_fill(x0, y1 - 2, x1 - x0, 2, C_CYAN);
+    const int max_x = x1 - 8;
+    int y = y0 + 8;
+    const int line_h = int(a.cjk_h) + 4;
+    for (int i = 0; i < 4; ++i) {
+        const char *p = d.lines[i];
+        if (p[0] == '\0') continue;
+        int x = x0 + 10;
+        while (*p != '\0') {
+            const char *before = p;
+            const int cp = utf8_next(p);
+            const int cw = cp < 128 ? a.font.w : a.cjk_w;
+            if (x + cw > max_x) {
+                x = x0 + 10;
+                y += line_h;
+            }
+            if (y + a.cjk_h > y1 - 12) break;
+            if (cp < 128) {
+                char one[2] = {char(cp), '\0'};
+                gfx_text(a.font, one, x, y, i == 0 ? C_WHITE : COL(232, 240, 255));
+            } else {
+                const uint8_t *glyph = cjk_glyph(a, cp);
+                if (glyph != nullptr) {
+                    for (int gy = 0; gy < a.cjk_h; ++gy) {
+                        for (int gx = 0; gx < a.cjk_w; ++gx) {
+                            const int bit = gy * a.cjk_w + gx;
+                            if (glyph[bit >> 3] & (0x80 >> (bit & 7))) {
+                                gfx_px(x + gx, y + gy,
+                                       i == 0 ? C_WHITE : COL(232, 240, 255));
+                            }
+                        }
+                    }
+                }
+            }
+            x += cw;
+            (void)before;
+        }
+        y += line_h;
+    }
+    gfx_text(a.font, "...", x1 - 28, y1 - 14, C_GRAY);
+}
+
+namespace {
 
 void draw_button(int x, int y, int w, int h, const char *label, uint16_t color,
                  int scale)
@@ -1953,7 +2187,7 @@ void draw_hud(Game &g)
         }
     }
 
-    if (g.mode == Mode::Playing) {
+    if (g.mode == Mode::Playing && !dlg_active(g)) {
         // bomb button
         gfx_fill_blend(int(kBtnBombX) - 30, int(kBtnBombY) - 30, 60, 60, C_BLACK,
                        120);
@@ -1967,7 +2201,7 @@ void draw_hud(Game &g)
 
     // Human/youkai gauge: a thin bar above the bottom strip, filled from the
     // centre (right = youkai, left = human).
-    if (g.mode == Mode::Playing) {
+    if (g.mode == Mode::Playing && !dlg_active(g)) {
         const int gx = 160, gw = 140, gy = kScreenH - 38, gh = 5;
         gfx_fill(gx - 2, gy - 2, gw + 4, gh + 4, COL(20, 20, 26));
         gfx_fill(gx, gy, gw, gh, COL(60, 60, 70));
@@ -2305,6 +2539,8 @@ void game_render(uint16_t *framebuffer)
         gfx_fill(0, kScreenH - (inset > 24 ? 24 : inset), kScreenW,
                  inset > 24 ? 24 : inset, C_CYAN);
     }
+
+    draw_dialogue(g);
 
     gfx_copy_strip(g.assets.hud_top.pix, kScreenW, 0, 42);
     gfx_copy_strip(g.assets.hud_bottom.pix, kScreenW, kScreenH - 30, 30);

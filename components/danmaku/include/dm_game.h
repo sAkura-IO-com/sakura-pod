@@ -153,6 +153,22 @@ struct Player {
 
 enum class Mode : uint8_t { Title, StageSelect, CharacterSelect, DifficultySelect, Playing, Paused, GameOver, Clear, Settings };
 
+struct DialogueState {
+    const uint8_t *blob = nullptr;
+    uint32_t entry_count = 0;
+    uint32_t blob_size = 0;
+    const uint8_t *offsets = nullptr;  // u32 entry offsets (blob-relative)
+    int active = 0;
+    int message = -1;
+    const uint8_t *pc = nullptr;
+    const uint8_t *end = nullptr;
+    int timer = 0;
+    int paused_frames = 0;
+    int advance = 0;
+    int next_line = 0;
+    char lines[4][160] = {};
+};
+
 struct Settings {
     uint8_t difficulty = 1;   // 0 easy, 1 normal, 2 hard, 3 lunatic
     uint8_t bgm_volume = 70;  // 0..100
@@ -205,6 +221,7 @@ struct Assets {
     uint16_t *bg2_ram = nullptr;
     bool has_stage2 = false;
     const uint8_t *sht[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    const uint8_t *dlg_stage[9][4] = {};
     bool valid = false;
 };
 
@@ -268,6 +285,7 @@ struct Game {
     int spell_portrait = 0;
     uint32_t spell_bonus = 0;
     const uint8_t *spell_name_sjis = nullptr;
+    DialogueState dlg;
     int32_t spell_segment_start[8] = {};
     int32_t spell_segment_end[8] = {};
     int spell_active = 0;

@@ -839,21 +839,25 @@ void step_timeline(Game &g)
                 case 11: case 12:
                     timeline_spawn(g, ins);
                     break;
-                case 6:
+                case 6: {
+                    const int entry = ins.argc >= 1 ? int32_t(ins.args[0]) : 0;
+                    if (dlg_available(g)) {
+                        dlg_read(g, entry);
+                        break;
+                    }
                     if (rt.boss_seen) {
-                        // Dialogue is not rendered; the ending message marks
-                        // the end of the stage script.
+                        // No message programme available: end the stage script.
                         rt.tl_done = true;
                         break;
-                    } else {
-                        set_banner(g, boss_display_name(),
-                                   s_rt->stage_id == 2 ? "STAGE 2 BOSS"
-                                                       : "STAGE 1 BOSS",
-                                   120);
                     }
+                    set_banner(g, boss_display_name(),
+                               s_rt->stage_id == 2 ? "STAGE 2 BOSS"
+                                                   : "STAGE 1 BOSS",
+                               120);
                     break;
+                }
                 case 7:
-                    // dialogue wait: ignored (no dialogue system yet)
+                    wait = dlg_active(g);
                     break;
                 case 8:
                     if (ins.argc >= 2 && ins.args[0] < 8) {

@@ -15,7 +15,7 @@
 | 符卡练习 `ecldata*sp` | [~] | 已打包进 pack，运行时可按 variant 11..18 加载；菜单入口未做 |
 | Extra / Last Word `ecldata_*` | [~] | 已打包（variant 21..26），Last Word 流程/解锁未做 |
 | 关卡文本 `stgNtxt.anm` 标题卡 | [ ] | 未打包、未渲染 |
-| 对话 `msg*.dat` + `face_*.anm` 立绘 | [ ] | 时间轴 op6/7 未接入对话系统 |
+| 对话 `msg*.dat` + `face_*.anm` 立绘 | [~] sim | 33 份 msg 编译为 DLG1 UTF-8 程序，时间轴 op6/7 接入，对话框+换行+自动/点击推进；立绘/头像/语音/选择肢与文本颜色未做 |
 | 结局/Staff `.end` + JPG | [ ] | 未做 |
 | 背景：各面静态底图 | [~] | 只打包 bg/bg2（Stage1/2）；Stage3–8 借用 Stage1 底图 |
 | 背景：`.std` 动态脚本 | [ ] | 未实现 |
