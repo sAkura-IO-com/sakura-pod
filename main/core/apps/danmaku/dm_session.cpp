@@ -15,6 +15,7 @@
 
 #include "dm_audio.h"
 #include "dm_game.h"
+#include "dm_save.h"
 
 #include "esp_heap_caps.h"
 #include "esp_private/esp_clk.h"
@@ -105,6 +106,42 @@ void save_high_worker(void *arg)
 {
     const uint32_t value = *static_cast<const uint32_t *>(arg);
     pod_config_set_int(kHighScoreKey, int32_t(value));
+}
+
+constexpr const char *kSaveKey = "dm_save";
+struct SaveIo {
+    uint8_t buf[dm::kSaveBlobBytes];
+    size_t len = 0;
+};
+SaveIo s_save_io;
+
+void load_save_worker(void *arg)
+{
+    auto *io = static_cast<SaveIo *>(arg);
+    io->len = 0;
+    size_t len = sizeof(io->buf);
+    if (pod_config_get_blob(kSaveKey, io->buf, &len) == ESP_OK && len > 0) {
+        io->len = len;
+    }
+}
+
+void store_save_worker(void *arg)
+{
+    auto *io = static_cast<SaveIo *>(arg);
+    pod_config_set_blob(kSaveKey, io->buf, io->len);
+}
+
+void flush_save_to_nvs()
+{
+    if (!dm::save_dirty()) return;
+    const size_t n = dm::save_encode(dm::game_save_data(), s_save_io.buf,
+                                     sizeof(s_save_io.buf));
+    if (n > 0) {
+        s_save_io.len = n;
+        if (deep_worker_call(store_save_worker, &s_save_io)) {
+            dm::save_clear_dirty();
+        }
+    }
 }
 
 bool load_embedded_pack(PackView &out, const char *reason);
@@ -342,6 +379,14 @@ extern "C" bool danmaku_session_run(void)
             st.show_fps = cfg.show_fps;
             dm_audio::set_volumes(st.bgm_volume, st.sfx_volume);
         }
+        // Load persistent records (scores / spell captures / clears).
+        if (deep_worker_call(load_save_worker, &s_save_io) && s_save_io.len > 0) {
+            if (dm::save_decode(dm::game_save_data(), s_save_io.buf, s_save_io.len)) {
+                ESP_LOGI(TAG, "save loaded from NVS");
+            } else {
+                ESP_LOGW(TAG, "save blob invalid, starting fresh");
+            }
+        }
 #if CONFIG_TH08_AUTOSTART
         // Unattended builds boot straight into the TH08 title; the title's
         // EXIT button returns to the system UI.
@@ -501,6 +546,7 @@ extern "C" bool danmaku_session_run(void)
                     high_saved = dm::game().high_score;
                     deep_worker_call(save_high_worker, &high_saved);
                 }
+                flush_save_to_nvs();
             }
             last_mode = mode;
 
@@ -548,6 +594,7 @@ extern "C" bool danmaku_session_run(void)
             high_saved = dm::game().high_score;
             deep_worker_call(save_high_worker, &high_saved);
         }
+        flush_save_to_nvs();
         dm_audio::stop();
         (void)audio_ok;
         ESP_LOGI(TAG, "session end: frames=%d high=%u",
@@ -566,7 +613,12 @@ extern "C" bool danmaku_session_run(void)
             frame = nullptr;
         }
     }
-    if (pack.owned != nullptr) heap_caps_free(pack.owned);
+    if (pack.owned != nullptr) {
+        // Engine sprites point into pack.owned; drop them before freeing.
+        dm::game_shutdown();
+        heap_caps_free(pack.owned);
+        pack.owned = nullptr;
+    }
     display_release_raw_cb();
 
     if (lvgl_port_lock(1000)) {

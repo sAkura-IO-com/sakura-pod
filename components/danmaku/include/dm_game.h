@@ -12,12 +12,12 @@
 
 namespace dm {
 
-constexpr int kMaxBullets = 1400;
-constexpr int kMaxEnemies = 48;
+constexpr int kMaxBullets = 2048;
+constexpr int kMaxEnemies = 64;
 constexpr int kMaxShots = 96;
-constexpr int kMaxItems = 96;
+constexpr int kMaxItems = 128;
 constexpr int kMaxParticles = 192;
-constexpr int kMaxLasers = 64;
+constexpr int kMaxLasers = 96;
 
 enum BulletFlags : uint8_t {
     BF_GRAZE = 1,
@@ -152,6 +152,15 @@ struct Particle {
     uint8_t add;
 };
 
+struct ShotProfileLite {
+    float initial_bombs = 3;
+    int deathbomb_limit = 12;
+    float hit_size = 1.8f, graze_size = 3.0f, item_homing = 10.0f;
+    float item_radius = 24.0f, item_collect_line = 128.0f;
+    float normal_speed = 4.0f, focus_speed = 2.0f;
+    float normal_diag = 2.83f, focus_diag = 1.41f, item_fall = 0.9f;
+};
+
 struct Player {
     float x, y;
     int invuln;
@@ -175,9 +184,10 @@ struct Player {
     int16_t option_timer[4] = {};
     uint8_t option_state[4] = {};   // 0 off, 1 spawning, 2 active
     uint8_t option_kind[4] = {};    // 0 none, 1 Yukari, 2 Alice, 3 RemTeam, 4 RemSolo, 5 Yuyuko, 6 YoumuTeam, 7 YoumuSolo
-    float option_angle = 0, orbit_angle = 0;
+    float option_angle = -1.57079637f, orbit_angle = 0;
     float pos_hist[16][2] = {};
     int prev_px = 0, prev_py = 0;
+    ShotProfileLite profile[2] = {};   // [0] unfocused (human), [1] focused (.sht)
 };
 
 // Canonical "stage route" identity shared by all variant encodings.
@@ -239,7 +249,7 @@ inline const char *stage_route_label(int route)
     return route >= 0 && route < 9 ? kLabels[route] : "";
 }
 
-enum class Mode : uint8_t { Title, StageSelect, CharacterSelect, DifficultySelect, Playing, Paused, GameOver, Clear, Settings, ExtraSelect, PracticeSelect };
+enum class Mode : uint8_t { Title, StageSelect, CharacterSelect, DifficultySelect, Playing, Paused, GameOver, Clear, Settings, ExtraSelect, PracticeSelect, History };
 
 struct DialogueState {
     const uint8_t *blob = nullptr;
@@ -388,6 +398,8 @@ struct Game {
     Settings settings;
     bool settings_dirty = false;
     int settings_from = 0;   // 0 = title, 1 = pause
+    int history_page = 0;    // History page (spells tab)
+    int history_tab = 0;     // 0 = spell records, 1 = high scores
     const char *boss_name = nullptr;
     int spell_index = 0;
     int spell_number = -1;

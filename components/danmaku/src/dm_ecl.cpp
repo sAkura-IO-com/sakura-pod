@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "dm_game_internal.h"
+#include "dm_save.h"
 
 #include "dm_anm.h"
 
@@ -1816,6 +1817,8 @@ void spell_end(Game &g)
         s_rt->captured_spells = g.captured_spells;
         if (g.spell_number >= 0 && g.spell_number < 222) {
             g.spell_captures[g.spell_number] = 1;
+            save_note_spell_capture(g.spell_number, int(remaining));
+            save_note_lw_clear(g.spell_number, game_save_diff_index(g));
         }
     }
     g.spell_name = nullptr;
@@ -2134,6 +2137,7 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
                 g.spell_bonus_cur = bonus;
                 g.spell_bonus_initial = bonus;
                 g.spell_bonus_decay = (bonus - bonus / 7) / uint32_t(timeout / 60);
+                save_note_spell_attempt(int(number));
                 g.spell_attempts[number]++;
                 clear_enemy_bullets(g, true);
             }
@@ -2870,6 +2874,11 @@ void ecl_stage_tick(Game &g)
                 g.dlg.message = -1;
                 g.mode = Mode::Clear;
                 g.clear_frame = 0;
+                save_record_score(g.character, game_save_diff_index(g), g.score);
+                const int route = variant_stage_route(g.stage_variant);
+                if (route >= 0 && !variant_is_practice(g.stage_variant)) {
+                    save_note_route_clear(route, game_save_diff_index(g));
+                }
             }
         } else {
             s_rt->done_timer = 0;

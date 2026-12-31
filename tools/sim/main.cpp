@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "dm_game.h"
+#include "dm_save.h"
 #include "dm_ecl.h"
 
 namespace {
@@ -116,6 +117,7 @@ int main(int argc, char **argv)
     bool force_focus = false;
     const char *swap_pack_path = nullptr;
     int swap_at_frame = -1;
+    const char *save_file = nullptr;
     int stage_variant = 0;
     std::vector<Tap> taps;
     std::vector<Drag> drags;
@@ -146,6 +148,8 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--swap-pack") == 0 && i + 2 < argc) {
             swap_pack_path = argv[++i];
             swap_at_frame = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--save-file") == 0 && i + 1 < argc) {
+            save_file = argv[++i];
         } else if (strcmp(argv[i], "--tap") == 0 && i + 1 < argc) {
             Tap tap{};
             sscanf(argv[++i], "%d,%f,%f", &tap.frame, &tap.x, &tap.y);
@@ -184,6 +188,20 @@ int main(int argc, char **argv)
     }
     if (force_focus) dm::game().player.focus = true;
     if (autoplay) dm::game_set_autoplay(true);
+    if (save_file != nullptr) {
+        size_t fsz = 0;
+        uint8_t *data = read_file(save_file, &fsz);
+        if (data != nullptr) {
+            if (dm::save_decode(dm::game_save_data(), data, fsz)) {
+                printf("save file loaded: %u bytes, capture[0]=%d hi[0][1]=%u\n",
+                       unsigned(fsz), int(dm::game_save_data().spell_capture[0]),
+                       unsigned(dm::game_save_data().high_score[0][1]));
+            } else {
+                printf("save file invalid, ignored (%u bytes)\n", unsigned(fsz));
+            }
+            free(data);
+        }
+    }
 
     for (int frame = 0; frame <= frames; ++frame) {
         if (swap_at_frame == frame && swap_pack_path != nullptr) {
@@ -264,6 +282,19 @@ int main(int argc, char **argv)
     char path[512];
     snprintf(path, sizeof(path), "%s_final.ppm", prefix);
     write_ppm(path, fb);
+    if (save_file != nullptr) {
+        uint8_t buf[dm::kSaveBlobBytes];
+        const size_t n = dm::save_encode(dm::game_save_data(), buf, sizeof(buf));
+        FILE *sf = fopen(save_file, "wb");
+        if (sf != nullptr && n > 0) {
+            fwrite(buf, 1, n, sf);
+            fclose(sf);
+            const dm::SaveData &s = dm::game_save_data();
+            printf("save file written: %u bytes, attempts=%d captures=%d hi[0][1]=%u\n",
+                   unsigned(n), int(s.spell_attempt[0]), int(s.spell_capture[0]),
+                   unsigned(s.high_score[0][1]));
+        }
+    }
     free(fb);
     free(pack);
     printf("done\n");

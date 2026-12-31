@@ -555,6 +555,25 @@ void shots_load(Game &g)
             ok = false;
             continue;
         }
+        {
+            // ShotProfile header (56 bytes, see legacy ShotResource.hpp).
+            auto rd_f = [&](int off) { float v; memcpy(&v, data + off, 4); return v; };
+            auto rd_i = [&](int off) { int32_t v; memcpy(&v, data + off, 4); return v; };
+            ShotProfileLite sp;
+            sp.initial_bombs = rd_f(4);
+            sp.deathbomb_limit = rd_i(8);
+            sp.hit_size = rd_f(12);
+            sp.graze_size = rd_f(16);
+            sp.item_homing = rd_f(20);
+            sp.item_radius = rd_f(24);
+            sp.item_collect_line = rd_f(28);
+            sp.normal_speed = rd_f(36);
+            sp.focus_speed = rd_f(40);
+            sp.normal_diag = rd_f(44);
+            sp.focus_diag = rd_f(48);
+            sp.item_fall = rd_f(52);
+            g.player.profile[focus] = sp;
+        }
         uint16_t stream_count = 0;
         memcpy(&stream_count, data + 2, 2);
         if (stream_count == 0 || stream_count > 16) {

@@ -10,6 +10,7 @@ SOURCES := main.cpp \
            $(ROOT)/components/danmaku/src/dm_ecl.cpp \
            $(ROOT)/components/danmaku/src/dm_anm.cpp \
            $(ROOT)/components/danmaku/src/dm_shots.cpp \
+           $(ROOT)/components/danmaku/src/dm_save.cpp \
            $(ROOT)/components/danmaku/src/dm_stage1.cpp
 
 HEADERS := $(wildcard $(ROOT)/components/danmaku/include/*.h) \

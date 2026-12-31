@@ -7,6 +7,7 @@
 
 #include "dm_ecl.h"
 #include "dm_game_internal.h"
+#include "dm_save.h"
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -16,6 +17,29 @@ namespace {
 
 constexpr const char *TAG = "danmaku";
 uint16_t *s_bg1_ram = nullptr;
+
+struct BtnRect { float x, y, w, h; };
+bool hit_rect(float px, float py, const BtnRect &b)
+{
+    return px >= b.x && px < b.x + b.w && py >= b.y && py < b.y + b.h;
+}
+constexpr BtnRect kTitleButtons[7] = {
+    {80, 236, 300, 26},   // GAME START
+    {80, 266, 300, 26},   // STAGE SELECT
+    {80, 296, 300, 26},   // EXTRA
+    {80, 326, 300, 26},   // SPELL PRACTICE
+    {80, 356, 300, 26},   // HISTORY
+    {80, 386, 300, 26},   // SETTINGS
+    {165, 418, 130, 26},  // EXIT
+};
+constexpr BtnRect kHistTabSpells = {30, 50, 190, 28};
+constexpr BtnRect kHistTabScores = {240, 50, 190, 28};
+constexpr BtnRect kHistPrev = {20, 352, 105, 36};
+constexpr BtnRect kHistNext = {335, 352, 105, 36};
+constexpr BtnRect kHistLw = {175, 352, 110, 36};
+constexpr BtnRect kHistBack = {130, 404, 200, 44};
+constexpr int kHistoryPerPage = 12;
+constexpr int kHistoryPages = (222 + kHistoryPerPage - 1) / kHistoryPerPage;
 
 #define RGB565(r, g, b) \
     uint16_t((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3))
@@ -771,6 +795,7 @@ void game_start_stage(int variant)
         const StageSegment &seg = kStage1Segments[0];
         set_banner(g, seg.banner_top, seg.banner_bottom, 150);
     }
+    g.high_score = save_best_score(g.character, game_save_diff_index(g));
     if (ecl_stage_intro_begin(g)) g.stage_intro = 560;
     ESP_LOGI(TAG, "stage start variant=%d", variant);
 }
@@ -805,6 +830,13 @@ void game_start_stage_keep(int variant)
     g.points = points;
     g.point_extends = point_extends;
     g.next_point_extend = next_extend;
+}
+
+int game_save_diff_index(const Game &g)
+{
+    if (variant_is_last_word(g.stage_variant) ||
+        variant_stage_route(g.stage_variant) == 8) return 4;   // Extra / LW
+    return g.settings.difficulty & 3;
 }
 
 bool game_is_practice_variant(int variant)
@@ -1040,6 +1072,7 @@ void kill_player_force(Game &g)
     if (g.player.lives < 0) {
         g.mode = Mode::GameOver;
         g.gameover_frame = 0;
+        save_record_score(g.character, game_save_diff_index(g), g.score);
         if (g.score > g.high_score) g.high_score = g.score;
     }
 }
@@ -1048,10 +1081,14 @@ void kill_player(Game &g)
 {
     if (g.player.invuln > 0 || g.player.death_timer > 0) return;
     if (g.player.bomb_active) return;
-    // Death-bomb window: with bombs in stock the hit starts a short window
-    // where a BOMB press becomes a death bomb (costs two bombs).
+    // Death-bomb window: length comes from the character's .sht
+    // (ShotProfile.deathbomb_limit: 18 for Reimu, 10 Marisa/Sakuya, 12 Youmu).
     if (g.player.bombs > 0) {
-        if (g.player.predead_timer <= 0) g.player.predead_timer = 8;
+        if (g.player.predead_timer <= 0) {
+            const ShotProfileLite &prof =
+                g.player.profile[g.player.focus ? 1 : 0];
+            g.player.predead_timer = prof.deathbomb_limit > 0 ? prof.deathbomb_limit : 8;
+        }
         return;
     }
     kill_player_force(g);
@@ -1406,10 +1443,11 @@ void update_bullets(Game &g)
             continue;
         }
         if (p.death_timer == 0) {
+            const ShotProfileLite &prof = p.profile[p.focus ? 1 : 0];
             const float dx = b.x - p.x;
             const float dy = b.y - p.y;
             const float dist2 = length2(dx, dy);
-            const float hit_r = float(b.r) + 3.0f;
+            const float hit_r = prof.hit_size + float(b.r) * 0.6f;
             if (dist2 < hit_r * hit_r) {
                 // Dying clears the whole field, so the dense array is no
                 // longer valid here.
@@ -1417,7 +1455,10 @@ void update_bullets(Game &g)
                 return;
             }
             if ((b.flags & BF_GRAZE) && !(b.flags & BF_GRAZED)) {
-                if (dist2 < 26.0f * 26.0f) {
+                // Graze radius is character-specific (.sht graze_size: Reimu
+                // 2.8, Sakuya 6.0, Youmu 3.0).
+                const float graze_r = 20.0f + prof.graze_size * 2.5f;
+                if (dist2 < graze_r * graze_r) {
                     b.flags |= BF_GRAZED;
                     p.graze++;
                     g.score += 120;
@@ -1692,11 +1733,14 @@ void item_power(Game &g, bool big)
 
 void item_point(Game &g, Item &it, bool small)
 {
-    const int collect_line = 150;
+    const ShotProfileLite &prof = g.player.profile[g.player.focus ? 1 : 0];
+    const float kScaleY = float(kScreenW) / 448.0f;
+    const float collect_line = prof.item_collect_line * kScaleY;
     const int maximum = g.point_value;
     int value = maximum;
-    if (it.y >= float(collect_line)) {
-        value = maximum / 2 - int((it.y - float(collect_line)) * (g.point_value / 1000));
+    if (it.y >= collect_line && collect_line > 1.0f) {
+        value = maximum / 2 -
+                int((it.y - collect_line) * float(g.point_value / 1000) / kScaleY);
     }
     if (it.max_value == 1) value = maximum;
     if (small) {
@@ -1799,13 +1843,20 @@ void gauge_tick_impl(Game &g)
 void item_tick_impl(Game &g)
 {
     Player &p = g.player;
-    const bool collect_line = p.y < 150.0f;
+    const ShotProfileLite &prof = p.profile[p.focus ? 1 : 0];
+    const float kScaleY = float(kScreenW) / 448.0f;
+    const float collect_y = prof.item_collect_line * kScaleY;
+    const float magnet_r = prof.item_radius * kScaleY;
+    const float homing_sp = prof.item_homing * kScaleY * 0.8f;
+    const bool collect_line = p.y < collect_y;
     for (int i = 0; i < kMaxItems; ++i) {
         Item &it = g.items[i];
         if (!it.alive) continue;
         it.t++;
         bool common_motion = true;
         bool can_collect = true;
+        const float pdx = p.x - it.x, pdy = p.y - it.y;
+        const float pdist2 = pdx * pdx + pdy * pdy;
         if (it.state == 3) {
             it.vy += 0.05f;
             if (it.vy > 0 || false) {
@@ -1817,12 +1868,13 @@ void item_tick_impl(Game &g)
                 can_collect = false;
             }
         } else if (it.state == 1 ||
-                   (collect_line && (p.power >= 128 || p.focus || collect_line))) {
+                   (collect_line && (p.power >= 128 || p.focus || collect_line)) ||
+                   (pdist2 < magnet_r * magnet_r && p.death_timer == 0)) {
             if (p.death_timer == 0) {
                 const float dx = p.x - it.x, dy = p.y - it.y;
                 const float dist = sqrtf(dx * dx + dy * dy) + 0.001f;
-                it.vx = dx / dist * 7.2f;
-                it.vy = dy / dist * 7.2f;
+                it.vx = dx / dist * homing_sp;
+                it.vy = dy / dist * homing_sp;
                 it.state = 1;
                 it.x += it.vx;
                 it.y += it.vy;
@@ -1973,20 +2025,36 @@ void handle_input(Game &g, const Input &in)
 {
     if (g.mode == Mode::Title) {
         if (in.pressed) {
-            if (in.y >= 258.0f && in.y < 288.0f) {
+            if (hit_rect(in.x, in.y, kTitleButtons[0])) {
                 g.mode = Mode::CharacterSelect;
-            } else if (in.y >= 290.0f && in.y < 320.0f) {
+            } else if (hit_rect(in.x, in.y, kTitleButtons[1])) {
                 g.mode = Mode::StageSelect;
-            } else if (in.y >= 322.0f && in.y < 352.0f) {
+            } else if (hit_rect(in.x, in.y, kTitleButtons[2])) {
                 g.mode = Mode::ExtraSelect;
-            } else if (in.y >= 354.0f && in.y < 384.0f) {
+            } else if (hit_rect(in.x, in.y, kTitleButtons[3])) {
                 g.mode = Mode::PracticeSelect;
-            } else if (in.y >= 386.0f && in.y < 416.0f) {
+            } else if (hit_rect(in.x, in.y, kTitleButtons[4])) {
+                g.history_page = 0;
+                g.history_tab = 0;
+                g.mode = Mode::History;
+            } else if (hit_rect(in.x, in.y, kTitleButtons[5])) {
                 g.settings_from = 0;
                 g.mode = Mode::Settings;
-            } else if (in.y >= 418.0f) {
+            } else if (hit_rect(in.x, in.y, kTitleButtons[6])) {
                 g.exit_requested = true;
             }
+        }
+        return;
+    }
+    if (g.mode == Mode::History) {
+        if (!in.pressed) return;
+        if (hit_rect(in.x, in.y, kHistBack)) { g.mode = Mode::Title; return; }
+        if (hit_rect(in.x, in.y, kHistTabSpells)) { g.history_tab = 0; return; }
+        if (hit_rect(in.x, in.y, kHistTabScores)) { g.history_tab = 1; return; }
+        if (g.history_tab == 0) {
+            if (hit_rect(in.x, in.y, kHistPrev) && g.history_page > 0) g.history_page--;
+            if (hit_rect(in.x, in.y, kHistNext) && g.history_page < kHistoryPages - 1) g.history_page++;
+            if (hit_rect(in.x, in.y, kHistLw)) g.history_page = 205 / kHistoryPerPage;
         }
         return;
     }
@@ -2212,6 +2280,7 @@ void game_update(const Input &input)
                 if (input.pressed) g.stage_intro = 0;
                 break;
             }
+            save_add_play_frames(1);
             g.frame++;
             update_player(g);
             bomb_tick(g);
@@ -2233,6 +2302,9 @@ void game_update(const Input &input)
             if (g.spell_timer > 0) g.spell_timer--;
             if (g.frame % 30 == 0 && g.score > g.high_score) {
                 g.high_score = g.score;
+            }
+            if (g.frame % 60 == 0) {
+                save_record_score(g.character, game_save_diff_index(g), g.score);
             }
             break;
         case Mode::Paused:
@@ -2891,13 +2963,97 @@ void draw_title(Game &g)
     gfx_blit(logo, (kScreenW - logo.w) / 2, 8);
     char buffer[48];
     snprintf(buffer, sizeof(buffer), "HI SCORE  %08u", unsigned(g.high_score));
-    gfx_text_center(g.assets.font, buffer, kScreenW / 2, 262, C_GRAY, 1);
-    draw_button(80, 258, 300, 30, "GAME START", C_CYAN, 1);
-    draw_button(80, 290, 300, 30, "STAGE SELECT", C_WHITE, 1);
-    draw_button(80, 322, 300, 30, "EXTRA", C_MAGENTA, 1);
-    draw_button(80, 354, 300, 30, "SPELL PRACTICE", C_YELLOW, 1);
-    draw_button(80, 386, 300, 30, "SETTINGS", C_GRAY, 1);
-    draw_button(165, 418, 130, 26, "EXIT", C_DIM, 1);
+    gfx_text_center(g.assets.font, buffer, kScreenW / 2, 212, C_GRAY, 1);
+    static const char *const kLabels[7] = {
+        "GAME START", "STAGE SELECT", "EXTRA", "SPELL PRACTICE",
+        "HISTORY", "SETTINGS", "EXIT",
+    };
+    const uint16_t colors[7] = {C_CYAN, C_WHITE, C_MAGENTA, C_YELLOW, C_GREEN, C_GRAY, C_DIM};
+    for (int i = 0; i < 7; ++i) {
+        draw_button(int(kTitleButtons[i].x), int(kTitleButtons[i].y),
+                    int(kTitleButtons[i].w), int(kTitleButtons[i].h),
+                    kLabels[i], colors[i], 1);
+    }
+}
+
+void draw_history(Game &g)
+{
+    const Font &font = g.assets.font;
+    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen,
+             0, 0);
+    gfx_text_center(font, "HISTORY", kScreenW / 2, 18, C_WHITE, 2);
+    draw_button(int(kHistTabSpells.x), int(kHistTabSpells.y), int(kHistTabSpells.w),
+                int(kHistTabSpells.h), "SPELLS", g.history_tab == 0 ? C_CYAN : C_GRAY, 1);
+    draw_button(int(kHistTabScores.x), int(kHistTabScores.y), int(kHistTabScores.w),
+                int(kHistTabScores.h), "SCORES", g.history_tab == 1 ? C_CYAN : C_GRAY, 1);
+
+    const SaveData &sv = game_save_data();
+    if (g.history_tab == 0) {
+        int start = g.history_page * kHistoryPerPage;
+        if (start < 0) start = 0;
+        if (start > 221) start = 221;
+        gfx_text(font, "NO.", 14, 86, C_GRAY);
+        gfx_text(font, "SPELL NAME", 52, 86, C_GRAY);
+        gfx_text(font, "CAP TRY", 380, 86, C_GRAY);
+        for (int row = 0; row < kHistoryPerPage; ++row) {
+            const int num = start + row;
+            if (num >= 222) break;
+            const int y = 104 + row * 19;
+            char prefix[12];
+            snprintf(prefix, sizeof(prefix), "%03d", num);
+            const bool cap = sv.spell_capture[num] != 0;
+            const uint16_t col = cap ? C_YELLOW : (sv.spell_attempt[num] > 0 ? C_WHITE : C_GRAY);
+            gfx_text(font, prefix, 14, y, col);
+            const char *name = spell_card_name(num);
+            char shortname[48];
+            // Copy up to 38 bytes without splitting a UTF-8 sequence.
+            int len = 0;
+            if (name != nullptr) {
+                while (name[len] != '\0' && len < 38) {
+                    const unsigned char c = (unsigned char)name[len];
+                    int step = 1;
+                    if ((c & 0xE0) == 0xC0) step = 2;
+                    else if ((c & 0xF0) == 0xE0) step = 3;
+                    else if ((c & 0xF8) == 0xF0) step = 4;
+                    if (len + step > 38) break;
+                    len += step;
+                }
+            }
+            memcpy(shortname, name != nullptr ? name : "", size_t(len));
+            shortname[len] = '\0';
+            utf8_draw(g.assets, shortname, 52, y, col);
+            char stat[24];
+            snprintf(stat, sizeof(stat), "%s %3d", cap ? "OK" : "--",
+                     int(sv.spell_attempt[num]));
+            gfx_text(font, stat, 380, y, cap ? C_GREEN : C_GRAY);
+        }
+        char pg[32];
+        snprintf(pg, sizeof(pg), "PAGE %d/%d", g.history_page + 1, kHistoryPages);
+        gfx_text_center(font, pg, kScreenW / 2, 333, C_GRAY, 1);
+        draw_button(int(kHistPrev.x), int(kHistPrev.y), int(kHistPrev.w), int(kHistPrev.h), "<", C_WHITE, 2);
+        draw_button(int(kHistLw.x), int(kHistLw.y), int(kHistLw.w), int(kHistLw.h), "LW", C_MAGENTA, 2);
+        draw_button(int(kHistNext.x), int(kHistNext.y), int(kHistNext.w), int(kHistNext.h), ">", C_WHITE, 2);
+    } else {
+        static const char *const kCh[12] = {
+            "RM/YK", "MR/AL", "SK/RM", "YM/YY", "RM", "YK",
+            "MR", "AL", "SK", "RS", "YM", "YY",
+        };
+        gfx_text(font, "CH", 16, 102, C_GRAY);
+        gfx_text(font, "E", 92, 102, C_GRAY);
+        gfx_text(font, "N", 176, 102, C_GRAY);
+        gfx_text(font, "H", 260, 102, C_GRAY);
+        gfx_text(font, "L", 344, 102, C_GRAY);
+        for (int c = 0; c < 12; ++c) {
+            const int y = 122 + c * 19;
+            gfx_text(font, kCh[c], 16, y, C_WHITE);
+            for (int d = 0; d < 4; ++d) {
+                char num[16];
+                snprintf(num, sizeof(num), "%u", unsigned(sv.high_score[c][d] % 100000000u));
+                gfx_text(font, num, 92 + d * 84, y, d == (g.settings.difficulty & 3) ? C_YELLOW : C_WHITE);
+            }
+        }
+    }
+    draw_button(int(kHistBack.x), int(kHistBack.y), int(kHistBack.w), int(kHistBack.h), "BACK", C_WHITE, 2);
 }
 
 void draw_character_select(Game &g)
@@ -3077,6 +3233,10 @@ void game_render(uint16_t *framebuffer)
     }
     if (g.mode == Mode::PracticeSelect) {
         draw_practice_select(g);
+        return;
+    }
+    if (g.mode == Mode::History) {
+        draw_history(g);
         return;
     }
 

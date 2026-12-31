@@ -165,10 +165,10 @@ def main() -> int:
 
     # 7. Menu navigation by taps
     menu_cases = [
-        ("extra stage", ["--tap", "10,230,336", "--tap", "20,230,140"], "variant=8"),
-        ("practice EX cell", ["--tap", "10,230,368", "--tap", "20,375,323"], "variant=19"),
-        ("practice 4B cell", ["--tap", "10,230,368", "--tap", "20,230,253"], "variant=15"),
-        ("stage select 6B", ["--tap", "10,230,305", "--tap", "20,230,316"], "variant=7"),
+        ("extra stage", ["--tap", "10,230,309", "--tap", "20,230,140"], "variant=8"),
+        ("practice EX cell", ["--tap", "10,230,339", "--tap", "20,375,323"], "variant=19"),
+        ("practice 4B cell", ["--tap", "10,230,339", "--tap", "20,230,253"], "variant=15"),
+        ("stage select 6B", ["--tap", "10,230,279", "--tap", "20,230,316"], "variant=7"),
     ]
     for label, taps, expected in menu_cases:
         out = run(pack, "--title", "--frames", "60", *taps, "--prefix", str(tmp))
@@ -180,6 +180,26 @@ def main() -> int:
         for a, b in ((lean, pack), (pack, lean)):
             out = run(a, "--stage", "3", "--autoplay", "--frames", "1200", "--swap-pack", str(b), "600", "--prefix", str(tmp))
             c.check("swapped pack at frame 600" in out and "unsupported" not in out, f"pack swap {a.name}->{b.name} failed")
+
+    # 9. Save encode/decode round-trip + persistence across two sim processes.
+    save_path = tmp.parent / "sim_regression_save.bin"
+    if save_path.exists():
+        save_path.unlink()
+    run(pack, "--stage", "1", "--diff", "1", "--autoplay", "--frames", "2500", "--save-file", str(save_path), "--prefix", str(tmp))
+    c.check(save_path.exists() and save_path.stat().st_size > 500, "save file not written")
+    out_b = run(pack, "--stage", "1", "--diff", "1", "--autoplay", "--frames", "600", "--save-file", str(save_path), "--prefix", str(tmp))
+    c.check("save file loaded:" in out_b, f"save file not loaded on second run: {out_b[-200:]}")
+    # Corrupt blob must be rejected without crashing.
+    raw = bytearray(save_path.read_bytes())
+    if len(raw) > 20:
+        raw[20] ^= 0xFF
+        bad_path = tmp.parent / "sim_regression_save_bad.bin"
+        bad_path.write_bytes(raw)
+        out_c = run(pack, "--stage", "1", "--autoplay", "--frames", "60", "--save-file", str(bad_path), "--prefix", str(tmp))
+        c.check("save file invalid, ignored" in out_c, "corrupt save not rejected")
+    # History page reachable from title and paginates.
+    out_h = run(pack, "--title", "--frames", "60", "--tap", "10,230,369", "--tap", "20,380,370", "--shots", "30", "--prefix", str(tmp))
+    c.check(Path(f"{tmp}_0030.ppm").exists(), "history page screenshot missing")
 
     return c.summary()
 

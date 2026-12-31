@@ -8,6 +8,7 @@ idf_component_register(
         "src/dm_ecl.cpp"
         "src/dm_anm.cpp"
         "src/dm_shots.cpp"
+        "src/dm_save.cpp"
         "src/dm_pack.cpp"
     INCLUDE_DIRS
         "include"

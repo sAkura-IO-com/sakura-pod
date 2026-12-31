@@ -50,6 +50,7 @@ void shots_damage_enemy(Game &g, Enemy &e);
 void shots_render(Game &g);
 
 void *game_owned_alloc(size_t size);
+int game_save_diff_index(const Game &g);
 
 /* Dialogue (compiled msg*.dat programmes) -------------------------------- */
 bool dlg_available(const Game &g);
