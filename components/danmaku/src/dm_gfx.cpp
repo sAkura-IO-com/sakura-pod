@@ -55,11 +55,12 @@ inline uint16_t add565_scaled(uint16_t dst, uint16_t src, int alpha256)
     return uint16_t((v >> 8) | (v << 8));
 }
 
-// Copy a run of opaque pixels, using 32-bit stores whenever alignment allows.
+// Copy a run of opaque pixels, using 32-bit stores only when BOTH src and dst
+// are 4-byte aligned (unaligned 32-bit loads fault on Xtensa and RISC-V).
 inline void copy_run(uint16_t *dst, const uint16_t *src, int n)
 {
     int i = 0;
-    if ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0) {
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 3u) == 0) {
         for (; i + 1 < n; i += 2) {
             *reinterpret_cast<uint32_t *>(dst + i) =
                 *reinterpret_cast<const uint32_t *>(src + i);
@@ -112,12 +113,8 @@ void gfx_copy_rows(const uint16_t *src, int y0, int y1)
     if (y0 < 0) y0 = 0;
     if (y1 > kScreenH) y1 = kScreenH;
     const uint16_t *s = src + size_t(y0) * kScreenW;
-    uint32_t *d = reinterpret_cast<uint32_t *>(s_fb + size_t(y0) * kScreenW);
-    // 460 pixels = 230 words per row; both surfaces are 64-byte aligned.
-    const int words = kScreenW / 2;
-    for (int y = y0; y < y1; ++y, s += kScreenW, d += words) {
-        const uint32_t *row = reinterpret_cast<const uint32_t *>(s);
-        for (int i = 0; i < words; ++i) d[i] = row[i];
+    for (int y = y0; y < y1; ++y, s += kScreenW) {
+        copy_run(s_fb + size_t(y) * kScreenW, s, kScreenW);
     }
 }
 
@@ -126,12 +123,9 @@ void gfx_copy_strip(const uint16_t *src, int src_stride, int y, int h)
     if (s_fb == nullptr || src == nullptr) return;
     if (y < 0) { src += size_t(-y) * src_stride; h += y; y = 0; }
     if (y + h > kScreenH) h = kScreenH - y;
-    const int words = kScreenW / 2;
-    uint32_t *d = reinterpret_cast<uint32_t *>(s_fb + size_t(y) * kScreenW);
     for (int row = 0; row < h; ++row) {
-        const uint32_t *s = reinterpret_cast<const uint32_t *>(src + size_t(row) * src_stride);
-        for (int i = 0; i < words; ++i) d[i] = s[i];
-        d += words;
+        copy_run(s_fb + size_t(y + row) * kScreenW,
+                 src + size_t(row) * src_stride, kScreenW);
     }
 }
 

@@ -49,6 +49,8 @@ bool shots_ready(const Game &g);
 void shots_damage_enemy(Game &g, Enemy &e);
 void shots_render(Game &g);
 
+void *game_owned_alloc(size_t size);
+
 /* Dialogue (compiled msg*.dat programmes) -------------------------------- */
 bool dlg_available(const Game &g);
 bool dlg_active(const Game &g);

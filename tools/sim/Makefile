@@ -12,7 +12,11 @@ SOURCES := main.cpp \
            $(ROOT)/components/danmaku/src/dm_shots.cpp \
            $(ROOT)/components/danmaku/src/dm_stage1.cpp
 
-dm_sim: $(SOURCES)
+HEADERS := $(wildcard $(ROOT)/components/danmaku/include/*.h) \
+           $(wildcard $(ROOT)/components/danmaku/src/*.h) \
+           $(wildcard stubs/*.h)
+
+dm_sim: $(SOURCES) $(HEADERS)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $(SOURCES)
 
 clean:

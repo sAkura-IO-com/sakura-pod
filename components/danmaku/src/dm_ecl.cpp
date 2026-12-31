@@ -179,6 +179,7 @@ struct EState {
     float em_ox = 0, em_oy = 0;
     Extra extras[kMaxExtras] = {};
     float protect = 0;
+    float bounds[4] = {0, 0, 384, 448};
     int last_damage = 0;
     float last_dx = 0, last_dy = 0;
     int phase_timer = 0;
@@ -854,7 +855,7 @@ void step_timeline(Game &g)
         if (ins.time == rt.tl_timer && (ins.diff & rt.diff_mask)) {
             switch (ins.op) {
                 case 0: case 1: case 2: case 3: case 4: case 5:
-                case 11: case 12:
+                case 11: case 12: case 15:
                     timeline_spawn(g, ins);
                     break;
                 case 6: {
@@ -863,15 +864,15 @@ void step_timeline(Game &g)
                         dlg_read(g, entry);
                         break;
                     }
-                    if (rt.boss_seen) {
-                        // No message programme available: end the stage script.
-                        rt.tl_done = true;
-                        break;
+                    // No message programme packed for this script: skip the
+                    // dialogue instead of killing the timeline (previously
+                    // `boss_seen` set tl_done and ended the stage early).
+                    if (!rt.boss_seen) {
+                        set_banner(g, boss_display_name(),
+                                   s_rt->stage_id == 2 ? "STAGE 2 BOSS"
+                                                       : "STAGE 1 BOSS",
+                                   120);
                     }
-                    set_banner(g, boss_display_name(),
-                               s_rt->stage_id == 2 ? "STAGE 2 BOSS"
-                                                   : "STAGE 1 BOSS",
-                               120);
                     break;
                 }
                 case 7:
@@ -1099,7 +1100,7 @@ void exec_motion(Access a, EState &st, const EInsn &ins)
             set_mode(3);
             break;
         case 75:
-            st.protect = f(0);
+            for (int i = 0; i < 4; ++i) st.bounds[i] = f(i);
             st.flags |= 0x80000;
             break;
         case 76:
@@ -1120,11 +1121,11 @@ void exec_motion(Access a, EState &st, const EInsn &ins)
             } else {
                 direction = st.x <= px ? rnd_range(kPi * 0.5f) - 0.785398f
                                        : rnd_range(kPi * 0.5f) + 2.356194f;
-                if (st.x < 96.0f) {
+                if (st.x < st.bounds[0] + 96.0f) {
                     if (direction > kPi * 0.5f) direction = kPi - direction;
                     else if (direction < -kPi * 0.5f) direction = -kPi - direction;
                 }
-                if (st.x > 288.0f) {
+                if (st.bounds[2] - 96.0f < st.x) {
                     if (direction >= kPi * 0.5f || direction < 0) {
                         if (direction > -kPi * 0.5f && direction <= 0)
                             direction = -kPi - direction;
@@ -1133,8 +1134,8 @@ void exec_motion(Access a, EState &st, const EInsn &ins)
                     }
                 }
             }
-            if (st.y < 48.0f && direction < 0) direction = -direction;
-            if (st.y > 400.0f && direction > 0) direction = -direction;
+            if (st.y < st.bounds[1] + 48.0f && direction < 0) direction = -direction;
+            if (st.bounds[3] - 48.0f < st.y && direction > 0) direction = -direction;
             if (n(0) < 1) {
                 st.dir = direction;
                 st.speed = f(2);
@@ -1761,33 +1762,26 @@ const AnmFile *stage_anm_for(int variant)
 {
     if (s_rt == nullptr) return nullptr;
     int idx = -1;
-    if (variant == 104) idx = 5;
-    else if (variant >= 1 && variant <= 8)
-        idx = (variant == 4) ? 4 : (variant >= 5 ? variant + 1 : variant);
-    else if (variant >= 11 && variant <= 18) {
-        const int st = variant - 10;
-        idx = (st == 4) ? 4 : (st >= 5 ? st + 1 : st);
-    } else if (variant >= 21 && variant <= 26) {
+    const int route = variant_stage_route(variant);
+    if (route >= 0) {
+        // route 0..8 = 1,2,3,4A,4B,5,6A,6B,EX -> sheets s1,s2,s3,s4a,s4b,s5,s6,s7,s8
+        idx = route + 1;
+    } else if (variant_is_last_word(variant)) {
+        // Last Word sheets in kAnmKeys order: al, rm, sk, ym, yy, yk
         idx = 10 + (variant - 21);
     }
     if (idx < 0 || idx >= 16) return nullptr;
     return s_rt->anm[idx].base != nullptr ? &s_rt->anm[idx] : nullptr;
 }
 
-// Title card sheet for a stage variant (extra stages have none).
+// Title card sheet for a main stage route (practice / Last Word have none).
 const AnmFile *card_anm_for(int variant)
 {
     if (s_rt == nullptr) return nullptr;
-    int idx = -1;
-    if (variant == 104) idx = 5;
-    else if (variant >= 1 && variant <= 8)
-        idx = (variant == 4) ? 4 : (variant >= 5 ? variant + 1 : variant);
-    else if (variant >= 11 && variant <= 18) {
-        const int st = variant - 10;
-        idx = (st == 4) ? 4 : (st >= 5 ? st + 1 : st);
-    }
-    if (idx < 1 || idx > 9) return nullptr;
-    const int card_idx = idx + 15;   // 16..24
+    if (variant_is_practice(variant) || variant_is_last_word(variant)) return nullptr;
+    const int route = variant_stage_route(variant);
+    if (route < 0) return nullptr;
+    const int card_idx = 16 + route;   // t1,t2,t3,t4a,t4b,t5,t6,t7,t8
     return s_rt->anm[card_idx].base != nullptr ? &s_rt->anm[card_idx] : nullptr;
 }
 
@@ -2042,7 +2036,6 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
         case 77:
             st.hitbox_x = f(0);
             st.hitbox_y = f(1);
-            st.protect = 0;
             if (st.enemy_slot >= 0) {
                 Enemy &en = g.enemies[st.enemy_slot];
                 int32_t r = int32_t(st.hitbox_x * kScale);
@@ -2052,7 +2045,10 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
             return true;
         case 78:
             return true;
-        case 79: case 80: case 81: case 82: case 83:
+        case 82:
+            st.protect = f(0);
+            return true;
+        case 79: case 80: case 81: case 83:
             return true;
         case 86: case 87: case 88: case 89:
         case 125: case 126: case 135:
@@ -2693,15 +2689,26 @@ bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
     return true;
 }
 
+void ecl_pack_shutdown()
+{
+    if (s_rt == nullptr) return;
+    for (int i = 0; i < 44; ++i) {
+        if (s_rt->anm[i].sprites != nullptr) {
+            heap_caps_free(s_rt->anm[i].sprites);
+            s_rt->anm[i].sprites = nullptr;
+        }
+    }
+    heap_caps_free(s_rt);
+    s_rt = nullptr;
+}
+
 int ecl_blob_index(int variant)
 {
-    static const int kMap[9] = {-1, 0, 1, 2, 3, 5, 6, 7, 8};
-    if (variant >= 1 && variant <= 8) return kMap[variant];
-    if (variant == 104) return 4;       // stage 4B
-    if (variant >= 11 && variant <= 18) return 9 + (variant - 11);
-    if (variant >= 21 && variant <= 26) return 17 + (variant - 21);
-    return -1;
+    return variant_ecl_index(variant);
 }
+
+// (blob index is reported through ecl_debug_summary as eb=<index>)
+static int ecl_current_blob_index_unused() { return -1; }
 
 bool ecl_stage_available(int variant)
 {
@@ -2719,7 +2726,11 @@ bool ecl_stage_start(Game &g)
         ESP_LOGE(TAG, "stage %d blob missing", variant);
         return false;
     }
-    s_rt->stage_id = variant == 104 ? 4 : (variant > 18 ? 1 : (variant % 10));
+    {
+        static const int8_t kStageNum[9] = {1, 2, 3, 4, 4, 5, 6, 7, 8};
+        const int route = variant_stage_route(variant);
+        s_rt->stage_id = route >= 0 ? kStageNum[route] : 0;
+    }
     memset(s_rt->ents, 0, sizeof(s_rt->ents));
     memset(s_rt->async_pool, 0, sizeof(s_rt->async_pool));
     memset(s_rt->boss_slots, 0, sizeof(s_rt->boss_slots));
@@ -2750,10 +2761,13 @@ bool ecl_stage_start(Game &g)
     g.spell_timer = 0;
     g.captured_spells = 0;
     s_rt->captured_spells = 0;
-    if (variant == 2) {
-        set_banner(g, "STAGE 2", "NIGHT BIRD", 150);
-    } else {
-        set_banner(g, "STAGE 1", "GHOSTLY EYES", 150);
+    if (variant_is_last_word(variant)) {
+        static const char *const kWho[6] = {
+            "ALICE", "REMILIA", "SAKUYA", "YOUMU", "YUYUKO", "YUKARI",
+        };
+        set_banner(g, "LAST WORD", kWho[variant - 21], 150);
+    } else if (variant_is_practice(variant)) {
+        set_banner(g, "SPELL PRACTICE", stage_route_label(variant_stage_route(variant)), 150);
     }
     ESP_LOGI(TAG, "ECL stage %d start", variant);
     return true;
@@ -2831,25 +2845,34 @@ void ecl_stage_tick(Game &g)
         }
     }
 
-    if (g.frame > 60 * 200 && g.mode == Mode::Playing) {
-        for (int i = 0; i < kMaxEcl; ++i) {
-            if (s_rt->ents[i].used) despawn(g, s_rt->ents[i]);
-        }
-    }
     if (s_rt->tl_done && g.mode == Mode::Playing) {
         bool any = false;
-        for (int i = 0; i < kMaxEcl; ++i) any |= s_rt->ents[i].used;
-        if (any) s_rt->done_timer++;
-        if (!any || s_rt->done_timer > 300) {
-            for (int i = 0; i < kMaxEcl; ++i) {
-                if (s_rt->ents[i].used) despawn(g, s_rt->ents[i]);
+        bool any_boss = false;
+        for (int i = 0; i < kMaxEcl; ++i) {
+            if (!s_rt->ents[i].used) continue;
+            any = true;
+            if (s_rt->ents[i].boss) any_boss = true;
+        }
+        // Never force-kill a live boss: only clear once bosses are gone (or the
+        // timeline is done and no non-boss leftovers hold it for >5 s).
+        if (!any_boss) {
+            if (any) s_rt->done_timer++;
+            if (!any || s_rt->done_timer > 300) {
+                for (int i = 0; i < kMaxEcl; ++i) {
+                    if (s_rt->ents[i].used) despawn(g, s_rt->ents[i]);
+                }
+                g.boss_alive = 0;
+                g.boss_name = nullptr;
+                g.spell_name = nullptr;
+                g.spell_timer = 0;
+                g.spell_active = 0;
+                g.dlg.active = 0;
+                g.dlg.message = -1;
+                g.mode = Mode::Clear;
+                g.clear_frame = 0;
             }
-            g.boss_alive = 0;
-            g.boss_name = nullptr;
-            g.spell_name = nullptr;
-            g.spell_timer = 0;
-            g.mode = Mode::Clear;
-            g.clear_frame = 0;
+        } else {
+            s_rt->done_timer = 0;
         }
     }
 }
@@ -2954,9 +2977,21 @@ void ecl_debug_summary(char *out, size_t size)
     const bool has_cur = s_rt->tl_pc >= 0 &&
                          uint32_t(s_rt->tl_pc) + 8 <= s_rt->stage.size;
     const ETL cur = has_cur ? tl_at(s_rt->stage, s_rt->tl_pc) : ETL{};
+    int cur_blob = -1;
+    for (int i = 0; i < 24; ++i) {
+        if (s_rt->blobs[i] != nullptr && s_rt->stage.blob == s_rt->blobs[i]) {
+            cur_blob = i;
+            break;
+        }
+    }
+    int bosses = 0;
+    for (int i = 0; i < kMaxEcl; ++i) {
+        if (s_rt->ents[i].used && s_rt->ents[i].boss) bosses++;
+    }
     written += snprintf(out + written, size - written,
-                        "tl@%d/%u t=%d cur=(t%d op%d) done=%d |",
-                        s_rt->tl_pc, unsigned(s_rt->stage.size),
+                        "tl@%d/%u eb=%d bl=%d t=%d cur=(t%d op%d) done=%d |",
+                        s_rt->tl_pc, unsigned(s_rt->stage.size), cur_blob,
+                        bosses,
                         s_rt->tl_timer, has_cur ? cur.time : -99,
                         has_cur ? cur.op : -1, s_rt->tl_done ? 1 : 0);
     for (int i = 0; i < kMaxEcl && shown < 5; ++i) {
@@ -3075,26 +3110,36 @@ void ecl_dialogue_faces(Game &g, const AnmFile *out[4])
     else if (ch == 3 || ch == 10 || ch == 11) { human = "f_ym"; youkai = "f_yy"; }
     out[0] = face_anm_by_key(human);
     out[1] = face_anm_by_key(youkai);
-    // Enemy faces by stage (same mapping as the original stage setup).
-    int v = g.stage_variant;
-    if (v >= 11 && v <= 18) v = v - 10;          // spell practice: same stage
-    if (v == 21 || v == 22 || v == 23 || v == 24 || v == 25 || v == 26) v = 0;
-    const char *enemy = nullptr;
-    const char *second = nullptr;
-    switch (v) {
-        case 1: enemy = "f_s01"; break;
-        case 2: enemy = "f_s02"; break;
-        case 3: enemy = "f_s03"; break;
-        case 4: enemy = "f_s4a"; break;
-        case 104: enemy = "f_s4b"; break;
-        case 5: enemy = "f_s05"; second = "f_s05b"; break;
-        case 6: enemy = "f_s06"; break;
-        case 7: enemy = "f_s06"; second = "f_s07"; break;
-        case 8: enemy = "f_s08m"; second = "f_s08"; break;
-        default: enemy = "f_s03"; break;
+    // Enemy faces by stage route (6A = Eirin, 6B = Kaguya, EX = Mokou).
+    const int route = variant_stage_route(g.stage_variant);
+    if (route >= 0) {
+        switch (route) {
+            case 0: out[2] = face_anm_by_key("f_s01"); break;
+            case 1: out[2] = face_anm_by_key("f_s02"); break;
+            case 2: out[2] = face_anm_by_key("f_s03"); break;
+            case 3: out[2] = face_anm_by_key("f_s4a"); break;
+            case 4: out[2] = face_anm_by_key("f_s4b"); break;
+            case 5:
+                out[2] = face_anm_by_key("f_s05");
+                out[3] = face_anm_by_key("f_s05b");
+                break;
+            case 6: out[2] = face_anm_by_key("f_s06"); break;
+            case 7:
+                out[2] = face_anm_by_key("f_s07");
+                out[3] = face_anm_by_key("f_s06");
+                break;
+            case 8:
+                out[2] = face_anm_by_key("f_s08");
+                out[3] = face_anm_by_key("f_s03");
+                break;
+            default: break;
+        }
+    } else if (variant_is_last_word(g.stage_variant)) {
+        static const char *const kLwFace[6] = {
+            "f_al", "f_rs", "f_sk", "f_ym", "f_yy", "f_yk",
+        };
+        out[2] = face_anm_by_key(kLwFace[g.stage_variant - 21]);
     }
-    if (enemy != nullptr) out[2] = face_anm_by_key(enemy);
-    if (second != nullptr) out[3] = face_anm_by_key(second);
 }
 
 bool ecl_draw_enemy(Game &g, const Enemy &e)

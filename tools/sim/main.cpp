@@ -112,6 +112,10 @@ int main(int argc, char **argv)
     bool autoplay = getenv("DM_AUTOPLAY") != nullptr;
     int variant = 0;
     int difficulty = -1;
+    int character = -1;
+    bool force_focus = false;
+    const char *swap_pack_path = nullptr;
+    int swap_at_frame = -1;
     int stage_variant = 0;
     std::vector<Tap> taps;
     std::vector<Drag> drags;
@@ -135,6 +139,13 @@ int main(int argc, char **argv)
             difficulty = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--stage") == 0 && i + 1 < argc) {
             stage_variant = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--character") == 0 && i + 1 < argc) {
+            character = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--focus") == 0) {
+            force_focus = true;
+        } else if (strcmp(argv[i], "--swap-pack") == 0 && i + 2 < argc) {
+            swap_pack_path = argv[++i];
+            swap_at_frame = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--tap") == 0 && i + 1 < argc) {
             Tap tap{};
             sscanf(argv[++i], "%d,%f,%f", &tap.frame, &tap.x, &tap.y);
@@ -167,12 +178,28 @@ int main(int argc, char **argv)
     if (fb == nullptr) return 1;
 
     if (difficulty >= 0) dm::game_settings().difficulty = uint8_t(difficulty & 3);
+    if (character >= 0) dm::game_set_character(character);
     if (!title) {
         dm::game_start_stage(stage_variant > 0 ? stage_variant : variant);
     }
+    if (force_focus) dm::game().player.focus = true;
     if (autoplay) dm::game_set_autoplay(true);
 
     for (int frame = 0; frame <= frames; ++frame) {
+        if (swap_at_frame == frame && swap_pack_path != nullptr) {
+            size_t ss = 0;
+            uint8_t *sd = read_file(swap_pack_path, &ss);
+            if (sd == nullptr) { fprintf(stderr, "swap pack read failed\n"); return 2; }
+            const int sv = dm::game().stage_variant;
+            dm::game_shutdown();
+            if (!dm::game_init(sd, ss)) { fprintf(stderr, "swap init failed\n"); return 3; }
+            dm::game_settings().difficulty = uint8_t(difficulty >= 0 ? difficulty : 1);
+            dm::game_start_stage(sv);
+            // Keep the new pack buffer alive: engine pointers reference it.
+            static std::vector<uint8_t*> s_kept_packs;
+            s_kept_packs.push_back(sd);
+            printf("swapped pack at frame %d (%u bytes) stage=%d\n", frame, unsigned(ss), sv);
+        }
         if (shot_due(shot_list, frame)) {
             dm::game_render(fb);
             char path[512];
@@ -208,6 +235,7 @@ int main(int argc, char **argv)
                 }
             }
         }
+        if (force_focus && !autoplay) dm::game().player.focus = true;
         dm::game_update(input);
         {
             const char *bgm = dm::game_bgm_name();

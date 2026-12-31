@@ -22,6 +22,222 @@ inline uint16_t C_WHITE_FN() { return rgb(255, 255, 255); }
 inline uint16_t COL(uint8_t r, uint8_t g, uint8_t b) { return rgb(r, g, b); }
 constexpr float kPi = 3.14159265358979f;
 
+inline float wrap_angle(float a)
+{
+    while (a > kPi) a -= 2.0f * kPi;
+    while (a < -kPi) a += 2.0f * kPi;
+    return a;
+}
+
+// PlayerOptionKind kinds: 1 Yukari, 2 Alice, 3 RemiliaTeam, 4 RemiliaSolo,
+// 5 Yuyuko, 6 YoumuTeam, 7 YoumuSolo (table from legacy PlayerOptions::initialize).
+void option_kinds_for_character(int character, uint8_t out[4])
+{
+    for (int i = 0; i < 4; ++i) out[i] = 0;
+    switch (character) {
+        case 0: out[0] = 1; break;                              // Reimu team (Yukari)
+        case 1: out[0] = 2; break;                              // Marisa team (Alice)
+        case 2: for (int i = 0; i < 4; ++i) out[i] = 3; break;  // Sakuya team (Remilia x4)
+        case 3: out[0] = out[1] = 5; break;                     // Youmu team (Yuyuko x2)
+        case 5: out[0] = 1; break;                              // Yukari solo? (index5: Yukari)
+        case 7: out[0] = 2; break;                              // Alice solo
+        case 9: for (int i = 0; i < 4; ++i) out[i] = 4; break;  // Remilia solo x4
+        case 10: out[2] = 7; break;                             // Youmu solo
+        case 11: out[0] = out[1] = 5; break;                    // Yuyuko solo x2
+        default: break;
+    }
+}
+
+// Legacy player_direction codes: 1 down, 2 up, 3 right, 4 left, 5 down-right,
+// 6 down-left, 7 up-right, 8 up-left (verified against player_direction()).
+int movement_direction_code(float dx, float dy)
+{
+    const bool l = dx < -0.25f, r = dx > 0.25f, u = dy < -0.25f, d = dy > 0.25f;
+    if (r && d) return 5;
+    if (l && d) return 6;
+    if (r && u) return 7;
+    if (l && u) return 8;
+    if (d) return 1;
+    if (u) return 2;
+    if (r) return 3;
+    if (l) return 4;
+    return 0;
+}
+
+void turn_youmu(Player &p, int idx, int dir)
+{
+    static const float directions[9] = {
+        0, 1.57079637f, -1.57079637f, 0, kPi, 0.78539819f,
+        2.3561945f, -0.78539819f, -2.3561945f,
+    };
+    if (dir <= 0 || dir > 8) return;
+    float target = directions[dir];
+    float diff = fabsf(target - p.option_shot_angle[idx]);
+    if (diff > kPi) {
+        target += (p.option_shot_angle[idx] <= target) ? -2.0f * kPi : 2.0f * kPi;
+        diff = fabsf(target - p.option_shot_angle[idx]);
+    }
+    if (diff <= 1.57079637f) {
+        p.option_shot_angle[idx] = wrap_angle(p.option_shot_angle[idx] + (target - p.option_shot_angle[idx]) * 0.07f);
+    } else {
+        p.option_shot_angle[idx] = wrap_angle(target);
+    }
+}
+
+// Per-frame option update, ported from legacy PlayerOptions::update().
+void update_options(Game &g)
+{
+    Player &p = g.player;
+    // Record movement history (index 15 ~ 15 frames ago) for trailing options.
+    for (int i = 15; i > 0; --i) {
+        p.pos_hist[i][0] = p.pos_hist[i - 1][0];
+        p.pos_hist[i][1] = p.pos_hist[i - 1][1];
+    }
+    p.pos_hist[0][0] = p.x;
+    p.pos_hist[0][1] = p.y;
+    const float dx = p.x - float(p.prev_px);
+    const float dy = p.y - float(p.prev_py);
+    p.prev_px = int(p.x);
+    p.prev_py = int(p.y);
+    const int dir = movement_direction_code(dx, dy);
+
+    uint8_t want[4];
+    option_kinds_for_character(g.character, want);
+    // For teams, options live only in human/youkai form (PlayerForm rules):
+    // focused = team options (table kinds), unfocused = none except Youmu team's
+    // slot 2 (YoumuTeam) which is active in both forms. Solos: active always.
+    uint8_t active_kind[4];
+    if (g.character < 4) {
+        for (int i = 0; i < 4; ++i) {
+            active_kind[i] = p.focus ? want[i] : ((g.character == 3 && i == 2) ? 6 : 0);
+        }
+    } else {
+        for (int i = 0; i < 4; ++i) active_kind[i] = want[i];
+    }
+
+    const bool shooting = p.shooting_timer >= 0;
+    float enemy_x = 0, enemy_y = 0;
+    bool has_enemy = false;
+    if (shooting) {
+        float best = 1e9f;
+        for (int i = 0; i < kMaxEnemies; ++i) {
+            const Enemy &e = g.enemies[i];
+            if (!e.alive) continue;
+            const float d = (e.x - p.x) * (e.x - p.x) + (e.y - p.y) * (e.y - p.y);
+            if (d < best) { best = d; enemy_x = e.x; enemy_y = e.y; has_enemy = true; }
+        }
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t kind = active_kind[i];
+        if (kind != p.option_kind[i] || kind == 0) {
+            p.option_kind[i] = kind;
+            p.option_state[i] = kind != 0 ? 1 : 0;
+            p.option_timer[i] = 0;
+            if (kind != 0) {
+                p.option_center[i][0] = p.x;
+                p.option_center[i][1] = p.y;
+                p.option_vel[i][0] = p.option_vel[i][1] = 0.0f;
+                p.option_orbit_a[i] = 0.0f;
+                if (kind == 1 || kind == 2) {
+                    p.options[i][0] = p.x;
+                    p.options[i][1] = p.y - (kind == 1 ? 96.0f : 32.0f);
+                    if (p.options[i][1] < 32.0f) p.options[i][1] = 32.0f;
+                } else if (kind == 5) {
+                    p.option_orbit_a[i] = i == 0 ? 0.0f : -kPi;
+                } else if (kind == 6 || kind == 7) {
+                    p.option_shot_angle[i] = -kPi * 0.5f;
+                } else if (kind == 3 || kind == 4) {
+                    p.option_orbit_a[i] = (i & 1) ? kPi : 0.0f;
+                }
+            }
+        }
+        uint8_t &st = p.option_state[i];
+        if (kind == 0 || st == 0) {
+            p.options[i][0] = p.x;
+            p.options[i][1] = p.y;
+            continue;
+        }
+        p.option_timer[i]++;
+        switch (kind) {
+            case 1: {  // Yukari: spring approach above player (or enemy while shooting)
+                if (st == 1) {
+                    p.options[i][0] = p.x;
+                    p.options[i][1] = p.y - 96.0f;
+                    if (p.options[i][1] < 32.0f) p.options[i][1] = 32.0f;
+                    st = 2;
+                    break;
+                }
+                bool to_enemy = (p.option_timer[i] >= 10 && shooting && has_enemy);
+                float tx = to_enemy ? enemy_x : p.x;
+                float ty = (to_enemy ? enemy_y + 32.0f : p.y - 96.0f);
+                if (ty < 32.0f) ty = 32.0f;
+                const float rate = 1.0f / 16.0f;
+                float des_x = (tx - p.options[i][0]) * rate;
+                float des_y = (ty - p.options[i][1]) * rate;
+                p.option_vel[i][0] += (des_x - p.option_vel[i][0]) * 0.2f;
+                p.option_vel[i][1] += (des_y - p.option_vel[i][1]) * 0.2f;
+                p.options[i][0] += p.option_vel[i][0];
+                p.options[i][1] += p.option_vel[i][1];
+                if (fabsf(p.option_vel[i][0]) < 0.05f) p.option_vel[i][0] = 0.0f;
+                if (!to_enemy && p.option_timer[i] < 10) p.option_timer[i] = 10;  // settle
+                break;
+            }
+            case 2:  // Alice: directly above player by 32
+                st = 2;
+                p.options[i][0] = p.x;
+                p.options[i][1] = p.y - 32.0f;
+                break;
+            case 3: case 4: {  // Remilia team/solo: 4 slots orbiting offsets
+                st = 2;
+                static const float ox[4] = {-30, -10, 10, 30};
+                static const float oy[4] = {-16, -32, -32, -16};
+                static const float da[4] = {
+                    0.0258948f, -0.0351707f, 0.0351707f, -0.0258948f,
+                };
+                const float tcx = p.x + ox[i], tcy = p.y + oy[i];
+                if (p.option_timer[i] < 12) {
+                    p.option_center[i][0] = tcx;
+                    p.option_center[i][1] = tcy;
+                } else {
+                    p.option_center[i][0] += (tcx - p.option_center[i][0]) * 0.2f;
+                    p.option_center[i][1] += (tcy - p.option_center[i][1]) * 0.2f;
+                    p.option_orbit_a[i] = wrap_angle(p.option_orbit_a[i] + da[i]);
+                }
+                p.options[i][0] = p.option_center[i][0] + cosf(p.option_orbit_a[i]) * 8.0f;
+                p.options[i][1] = p.option_center[i][1] + sinf(p.option_orbit_a[i]) * 8.0f;
+                break;
+            }
+            case 5: {  // Yuyuko: 2 slots orbiting beside player
+                st = 2;
+                const float s = i == 0 ? -1.0f : 1.0f;
+                const float tx = p.x + s * 32.0f;
+                p.option_orbit_a[i] = wrap_angle(p.option_orbit_a[i] + s * 0.0523599f);
+                p.option_center[i][0] += (tx - p.option_center[i][0]) * 0.09f;
+                p.option_center[i][1] += (p.y - p.option_center[i][1]) * 0.09f;
+                p.options[i][0] = p.option_center[i][0] + cosf(p.option_orbit_a[i]) * 6.0f;
+                p.options[i][1] = p.option_center[i][1] + sinf(p.option_orbit_a[i]) * 6.0f;
+                break;
+            }
+            case 6: case 7: {  // Youmu team / solo: trailing orbit + facing
+                st = 2;
+                p.option_orbit_a[i] = wrap_angle(p.option_orbit_a[i] + 0.0523599f);
+                const float hx = p.pos_hist[15][0], hy = p.pos_hist[15][1];
+                p.option_center[i][0] += (hx - p.option_center[i][0]) * 0.05f;
+                p.option_center[i][1] += (hy - p.option_center[i][1]) * 0.05f;
+                p.options[i][0] = p.option_center[i][0] + cosf(p.option_orbit_a[i]) * 8.0f;
+                p.options[i][1] = p.option_center[i][1] + sinf(p.option_orbit_a[i]) * 8.0f;
+                if (kind == 6 || !p.focus) turn_youmu(p, i, dir);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    p.orbit_angle = p.option_shot_angle[2];
+    p.option_angle = -kPi * 0.5f;   // original option_angle stays -pi/2
+}
+
 // Raw 56-byte ShotDefinition layout from the archive.
 struct DefView {
     int16_t interval;
@@ -78,9 +294,14 @@ bool init_shot(Game &g, PlayerShot &s, const DefView &d)
 {
     if (d.option < 0 || d.option > 4) return false;
     if (d.option) {
-        s.x = g.player.options[d.option - 1][0] + d.ox;
-        s.y = g.player.options[d.option - 1][1] + d.oy;
+        const int slot = d.option - 1;
+        s.option = uint8_t(d.option);
+        // Inactive option slots (e.g. unfocused team form) do not fire.
+        if (g.player.option_state[slot] == 0) return false;
+        s.x = g.player.options[slot][0] + d.ox;
+        s.y = g.player.options[slot][1] + d.oy;
     } else {
+        s.option = 0;
         s.x = g.player.x + d.ox;
         s.y = g.player.y + d.oy;
     }
@@ -117,7 +338,11 @@ bool create_shot(Game &g, PlayerShot &s, int frame, const uint8_t *defp)
         slot.def = defp;
         s.laser_slot = d.phase;
         s.interval = d.interval;
-        if (!init_shot(g, s, d)) return false;
+        if (!init_shot(g, s, d)) {
+            slot.shot = -1;
+            slot.def = nullptr;
+            return false;
+        }
         for (int k = 0; k < 32; ++k) s.history[k * 2] = -999.0f;
         s.x = -999.0f;
         return true;
@@ -267,16 +492,13 @@ void update_shot(Game &g, PlayerShot &s)
         case 5: {  // Option laser
             if (s.laser_slot < 0 || s.laser_slot >= 3) break;
             PlayerShotLaserSlot &slot = g.player.lasers[s.laser_slot];
-            const bool option_active = g.character >= 4;
+            const int oidx = (s.option >= 1 && s.option <= 4) ? int(s.option) - 1 : 0;
+            const bool option_active = g.player.option_state[oidx] != 0;
             if (slot.shot != int16_t(&s - &g.pshots[0]) || !option_active ||
                 g.player.death_timer > 0) {
                 slot.shot = -1;
                 s.update = 0;
                 if (!option_active) break;
-            }
-            if (!option_active) {
-                slot.shot = -1;
-                break;
             }
             for (int k = 31; k > 0; --k) {
                 s.history[k * 2] = s.history[(k - 1) * 2];
@@ -284,8 +506,8 @@ void update_shot(Game &g, PlayerShot &s)
             }
             s.history[0] = s.x;
             s.history[1] = s.y;
-            s.x = g.player.options[0][0];
-            s.y = g.player.options[0][1] - 208.0f;
+            s.x = g.player.options[oidx][0];
+            s.y = g.player.options[oidx][1] - 208.0f;
             s.size_y = 448.0f;
             break;
         }
@@ -306,6 +528,18 @@ void shots_reset(Game &g)
         g.player.lasers[i].shot = -1;
         g.player.lasers[i].def = nullptr;
     }
+    for (int i = 0; i < 4; ++i) {
+        g.player.option_state[i] = 0;
+        g.player.option_kind[i] = 0;
+        g.player.option_timer[i] = 0;
+        g.player.option_shot_angle[i] = 0;
+        g.player.options[i][0] = g.player.x;
+        g.player.options[i][1] = g.player.y;
+        g.player.option_center[i][0] = g.player.x;
+        g.player.option_center[i][1] = g.player.y;
+    }
+    g.player.option_angle = -1.57079637f;
+    g.player.orbit_angle = 0;
     g.player.shooting_timer = -1;
     g.shots_ready = false;
     g.shot_stream_count[0] = g.shot_stream_count[1] = 0;
@@ -371,17 +605,8 @@ void shots_tick(Game &g)
     if (p.shooting_timer >= 20) p.shooting_timer = -1;
     if (p.shooting_timer < 0) p.shooting_timer = 0;
 
-    // Options follow the player.
-    if (g.character >= 4) {
-        p.options[0][0] = p.x - 26.0f;
-        p.options[0][1] = p.y + 6.0f;
-        p.options[1][0] = p.x + 26.0f;
-        p.options[1][1] = p.y + 6.0f;
-        p.options[2][0] = p.x;
-        p.options[2][1] = p.y - 26.0f;
-        p.options[3][0] = p.x;
-        p.options[3][1] = p.y + 26.0f;
-    }
+    // Options follow the original per-character option behaviours.
+    update_options(g);
 
     for (int i = 0; i < kMaxPlayerShots; ++i) {
         PlayerShot &s = g.pshots[i];
@@ -416,8 +641,8 @@ void shots_damage_enemy(Game &g, Enemy &e)
         if (s.state != 1) continue;
         bool hit = false;
         if (s.kind == 5) {
-            // Option laser: vertical damage strip at the first option.
-            const float sx = g.player.options[0][0];
+            // Option laser: vertical damage strip along this shot's column.
+            const float sx = s.x;
             hit = !(ex1 < sx - 8.0f) && !(ex0 > sx + 8.0f);
         } else {
             const float sx0 = s.x - s.size_x * 0.5f, sx1 = s.x + s.size_x * 0.5f;
@@ -454,7 +679,7 @@ void shots_render(Game &g)
         if (s.state == 0) continue;
         if (s.kind == 5) {
             // Option laser: bright vertical strip from the option upward.
-            const float sx = g.player.options[0][0];
+            const float sx = s.x;
             gfx_fill_blend(int(sx) - 5, 42, 10, kScreenH - 72,
                            g.player.focus ? COL(255, 210, 120)
                                           : COL(140, 200, 255), 90);

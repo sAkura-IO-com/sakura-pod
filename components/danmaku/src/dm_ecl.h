@@ -15,6 +15,9 @@ struct AnmFile;
 /** Locate the compiled stage blob inside the loaded resource pack. */
 bool ecl_pack_load(const uint8_t *pack, size_t pack_size);
 
+/** Release all runtime PSRAM allocations (ANM tables, Runtime itself). */
+void ecl_pack_shutdown();
+
 /** Reset the runtime and start the stage timeline. */
 bool ecl_stage_start(Game &g);
 

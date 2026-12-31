@@ -101,6 +101,7 @@ struct PlayerShot {
     float angle = 0, speed = 0;
     int16_t damage = 0, kind = 0, state = 0, focused = 0;
     uint8_t update = 0, draw = 0, hit = 0, gauge_bonus = 0;
+    uint8_t option = 0;   // .sht option slot 0..4 (1..4 index into Player::options)
     int16_t timer = 0, animation_index = 0, laser_slot = 0, interval = 0;
     const uint8_t *def = nullptr;   // raw 56-byte ShotDefinition
     float history[64] = {};         // option-laser trail (x,y pairs)
@@ -167,8 +168,76 @@ struct Player {
     int predead_timer = 0;
     PlayerShotLaserSlot lasers[3];
     float options[4][2] = {};
+    float option_shot_angle[4] = {};
+    float option_center[4][2] = {};
+    float option_vel[4][2] = {};
+    float option_orbit_a[4] = {};
+    int16_t option_timer[4] = {};
+    uint8_t option_state[4] = {};   // 0 off, 1 spawning, 2 active
+    uint8_t option_kind[4] = {};    // 0 none, 1 Yukari, 2 Alice, 3 RemTeam, 4 RemSolo, 5 Yuyuko, 6 YoumuTeam, 7 YoumuSolo
     float option_angle = 0, orbit_angle = 0;
+    float pos_hist[16][2] = {};
+    int prev_px = 0, prev_py = 0;
 };
+
+// Canonical "stage route" identity shared by all variant encodings.
+//  0:1  1:2  2:3  3:4A  4:4B  5:5  6:6A  7:6B  8:EX
+// Original ECL numbering (verified against op122 spell owners + stage*.std):
+//   ecldata1..5 = stages 1,2,3,4A/4B,5; ecldata6 = 6A (Eirin);
+//   ecldata7 = 6B (Kaguya); ecldata8 = EXTRA (Mokou, with Keine midboss).
+// Variant numbers passed to game_start_stage():
+//   main routes: 1,2,3,4(=4A),104(=4B),5,6(=6A),7(=6B),8(=EX)
+//   spell practice: 11..19 -> stage route index 0..8 (11 = 1sp .. 19 = EX/8sp)
+//   last words: 21..26 -> the six single-card scripts ecldata_al/rm/sk/ym/yy/yk
+//     21 = ALICE (spell 218), 22 = REMILIA (219), 23 = SAKUYA (216),
+//     24 = YOUMU (217), 25 = YUYUKO (220), 26 = YUKARI (221).
+inline int variant_stage_route(int variant)
+{
+    if (variant == 104) return 4;
+    if (variant >= 1 && variant <= 3) return variant - 1;
+    if (variant == 4) return 3;
+    if (variant == 5) return 5;
+    if (variant == 6) return 6;
+    if (variant == 7) return 7;
+    if (variant == 8) return 8;
+    if (variant >= 11 && variant <= 19) return variant - 11;
+    return -1;   // non-stage scripts (Last Words)
+}
+
+inline bool variant_is_practice(int variant)
+{
+    return variant >= 11 && variant <= 19;
+}
+
+inline bool variant_is_last_word(int variant)
+{
+    return variant >= 21 && variant <= 26;
+}
+
+// Index into the 24-ECL pack blob table (kNames in dm_ecl.cpp), -1 if invalid.
+// Blob layout: 0..8 = stages 1,2,3,4A,4B,5,6,7,8; 9..17 = 1sp..8sp (incl 4asp,
+// 4bsp); 18..23 = ecldata_al/rm/sk/ym/yy/yk.
+inline int variant_ecl_index(int variant)
+{
+    if (variant == 104) return 4;
+    if (variant >= 1 && variant <= 8) {
+        static const int8_t kMap[9] = {-1, 0, 1, 2, 3, 5, 6, 7, 8};
+        return kMap[variant];
+    }
+    if (variant >= 11 && variant <= 19) return 9 + (variant - 11);
+    if (variant >= 21 && variant <= 26) return 18 + (variant - 21);
+    return -1;
+}
+
+// Human label for a stage route 0..8 (menu + banners + BGM row).
+inline const char *stage_route_label(int route)
+{
+    static const char *const kLabels[9] = {
+        "STAGE 1", "STAGE 2", "STAGE 3", "STAGE 4A", "STAGE 4B",
+        "STAGE 5", "STAGE 6A", "STAGE 6B", "EXTRA STAGE",
+    };
+    return route >= 0 && route < 9 ? kLabels[route] : "";
+}
 
 enum class Mode : uint8_t { Title, StageSelect, CharacterSelect, DifficultySelect, Playing, Paused, GameOver, Clear, Settings, ExtraSelect, PracticeSelect };
 
@@ -359,6 +428,13 @@ Game &game();
 void game_set_high_score(uint32_t value);
 void game_reset_to_title();
 void game_start_stage(int variant = 0);
+/** Start the next stage of a run, carrying score/lives/bombs/power/graze/time. */
+void game_start_stage_keep(int variant);
+/** Release engine memory and state so a different pack can be loaded. */
+void game_shutdown();
+void game_set_character(int character);
+/** True for spell-practice / single-card variants (retry instead of advance). */
+bool game_is_practice_variant(int variant);
 void game_update(const Input &input);
 void game_render(uint16_t *framebuffer);
 void game_set_autoplay(bool on);

@@ -46,6 +46,18 @@ const char *const kBossSpell[4] = {
 
 Game *s_game = nullptr;
 float s_sin[1024];
+static void *s_owned[32];
+static int s_owned_count = 0;
+static const uint8_t *s_loaded_pack = nullptr;
+static size_t s_loaded_size = 0;
+
+void owned_free_all()
+{
+    for (int i = 0; i < s_owned_count; ++i) {
+        if (s_owned[i] != nullptr) heap_caps_free(s_owned[i]);
+    }
+    s_owned_count = 0;
+}
 
 struct PackEntryRaw {
     char name[16];
@@ -109,12 +121,23 @@ float aim_at(const Game &g, float x, float y)
 /* Init / pack                                                               */
 /* ------------------------------------------------------------------------- */
 
+// Allocate PSRAM tracked for game_shutdown() so pack switches cannot leak.
+void *game_owned_alloc(size_t size)
+{
+    void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p != nullptr && s_owned_count < 32) s_owned[s_owned_count++] = p;
+    return p;
+}
+
 bool game_init(const uint8_t *pack, size_t pack_size)
 {
     for (int i = 0; i < 1024; ++i) {
         s_sin[i] = sinf(float(i) * (2.0f * 3.14159265f / 1024.0f));
     }
-    if (s_game != nullptr) return true;
+    if (s_game != nullptr) {
+        if (s_loaded_pack == pack && s_loaded_size == pack_size) return true;
+        game_shutdown();
+    }
     if (pack == nullptr || pack_size < 32 || memcmp(pack, "DMPK", 4) != 0) {
         ESP_LOGE(TAG, "invalid pack");
         return false;
@@ -135,11 +158,12 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         reinterpret_cast<const PackEntryRaw *>(pack + 24);
     if (24 + size_t(count) * sizeof(PackEntryRaw) > pack_size) return false;
 
-    void *storage = heap_caps_calloc(1, sizeof(Game), MALLOC_CAP_SPIRAM);
+    void *storage = game_owned_alloc(sizeof(Game));
     if (storage == nullptr) {
         ESP_LOGE(TAG, "out of PSRAM for game state");
         return false;
     }
+    memset(storage, 0, sizeof(Game));
     s_game = new (storage) Game();
     Game &g = *s_game;
     Assets &a = g.assets;
@@ -292,7 +316,7 @@ bool game_init(const uint8_t *pack, size_t pack_size)
     {
         const size_t bg_bytes = size_t(kScreenW) * kScreenH * 2;
         uint16_t *bg = static_cast<uint16_t *>(
-            heap_caps_malloc(bg_bytes, MALLOC_CAP_SPIRAM));
+            game_owned_alloc(bg_bytes));
         if (bg == nullptr) {
             ESP_LOGE(TAG, "no PSRAM for background");
             return false;
@@ -305,9 +329,9 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         const int top_rows = 42;
         const int bottom_rows = 30;
         uint16_t *top = static_cast<uint16_t *>(
-            heap_caps_malloc(size_t(kScreenW) * top_rows * 2, MALLOC_CAP_SPIRAM));
+            game_owned_alloc(size_t(kScreenW) * top_rows * 2));
         uint16_t *bottom = static_cast<uint16_t *>(
-            heap_caps_malloc(size_t(kScreenW) * bottom_rows * 2, MALLOC_CAP_SPIRAM));
+            game_owned_alloc(size_t(kScreenW) * bottom_rows * 2));
         if (top == nullptr || bottom == nullptr) {
             ESP_LOGE(TAG, "no PSRAM for HUD bands");
             return false;
@@ -327,7 +351,7 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         // Dimmed copy for the title/settings screens: a full-screen blend
         // costs ~22 ms per frame, a straight blit of this copy costs ~6 ms.
         uint16_t *dim = static_cast<uint16_t *>(
-            heap_caps_malloc(bg_bytes, MALLOC_CAP_SPIRAM));
+            game_owned_alloc(bg_bytes));
         if (dim != nullptr) {
             memcpy(dim, bg, bg_bytes);
             gfx_bind(dim);
@@ -339,7 +363,7 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         // Optional stage 2 background.
         if (boss2_ok && load_sprite(g, pack, entries, count, "bg2", a.bg2_screen)) {
             uint16_t *bg2 = static_cast<uint16_t *>(
-                heap_caps_malloc(bg_bytes, MALLOC_CAP_SPIRAM));
+                game_owned_alloc(bg_bytes));
             if (bg2 != nullptr) {
                 memcpy(bg2, a.bg2_screen.pix, bg_bytes);
                 a.bg2_screen.pix = bg2;
@@ -365,9 +389,21 @@ bool game_init(const uint8_t *pack, size_t pack_size)
     }
     s_game->high_score = 0;
     game_reset_to_title();
+    s_loaded_pack = pack;
+    s_loaded_size = pack_size;
     ESP_LOGI(TAG, "pack ready: %u sprites, font %ux%u", unsigned(count),
              unsigned(glyph_w), unsigned(glyph_h));
     return true;
+}
+
+void game_shutdown()
+{
+    ecl_pack_shutdown();
+    owned_free_all();
+    s_game = nullptr;   // owned by s_owned[] (allocation freed above)
+    s_loaded_pack = nullptr;
+    s_loaded_size = 0;
+    s_bg1_ram = nullptr;
 }
 
 Game &game() { return *s_game; }
@@ -684,9 +720,9 @@ void game_start_stage(int variant)
             9999, 9999, 9999, 9999, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             10, 0, 0, 0,
         };
-        const int st = variant == 104 ? 4 : (variant > 8 ? 4 : variant);
+        const int route = variant_stage_route(variant);
         const int di = g.settings.difficulty & 3;
-        const int slot = (st >= 0 && st < 10 ? st : 1) * 4 + di;
+        const int slot = (route >= 0 ? route : 0) * 4 + di;
         g.last_spell_requirement = kQuotas[slot];
     }
     g.phase_frame = 0;
@@ -694,7 +730,7 @@ void game_start_stage(int variant)
     g.player.y = 400.0f;
     g.player.lives = 3;
     g.player.bombs = 3;
-    g.player.power = 0;
+    g.player.power = variant_is_practice(variant) ? 128 : 0;
     g.player.graze = 0;
     g.player.invuln = 120;
     g.player.shot_timer = 0;
@@ -716,18 +752,11 @@ void game_start_stage(int variant)
     }
     shots_load(g);
     {
-        // Dialogue programme row: 0..2 = stages 1..3, 3 = 4A, 4 = 4B, 5..8 = 5..8.
-        int stage_idx = 0;
-        if (variant == 104) stage_idx = 4;
-        else if (variant == 4) stage_idx = 3;
-        else if (variant >= 1 && variant <= 3) stage_idx = variant - 1;
-        else if (variant >= 5 && variant <= 8) stage_idx = variant;
-        else if (variant >= 11 && variant <= 18) {
-            const int st = variant - 10;
-            stage_idx = st == 4 ? 3 : (st >= 5 ? st : st - 1);
-        }
+        // dlg_stage rows: 0=1,1=2,2=3,3=4A,4=4B,5=5,6=6A,7=6B,8=EX.
+        // Last Word single-card scripts have no dialogue programme.
+        const int route = variant_stage_route(variant);
         const int team = g.character < 4 ? g.character : (g.character - 4) / 2;
-        dlg_load_blob(g, g.assets.dlg_stage[stage_idx][team & 3]);
+        dlg_load_blob(g, route >= 0 ? g.assets.dlg_stage[route][team & 3] : nullptr);
     }
     if (variant >= 1) {
         if (!ecl_stage_start(g)) {
@@ -744,6 +773,49 @@ void game_start_stage(int variant)
     }
     if (ecl_stage_intro_begin(g)) g.stage_intro = 560;
     ESP_LOGI(TAG, "stage start variant=%d", variant);
+}
+
+void game_start_stage_keep(int variant)
+{
+    Game &g = *s_game;
+    const uint32_t score = g.score;
+    const uint32_t hi = g.high_score;
+    const int lives = g.player.lives > 0 ? g.player.lives : 1;
+    const int bombs = g.player.bombs;
+    const int power = g.player.power;
+    const int graze = g.player.graze;
+    const int orbs = g.time_orbs;
+    const int total_orbs = g.total_time_orbs;
+    const int clock_time = g.clock_time;
+    const int point_value = g.point_value;
+    const int points = g.points;
+    const int point_extends = g.point_extends;
+    const int next_extend = g.next_point_extend;
+    game_start_stage(variant);
+    g.high_score = hi > score ? hi : score;
+    g.score = score;
+    g.player.lives = lives;
+    g.player.bombs = bombs > 3 ? bombs : 3;   // stage transition refills to 3
+    g.player.power = power;
+    g.player.graze = graze;
+    g.time_orbs = orbs;
+    g.total_time_orbs = total_orbs;
+    g.clock_time = clock_time;
+    g.point_value = point_value;
+    g.points = points;
+    g.point_extends = point_extends;
+    g.next_point_extend = next_extend;
+}
+
+bool game_is_practice_variant(int variant)
+{
+    return variant_is_practice(variant);
+}
+
+void game_set_character(int character)
+{
+    if (s_game == nullptr) return;
+    s_game->character = character < 0 ? 0 : (character > 11 ? 11 : character);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1921,9 +1993,15 @@ void handle_input(Game &g, const Input &in)
     if (g.mode == Mode::ExtraSelect) {
         if (in.pressed) {
             if (in.y >= 404.0f) { g.mode = Mode::Title; return; }
-            const int row = int((in.y - 140.0f) / 84.0f);
+            if (in.y >= 120.0f && in.y < 176.0f && in.x >= 30.0f && in.x < 430.0f) {
+                game_start_stage(8);   // EXTRA stage (Mokou, ecldata8)
+                return;
+            }
+            const int row = int((in.y - 196.0f) / 66.0f);
             const int col = in.x < 230.0f ? 0 : 1;
-            if (in.y >= 140.0f && row >= 0 && row < 3) {
+            if (in.y >= 196.0f && in.y < 196.0f + 3 * 66.0f &&
+                row >= 0 && row < 3 && in.x >= 20.0f && in.x < 440.0f) {
+                // Last Word scripts in menu order: ALICE, REMILIA, SAKUYA, YOUMU, YUYUKO, YUKARI
                 game_start_stage(21 + row * 2 + col);
             }
         }
@@ -1932,11 +2010,15 @@ void handle_input(Game &g, const Input &in)
     if (g.mode == Mode::PracticeSelect) {
         if (in.pressed) {
             if (in.y >= 404.0f) { g.mode = Mode::Title; return; }
-            const int row = int((in.y - 130.0f) / 66.0f);
-            const int col = in.x < 230.0f ? 0 : 1;
-            if (in.y >= 130.0f && row >= 0 && row < 4) {
-                const int stage = row * 2 + col + 1;
-                if (stage >= 1 && stage <= 8) game_start_stage(10 + stage);
+            // Same 3x3 layout as draw_practice_select; route = row*3+col.
+            if (in.y < 156.0f || in.x < 20.0f || in.x >= 455.0f) return;
+            const int row = int((in.y - 156.0f) / 70.0f);
+            const int col = int((in.x - 20.0f) / 145.0f);
+            const float lx = in.x - (20.0f + col * 145.0f);
+            const float ly = in.y - (156.0f + row * 70.0f);
+            if (row >= 0 && row < 3 && col >= 0 && col < 3 &&
+                lx >= 0 && lx < 130.0f && ly >= 0 && ly < 54.0f) {
+                game_start_stage(11 + row * 3 + col);
             }
         }
         return;
@@ -1993,32 +2075,47 @@ void handle_input(Game &g, const Input &in)
     if (g.mode == Mode::GameOver) {
         g.gameover_frame++;
         if (in.pressed && g.gameover_frame > 40) {
-            game_start_stage(g.stage_variant);
+            if (variant_is_last_word(g.stage_variant)) {
+                game_reset_to_title();
+                g.mode = Mode::ExtraSelect;
+            } else {
+                game_start_stage(g.stage_variant);
+            }
         }
         return;
     }
     if (g.mode == Mode::Clear) {
         g.clear_frame++;
+        if (variant_is_last_word(g.stage_variant)) {
+            if (in.pressed && g.clear_frame > 30) {
+                game_reset_to_title();
+                g.mode = Mode::ExtraSelect;
+            }
+            return;
+        }
+        if (variant_is_practice(g.stage_variant)) {
+            // Spell practice loops: retry automatically after a short beat
+            // (or immediately on tap), keeping the same card script.
+            if (g.clear_frame > 150 || (in.pressed && g.clear_frame > 30)) {
+                game_start_stage(g.stage_variant);
+            }
+            return;
+        }
         if (in.pressed && g.clear_frame > 60) {
-            int next = 0;
+            // Advance along the canonical route, carrying score/lives/power.
+            // 4A (Reimu) vs 4B (Marisa) follows team as in msg4* assignments;
+            // 6A vs 6B is chosen by Time Orbs (original hour-clock dependency).
             const int cur = g.stage_variant;
-            if (cur >= 1 && cur <= 3) next = cur + 1;
+            const int team = g.character < 4 ? g.character : (g.character - 4) / 2;
+            int next = 0;
+            if (cur == 1) next = 2;
+            else if (cur == 2) next = 3;
+            else if (cur == 3) next = (team == 0 || team == 3) ? 4 : 104;
             else if (cur == 4 || cur == 104) next = 5;
-            else if (cur >= 5 && cur <= 7) next = cur + 1;
-            if (next >= 1 && next <= 8) {
-                const int character = g.character;
-                game_start_stage(next);
-                g.character = character;
-                shots_reset(g);
-                if (g.character < 4) {
-                    g.shot_data[0] = g.assets.sht[g.character * 2];
-                    g.shot_data[1] = g.assets.sht[g.character * 2 + 1];
-                } else {
-                    const int k = g.character - 4;
-                    g.shot_data[0] = g.shot_data[1] =
-                        (k < 8) ? g.assets.sht[k] : nullptr;
-                }
-                shots_load(g);
+            else if (cur == 5) next = g.time_orbs >= 3000 ? 7 : 6;
+            else if (cur == 6 || cur == 7) next = 8;   // then EXTRA stage
+            if (next != 0) {
+                game_start_stage_keep(next);
             } else {
                 game_reset_to_title();
             }
@@ -2853,14 +2950,16 @@ void draw_difficulty_select(Game &g)
 void draw_extra_select(Game &g)
 {
     const Font &font = g.assets.font;
-    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen, 0, 0);
-    gfx_text_center(font, "EXTRA / LAST WORD", kScreenW / 2, 80, C_MAGENTA, 2);
+    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen,
+             0, 0);
+    gfx_text_center(font, "EXTRA / LAST WORD", kScreenW / 2, 72, C_MAGENTA, 2);
+    draw_button(30, 120, 400, 56, "EXTRA STAGE (MOKOU)", C_CYAN, 2);
     static const char *const kNames[6] = {
-        "ALICE", "REMILIA", "SAKUYA", "YOUMU", "YUYUKO", "YUKARI",
+        "ALICE LW", "REMILIA LW", "SAKUYA LW", "YOUMU LW", "YUYUKO LW", "YUKARI LW",
     };
     for (int i = 0; i < 6; ++i) {
         const int row = i / 2, col = i % 2;
-        draw_button(20 + col * 220, 140 + row * 84, 200, 70, kNames[i], C_MAGENTA, 2);
+        draw_button(20 + col * 220, 196 + row * 66, 200, 56, kNames[i], C_MAGENTA, 2);
     }
     draw_button(130, 404, 200, 44, "BACK", C_WHITE, 2);
 }
@@ -2868,15 +2967,15 @@ void draw_extra_select(Game &g)
 void draw_practice_select(Game &g)
 {
     const Font &font = g.assets.font;
-    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen, 0, 0);
-    gfx_text_center(font, "SPELL PRACTICE", kScreenW / 2, 75, C_YELLOW, 2);
-    static const char *const kNames[8] = {
-        "STAGE 1", "STAGE 2", "STAGE 3", "STAGE 4",
-        "STAGE 5", "STAGE 6", "STAGE 7", "STAGE 8",
-    };
-    for (int i = 0; i < 8; ++i) {
-        const int row = i / 2, col = i % 2;
-        draw_button(20 + col * 220, 130 + row * 66, 200, 54, kNames[i], C_YELLOW, 2);
+    gfx_blit(g.assets.bg_dim.pix != nullptr ? g.assets.bg_dim : g.assets.bg_screen,
+             0, 0);
+    gfx_text_center(font, "SPELL PRACTICE", kScreenW / 2, 92, C_YELLOW, 2);
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            const int route = row * 3 + col;
+            draw_button(20 + col * 145, 156 + row * 70, 130, 54,
+                        stage_route_label(route), C_YELLOW, 1);
+        }
     }
     draw_button(130, 404, 200, 44, "BACK", C_WHITE, 2);
 }
@@ -2889,7 +2988,7 @@ void draw_stage_select(Game &g)
     gfx_text_center(font, "STAGE SELECT", kScreenW / 2, 100, C_WHITE, 2);
     static const char *const kLabels[9] = {
         "STAGE 1", "STAGE 2", "STAGE 3", "STAGE 4A", "STAGE 4B", "STAGE 5",
-        "STAGE 6", "STAGE 7", "STAGE 8",
+        "STAGE 6A", "STAGE 6B", "EXTRA",
     };
     for (int row = 0; row < 3; ++row) {
         for (int col = 0; col < 3; ++col) {
@@ -3138,7 +3237,12 @@ void game_render(uint16_t *framebuffer)
         gfx_text_center(font, buffer, kScreenW / 2, 294, C_MAGENTA, 1);
         snprintf(buffer, sizeof(buffer), "POINT VALUE %d", g.point_value);
         gfx_text_center(font, buffer, kScreenW / 2, 316, C_WHITE, 1);
-        gfx_text_center(font, "TOUCH TO CONTINUE", kScreenW / 2, 380, C_CYAN, 1);
+        const char *hint = variant_is_last_word(g.stage_variant)
+                               ? "TOUCH FOR MENU"
+                               : (variant_is_practice(g.stage_variant)
+                                      ? "RETRYING..."
+                                      : "TOUCH TO CONTINUE");
+        gfx_text_center(font, hint, kScreenW / 2, 380, C_CYAN, 1);
     }
 }
 
@@ -3170,6 +3274,16 @@ const char *game_debug_summary(char *buffer, size_t size)
              g.captured_spells, g.spell_attempts[0] + g.captured_spells * 0,
              g.spell_name != nullptr ? g.spell_name : "-", g.dlg.active,
              g.dlg.message, g.dlg.selecting, g.dlg.selected);
+    {
+        int ps = 0;
+        for (int i = 0; i < kMaxPlayerShots; ++i) if (g.pshots[i].state != 0) ps++;
+        const size_t used = strlen(buffer);
+        snprintf(buffer + used, size > used ? size - used : 0,
+                 " ps=%d o0=%.0f,%.0f o2=%.0f,%.0f o2st=%d", ps,
+                 double(g.player.options[0][0]), double(g.player.options[0][1]),
+                 double(g.player.options[2][0]), double(g.player.options[2][1]),
+                 int(g.player.option_state[2]));
+    }
     if (g.stage_variant >= 1) {
         const size_t used = strlen(buffer);
         if (used + 3 < size) {
@@ -3191,17 +3305,18 @@ const char *game_debug_summary(char *buffer, size_t size)
 const char *game_bgm_name()
 {
     static const char *const kTitle = "th08_01.wav";
+    // Rows follow stage route 0..8: 1,2,3,4A,4B,5,6A,6B,EX (from stage*.std), 9 = Last Word.
     static const char *const kStage[][3] = {
-        {"th08_00.wav", "th08_03.wav", nullptr},   // stage 1
-        {"th08_04.wav", "th08_05.wav", nullptr},   // stage 2
-        {"th08_06.wav", "th08_07.wav", nullptr},   // stage 3
-        {"th08_08.wav", "th08_09.wav", nullptr},   // stage 4A
-        {"th08_08.wav", "th08_10.wav", nullptr},   // stage 4B
-        {"th08_11.wav", "th08_12.wav", nullptr},   // stage 5
-        {"th08_13.wav", "th08_14.wav", "th08_13b.wav"},  // stage 6
-        {"th08_13.wav", "th08_15.wav", "th08_13b.wav"},  // stage 7
-        {"th08_18.wav", "th08_19.wav", nullptr},   // stage 8
-        {"th08_16.wav", "th08_20.wav", "th08_20.wav"},   // extra / last word
+        {"th08_00.wav", "th08_03.wav", nullptr},        // 1
+        {"th08_04.wav", "th08_05.wav", nullptr},        // 2
+        {"th08_06.wav", "th08_07.wav", nullptr},        // 3
+        {"th08_08.wav", "th08_09.wav", nullptr},        // 4A
+        {"th08_08.wav", "th08_10.wav", nullptr},        // 4B
+        {"th08_11.wav", "th08_12.wav", nullptr},        // 5
+        {"th08_13.wav", "th08_14.wav", "th08_13b.wav"}, // 6A (Eirin)
+        {"th08_13.wav", "th08_15.wav", "th08_13b.wav"}, // 6B (Kaguya)
+        {"th08_18.wav", "th08_19.wav", nullptr},        // EX (Mokou)
+        {"th08_16.wav", "th08_20.wav", "th08_20.wav"},  // Last Word
     };
     const Game &g = *s_game;
     const Mode m = g.mode;
@@ -3209,15 +3324,8 @@ const char *game_bgm_name()
         m != Mode::Clear) {
         return kTitle;
     }
-    const int v = g.stage_variant;
-    int row = 0;
-    if (v >= 21) row = 9;
-    else if (v >= 11 && v <= 18) {
-        const int st = v - 10;               // 1..8
-        row = st == 4 ? 3 : (st >= 5 ? st : st - 1);
-    }
-    else if (v == 104) row = 4;
-    else if (v >= 1 && v <= 8) row = v == 4 ? 3 : (v >= 5 ? v : v - 1);
+    const int route = variant_stage_route(g.stage_variant);
+    const int row = route >= 0 ? route : 9;
     const int slot = g.music_slot < 0 ? 0 : (g.music_slot > 2 ? 2 : g.music_slot);
     const char *name = kStage[row][slot];
     if (name == nullptr) name = slot == 2 ? kStage[row][1] : kStage[row][0];

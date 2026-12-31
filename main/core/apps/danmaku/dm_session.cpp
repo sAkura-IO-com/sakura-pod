@@ -44,6 +44,11 @@ constexpr size_t kFrameBytes = size_t(kWidth) * kHeight * 2;
 constexpr int64_t kTickUs = 16666;
 constexpr const char *kSdPackPath = "/sdcard/th08/game_pack.bin";
 constexpr const char *kHighScoreKey = "dm_hi";
+// Full pack is ~10.4 MB. Allow SD packs up to 14 MB as long as PSRAM can hold
+// the file plus a 2 MB reserve for framebuffers / game state; otherwise fall
+// back to the embedded pack (which may be smaller on features).
+constexpr size_t kMaxSdPackBytes = 14u * 1024u * 1024u;
+constexpr size_t kSdPackPsramReserve = 2u * 1024u * 1024u;
 
 std::atomic_bool s_active{false};
 std::atomic_bool s_stop{false};
@@ -102,6 +107,8 @@ void save_high_worker(void *arg)
     pod_config_set_int(kHighScoreKey, int32_t(value));
 }
 
+bool load_embedded_pack(PackView &out, const char *reason);
+
 bool load_pack(PackView &out)
 {
     FILE *file = std::fopen(kSdPackPath, "rb");
@@ -109,12 +116,17 @@ bool load_pack(PackView &out)
         std::fseek(file, 0, SEEK_END);
         const long length = std::ftell(file);
         std::fseek(file, 0, SEEK_SET);
-        if (length > 4096 && length < 8 * 1024 * 1024) {
-            void *buffer = heap_caps_malloc(size_t(length), MALLOC_CAP_SPIRAM);
+        const size_t len = length > 0 ? size_t(length) : 0;
+        const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+        const size_t psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+        if (len > 4096 && len <= kMaxSdPackBytes &&
+            psram_largest > len + kSdPackPsramReserve &&
+            psram_free > len + kSdPackPsramReserve) {
+            void *buffer = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
             if (buffer != nullptr) {
-                const size_t read = std::fread(buffer, 1, size_t(length), file);
+                const size_t read = std::fread(buffer, 1, len, file);
                 std::fclose(file);
-                if (read == size_t(length)) {
+                if (read == len) {
                     out.data = static_cast<const uint8_t *>(buffer);
                     out.size = read;
                     out.owned = buffer;
@@ -124,18 +136,26 @@ bool load_pack(PackView &out)
                 heap_caps_free(buffer);
             } else {
                 std::fclose(file);
+                ESP_LOGW(TAG, "PSRAM alloc failed for SD pack (%u bytes)", unsigned(len));
             }
         } else {
             std::fclose(file);
+            ESP_LOGW(TAG, "skip SD pack (%u bytes): psram free=%u largest=%u",
+                     unsigned(len), unsigned(psram_free), unsigned(psram_largest));
         }
     }
+    return load_embedded_pack(out, "embedded fallback");
+}
+
+bool load_embedded_pack(PackView &out, const char *reason)
+{
     size_t embedded_size = 0;
     const unsigned char *embedded = danmaku_embedded_pack(&embedded_size);
     if (embedded != nullptr && embedded_size > 4096) {
         out.data = embedded;
         out.size = embedded_size;
         out.owned = nullptr;
-        ESP_LOGI(TAG, "pack from flash (%u bytes)", unsigned(embedded_size));
+        ESP_LOGI(TAG, "pack from flash (%u bytes, %s)", unsigned(embedded_size), reason);
         return true;
     }
     set_error("缺少游戏资源包：请把 game_pack.bin 放到 /sdcard/th08/");
@@ -291,8 +311,21 @@ extern "C" bool danmaku_session_run(void)
     esp_lcd_touch_handle_t touch_handle = touch_get_handle();
     const char *pack_memory = pack.owned != nullptr ? "sd" : "flash";
 
-    if (frames[0] != nullptr && frames[1] != nullptr &&
-        dm::game_init(pack.data, pack.size)) {
+    bool pack_ready = false;
+    if (frames[0] != nullptr && frames[1] != nullptr) {
+        pack_ready = dm::game_init(pack.data, pack.size);
+        if (!pack_ready && pack.owned != nullptr) {
+            ESP_LOGW(TAG, "SD pack init failed; falling back to embedded pack");
+            dm::game_shutdown();
+            heap_caps_free(pack.owned);
+            pack.owned = nullptr;
+            pack_memory = "flash";
+            if (load_embedded_pack(pack, "after SD init failure")) {
+                pack_ready = dm::game_init(pack.data, pack.size);
+            }
+        }
+    }
+    if (pack_ready) {
         StoredConfig cfg;
         if (deep_worker_call(load_config_worker, &cfg)) {
             const int32_t saved_high = cfg.high_score;
