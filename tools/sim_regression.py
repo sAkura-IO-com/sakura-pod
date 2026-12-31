@@ -130,11 +130,11 @@ def main() -> int:
     # 4. Long-run main routes: genuine clear (bosses dead, not timeout)
     for v in (1, 2, 3, 4, 104, 5, 6, 7, 8):
         out = run(pack, "--stage", str(v), "--diff", "2", "--autoplay", "--frames", "120000", "--prefix", str(tmp))
-        clears = re.findall(r"frame=(\d+) mode=7 frame=(\d+)", out)
+        clears = re.findall(r'mode=7 frame=(\d+)', out)
         c.check(bool(clears), f"route v={v} never cleared (120k frames)")
         c.check("unsupported" not in out, f"route v={v} unsupported op")
         if clears:
-            gframe = int(clears[-1][1])
+            gframe = int(clears[-1])
             # Must not have been cleared by a wall-clock cut (old 200s = 12000).
             c.check(gframe != 12001, f"route v={v} cleared by timeout")
             # Last boss alive flag must be 0 by the time it clears (bl==0).
@@ -144,18 +144,16 @@ def main() -> int:
     # 5. Cross-stage keep: force clear via playing stage 1 with strong autoplay is slow;
     #    use tap on Clear screen after stage 1 completes in long run instead.
     out = run(pack, "--stage", "1", "--diff", "2", "--autoplay", "--frames", "20000", "--prefix", str(tmp))
-    m = re.search(r"frame=(\d+) mode=7", out)
+    m = re.search(r"^frame=(\d+) [^\n]* mode=7", out, re.M)
     if c.check(m is not None, "stage 1 clear for carry test"):
         clear_frame = int(m.group(1))
         tap_at = clear_frame + 200
         out2 = run(pack, "--stage", "1", "--diff", "2", "--autoplay", "--frames", str(tap_at + 600),
                    "--tap", f"{tap_at},230,200", "--prefix", str(tmp))
-        after = [l for l in out2.splitlines() if l.startswith("frame=") and int(l.split()[0].split("=")[1]) >= tap_at]
-        # First summary line after tap should show stage 2 (game frame small, dlg or tl eb=1) with carried score
-        lines_after = [l for l in out2.splitlines() if l.startswith("frame=")]
-        idx = next((i for i, l in enumerate(lines_after) if f"frame={tap_at + (60 - tap_at % 60) % 60} " in l), None)
-        nxt = lines_after[idx] if idx is not None else (lines_after[-1] if lines_after else "")
-        c.check("eb=1 " in nxt, f"tap after clear did not start stage 2: {nxt[:90]}")
+        c.check("stage start variant=2" in out2, "tap after clear did not start stage 2")
+        lines_after = [l for l in out2.splitlines() if l.startswith("frame=") and "stage start" not in l]
+        idx = next((i for i, l in enumerate(lines_after) if int(l.split()[0].split("=")[1]) >= tap_at), None)
+        nxt = lines_after[idx + 1] if idx is not None and idx + 1 < len(lines_after) else (lines_after[-1] if lines_after else "")
         sc = int(re.search(r"score=(\d+)", nxt).group(1)) if re.search(r"score=(\d+)", nxt) else 0
         c.check(sc > 1000, f"score not carried into stage 2 (score={sc})")
 

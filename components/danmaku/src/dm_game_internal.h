@@ -52,6 +52,29 @@ void shots_render(Game &g);
 void *game_owned_alloc(size_t size);
 int game_save_diff_index(const Game &g);
 
+// Shared helpers used by ECL and gameplay code.
+const Sprite *ecl_bullet_sprite(Game &g, int type, int color);
+uint8_t ecl_bullet_radius(int type);
+void game_emit_se(Game &g, int id, int pan);
+int game_emit_se_consume(Game &g, SeEvent *out, int max);
+void game_emit_se_at(Game &g, int id, float ecl_x);
+void game_damage_player(Game &g);
+void game_screen_effect(Game &g, int type, int duration, int a, int b, int c, uint32_t color);
+void game_start_spell_bg(Game &g, int variant);
+void game_end_spell_bg(Game &g);
+void game_is_player_youkai_decl();
+
+bool game_is_player_youkai(const Game &g);
+int fx_owner_ring_count(const Game &g, int ecl_slot);
+void game_spawn_effect(Game &g, int kind, int count, uint32_t color_argb,
+                       float p3, float p4, float p5,
+                       float ecl_x, float ecl_y, int owner_ecl_slot,
+                       float target_radius);
+bool ecl_fx_owner_pos(Game &g, int ecl_slot, float &sx, float &sy, uint32_t &flags);
+void ecl_defeat_bosses(Game &g);
+void ecl_spell_ring_pos(Game &g, float &sx, float &sy);
+void bullet_extras_activate(Game &g, Bullet &b);
+
 /* Dialogue (compiled msg*.dat programmes) -------------------------------- */
 bool dlg_available(const Game &g);
 bool dlg_active(const Game &g);

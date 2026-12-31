@@ -70,7 +70,7 @@ const char *const kBossSpell[4] = {
 
 Game *s_game = nullptr;
 float s_sin[1024];
-static void *s_owned[32];
+static void *s_owned[64];
 static int s_owned_count = 0;
 static const uint8_t *s_loaded_pack = nullptr;
 static size_t s_loaded_size = 0;
@@ -135,6 +135,12 @@ float fsin(float degrees)
 }
 
 float fcos(float degrees) { return fsin(degrees + 90.0f); }
+float rnd_unit()
+{
+    static uint32_t st = 0x9E3779B9u;
+    st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+    return float(st & 0xFFFFFFu) / float(0x1000000u);
+}
 
 float aim_at(const Game &g, float x, float y)
 {
@@ -149,7 +155,7 @@ float aim_at(const Game &g, float x, float y)
 void *game_owned_alloc(size_t size)
 {
     void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (p != nullptr && s_owned_count < 32) s_owned[s_owned_count++] = p;
+    if (p != nullptr && s_owned_count < 64) s_owned[s_owned_count++] = p;
     return p;
 }
 
@@ -347,6 +353,8 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         }
         memcpy(bg, a.bg_screen.pix, bg_bytes);
         a.bg_ram = bg;
+    g.bg_tinted_ram = static_cast<uint16_t *>(
+        game_owned_alloc(size_t(kScreenW) * size_t(kScreenW) * 2));
         a.bg_screen.pix = bg;
         s_bg1_ram = bg;
 
@@ -518,13 +526,14 @@ void add_bullet_ex(Game &g, float x, float y, float angle, float speed,
     b.reisen = 0;
     b.ex_flags = 0;
     b.ex_bflags = 0;
-    b.ex_count = 0;
     b.ex_cur = 0;
-    b.ex_timer = 0;
-    b.ex_timer2 = 0;
-    b.ex_counter = 0;
-    b.ex_vx = 0;
-    b.ex_vy = 0;
+    b.ex_chain = -1;
+    b.ex_despawn_prot = 0;
+    b.ex_despawn_cnt = 0;
+    b.transform_sound = 25;
+    b.ex_state = 1;
+    b.dissolve_timer = 0;
+    memset(b.ex_st, 0, sizeof(b.ex_st));
 }
 
 void add_bullet(Game &g, float x, float y, float angle, float speed,
@@ -711,6 +720,31 @@ void game_reset_to_title()
     g.spell_name = nullptr;
     g.dragging = false;
     g.player.focus = false;
+    g.ex_chain_used = 0;
+    g.ex_chain_next = 0;
+    g.spell_flags = 0;
+    g.game_flags = game_is_practice_variant(g.stage_variant) ? 0x4000u : 0u;
+    g.world_paused = false;
+    g.last_spell_timer = 0;
+    g.blindness_color = 0;
+    g.blindness_radius = 0.0f;
+    g.clock_alpha = (variant_stage_route(g.stage_variant) >= 0 &&
+                     variant_stage_route(g.stage_variant) < 8) ? 255 : 0;
+    g.clock_ding_timer = 0;
+    g.spell_bg_mode = 0;
+    g.boss_lives_display = 0;
+    g.announce_timer = 0;
+    g.spell_banner_hidden = false;
+    g.spell_time700 = 0;
+    g.bg_tint = g.applied_bg_tint = 0;
+    g.extra_reemit_count = 0;
+    g.extra_template_swaps = 0;
+    for (int i = 0; i < 2; ++i) g.screen_fx[i].type = -1;
+    for (int i = 0; i < 96; ++i) g.fx[i].kind = 0;
+    for (int i = 0; i < 8; ++i) {
+        g.spell_segment_start[i] = 0;
+        g.spell_segment_end[i] = 0;
+    }
     if (g.assets.bg_ram != nullptr) {
         g.assets.bg_ram = s_bg1_ram;
         g.assets.bg_screen.pix = s_bg1_ram;
@@ -723,6 +757,8 @@ void game_start_stage(int variant)
     game_reset_to_title();
     g.mode = Mode::Playing;
     g.stage_variant = variant;
+    g.game_flags = game_is_practice_variant(variant) ? 0x4000u : 0u;
+    g.clock_alpha = (variant_stage_route(variant) >= 0 && variant_stage_route(variant) < 8) ? 255 : 0;
     g.music_slot = 0;
     g.stage_intro = 0;
     g.score = 0;
@@ -910,7 +946,12 @@ void player_bomb(Game &g)
 {
     Player &p = g.player;
     if (p.death_timer > 0 || p.bomb_active) return;
+    if (g.last_spell_timer > 0) return;
     const bool deathbomb = p.predead_timer > 0;
+    if (!deathbomb && (g.game_flags & 0x4180u) != 0) {
+        game_emit_se(g, 41, 0);
+        return;
+    }
     if (p.bombs <= 0) return;
     if (deathbomb) {
         if (p.bombs < 2) {
@@ -936,7 +977,10 @@ void player_bomb(Game &g)
     clear_enemy_bullets(g, false);
     spawn_burst(g, p.x, p.y, deathbomb ? C_MAGENTA : C_CYAN, 24, 7.5f);
     ecl_subtract_rank(200);
-    if (g.spell_active) g.spell_captured = 0;
+    if (g.spell_active) {
+        g.spell_captured = 0;
+        g.spell_flags = ((g.spell_flags & ~4u) & ~128u) | ((g.spell_flags & 1u) << 7);
+    }
 }
 
 void bomb_tick(Game &g)
@@ -959,7 +1003,9 @@ void bomb_tick(Game &g)
         for (int i = 0; i < kMaxEnemies; ++i) {
             Enemy &e = g.enemies[i];
             if (!e.alive) continue;
-            e.hp -= prof.damage;
+            if (e.ecl_slot >= 0 && ((e.ecl_flags & 0x40u) == 0 || e.ecl_frozen ||
+                                       (e.ecl_flags & 0x10u) != 0)) continue;
+            if (e.ecl_slot < 0 || (e.ecl_flags & 0x8u) != 0) e.hp -= prof.damage;
             e.flash = 4;
         }
         g.sfx_seq[SFX_HIT]++;
@@ -1053,6 +1099,7 @@ void kill_player_force(Game &g);
 
 void kill_player_force(Game &g)
 {
+    g.world_paused = false;
     if (g.player.death_timer > 0) return;
     spawn_burst(g, g.player.x, g.player.y, C_RED, 14, 5.0f);
     g.sfx_seq[SFX_PLAYER_DEATH]++;
@@ -1081,6 +1128,16 @@ void kill_player(Game &g)
 {
     if (g.player.invuln > 0 || g.player.death_timer > 0) return;
     if (g.player.bomb_active) return;
+    if ((g.game_flags & 0x180u) != 0 && g.last_spell_timer <= 0) {
+        const int dur = game_is_practice_variant(g.stage_variant) ? 40 : 120;
+        g.last_spell_timer = dur;
+        g.player.invuln = dur + 60;
+        return;
+    }
+    if (g.spell_active) {
+        g.spell_captured = 0;
+        g.spell_flags &= ~4u;
+    }
     // Death-bomb window: length comes from the character's .sht
     // (ShotProfile.deathbomb_limit: 18 for Reimu, 10 Marisa/Sakuya, 12 Youmu).
     if (g.player.bombs > 0) {
@@ -1203,7 +1260,7 @@ void update_enemies(Game &g)
                 e.vy = 0;
             }
         } else if (e.state == 1) {
-            if (e.pattern == P_ECL) {
+            if (e.ecl_slot >= 0) {
                 // Position and behaviour are driven by the ECL runtime.
             } else if (e.boss) {
                 update_boss(g, e);
@@ -1227,10 +1284,14 @@ void update_enemies(Game &g)
         if (!e.alive) continue;
         if (!e.boss && (e.y > kScreenH + 60.0f || e.y < -140.0f ||
                         e.x < -80.0f || e.x > kScreenW + 80.0f)) {
-            e.alive = 0;
+            if (e.ecl_slot < 0 ||
+                ((e.ecl_flags & 0x10000000u) == 0 && (e.ecl_flags & 0x1000000u) != 0)) {
+                e.alive = 0;
+            }
         }
-        if (e.hp <= 0 && e.alive) {
-            if (e.pattern == P_ECL) {
+        if (e.hp <= 0 && e.alive &&
+            !(e.ecl_slot >= 0 && ((e.ecl_flags2 & 0x48u) != 0 || e.ecl_frozen))) {
+            if (e.ecl_slot >= 0) {
                 ecl_enemy_defeated(g, e);
             } else if (e.boss) {
                 boss_advance(g, e);
@@ -1257,159 +1318,386 @@ constexpr float kPi = 3.14159265358979f;
 constexpr float kExScale = float(kScreenW) / 448.0f;
 constexpr float kExOff = (float(kScreenW) - 384.0f * kExScale) * 0.5f;
 
+namespace {
+
+constexpr float kExPi = 3.1415927410125732f;
+constexpr float kExTau = 6.2831854820251465f;
+constexpr float kExRadToDeg = 180.0f / kExPi;
+
+float wrap_deg(float a)
+{
+    int it = 0;
+    while (a > 180.0f) { a -= 360.0f; if (it++ > 32) break; }
+    while (a < -180.0f) { a += 360.0f; if (it++ > 32) break; }
+    return a;
+}
+
+inline void set_vel(Bullet &b, float deg, float sp)
+{
+    b.vx = fcos(deg) * sp;
+    b.vy = fsin(deg) * sp;
+}
+
+inline bool bullet_in_view_ex(const Bullet &b)
+{
+    const float hw = (b.spr != nullptr ? float(b.spr->w) : 16.0f) * 0.5f / kExScale;
+    const float hh = (b.spr != nullptr ? float(b.spr->h) : 16.0f) * 0.5f / kExScale;
+    const float ex = (b.x - kExOff) / kExScale;
+    const float ey = b.y / kExScale;
+    return ex >= -hw && ex <= 384.0f + hw && ey >= -hh && ey <= 448.0f + hh;
+}
+
+inline int bullet_pan(const Bullet &b)
+{
+    const float ex = (b.x - kExOff) / kExScale;
+    return int((ex - 192.0f) * 1000.0f / 192.0f);
+}
+
+void extra_tsound(Game &g, const Bullet &b)
+{
+    if (b.transform_sound >= 0) game_emit_se(g, b.transform_sound, 0);
+}
+
+const ExtraChain *bullet_chain(const Game &g, const Bullet &b)
+{
+    if (b.ex_chain < 0 || b.ex_chain >= 256) return nullptr;
+    return &g.ex_chain_pool[b.ex_chain];
+}
+
+// BulletPattern::pattern_calc (radians for angles, ECL px for speeds).
+void pattern_calc(int pattern, int count, int layers, float angle, float spread,
+                  float speed, float end_speed, int index, int layer, float aim,
+                  float rnd01, float &out_a, float &out_s)
+{
+    out_s = layers < 2 ? speed : speed - (speed - end_speed) * float(layer) / float(layers);
+    out_a = 0.0f;
+    auto ring = [&]() { return float(layer) * spread + angle + (float(index) * kExTau / float(count)) + 0.0f; };
+    // Note: `ring()` in original includes `index*TAU/count + out_a` where out_a was
+    // just computed in the ring-expression for case 2/3/7; mirror exact formulas:
+    auto ring_off = [&](float base_a) { return float(index) * kExTau / float(count) + base_a; };
+    (void)ring;
+    switch (pattern) {
+        case 0:
+        case 1: {
+            float v = (count & 1) ? float((index + 1) / 2) * spread
+                                  : (spread * 0.5f + float(index / 2) * spread);
+            if (index & 1) v = -v;
+            out_a = (pattern == 0 ? aim : 0.0f) + v + angle;
+            break;
+        }
+        case 2:
+            out_a = aim;
+            [[fallthrough]];
+        case 3:
+            out_a = ring_off(out_a) + float(layer) * spread + angle;
+            // In reference `ring()` = layer*spread + angle + (index*TAU/count + out_a)
+            // and for case 3 out_a is 0; for case 2 fallthrough out_a == aim.
+            break;
+        case 4:
+            out_a = aim;
+            [[fallthrough]];
+        case 5:
+            out_a = (kExPi / float(count)) + out_a;
+            out_a = (float(index) * kExTau / float(count)) + out_a + angle;
+            break;
+        case 6:
+            out_a = rnd01 * (angle - spread) + spread;
+            break;
+        case 7:
+            out_s = rnd01 * (speed - end_speed) + end_speed;
+            out_a = ring_off(out_a) + float(layer) * spread + angle;
+            break;
+        case 8:
+            out_a = rnd01 * (angle - spread) + spread;
+            out_s = rnd01 * (speed - end_speed) + end_speed;
+            break;
+        default:
+            break;
+    }
+}
+
+void reemit_from_bullet(Game &g, Bullet &b, const BulletExtraDef &d)
+{
+    if (b.ex_cur >= 17) return;
+    const ExtraChain *ch = bullet_chain(g, b);
+    if (ch == nullptr) return;
+    const uint32_t pk = uint32_t(d.ia);
+    const int pattern = int((pk >> 24) & 127);
+    const int sprite = int((pk >> 16) & 255);
+    const int color = int((pk >> 8) & 255);
+    const int extra_index = int(pk & 255);
+    const int count = d.ib;
+    const float speed = d.fa, end_speed = d.fb;
+    const BulletExtraDef &nx = ch->slot[b.ex_cur + 1];
+    const int layers = nx.ia;
+    const uint32_t cflags = uint32_t(nx.ib);
+    const float angle = nx.fa, spread = nx.fb;
+    const int n_count = count < 1 ? 1 : (count > 128 ? 128 : count);
+    const int n_layers = layers < 1 ? 1 : (layers > 8 ? 8 : layers);
+    const float aim = atan2f(g.player.y - b.y, g.player.x - b.x);
+    const int stype = sprite < 11 ? sprite : (sprite % 11);
+    const Sprite *spr = ecl_bullet_sprite(g, stype, color);
+    const uint8_t radius = ecl_bullet_radius(stype);
+
+    for (int layer = 0; layer < n_layers; ++layer) {
+        for (int idx = 0; idx < n_count; ++idx) {
+            float out_a = 0, out_s = 0;
+            // Match reference `ring()` which reads `out_a` after assignment:
+            // in reference code out_a is computed by the ring() lambda capturing out_a.
+            pattern_calc(pattern, n_count, n_layers, angle, spread, speed, end_speed,
+                         idx, layer, aim, rnd_unit(), out_a, out_s);
+            if (g.bullet_count >= kMaxBullets) continue;
+            const int before = g.bullet_count;
+            add_bullet_ex(g, b.x, b.y, out_a * kExRadToDeg, out_s * kExScale, 0, 0,
+                          spr, radius, BF_GRAZE, 0);
+            if (g.bullet_count <= before) continue;
+            Bullet &cb = g.bullets[before];
+            cb.ex_chain = b.ex_chain;
+            cb.ex_bflags = cflags;
+            cb.ex_cur = uint16_t(extra_index > 18 ? 18 : (extra_index < 0 ? 0 : extra_index));
+            cb.transform_sound = -1;   // split bullets default transform_sound -1
+            bullet_extras_activate(g, cb);
+        }
+    }
+    g.extra_reemit_count++;
+}
+
+}  // namespace
+}  // namespace
+
 void bullet_extras_activate(Game &g, Bullet &b)
 {
-    (void)g;
-    while (b.ex_cur < b.ex_count) {
-        const BulletExtraDef &d = b.ex_defs[b.ex_cur];
-        if (d.flags == 0) return;
-        if (d.mode == 0 && b.ex_flags != 0) return;
-        if (d.flags == 0x2000) {
-            // Despawn protection: keep the bullet alive off-screen for N frames.
-            b.despawn_protect = uint16_t(d.ia < 0 ? 0 : d.ia);
-            b.ex_cur++;
+    const ExtraChain *ch = bullet_chain(g, b);
+    if (ch == nullptr) return;
+    while (b.ex_cur < 18) {
+        const BulletExtraDef &d = ch->slot[b.ex_cur];
+        const uint32_t flag = d.flags;
+        if (flag == 0 || (d.mode == 0 && b.ex_flags != 0)) return;
+        if ((b.ex_bflags & flag) == 0) {
+            ++b.ex_cur;
             continue;
         }
-        if (d.flags == 0x80000 || d.flags == 0x4000 || d.flags == 0x1000000) {
-            // Sound-only / template / re-emit extras: not modelled visually.
-            b.ex_cur++;
-            continue;
+        switch (flag) {
+            case 1:
+                b.ex_flags |= 1u;
+                b.ex_st[0].cur = 0;
+                break;
+            case 0x10: {
+                b.ex_flags |= flag;
+                ExtraState &s = b.ex_st[1];
+                s.fa = d.fa;
+                s.fb = d.fb > -990.0f ? d.fb : (b.angle / kExRadToDeg);
+                s.cur = 0;
+                s.ia = d.ia;
+                const float sp = s.fa * kExScale;
+                const float ad = s.fb * kExRadToDeg;
+                s.vx = fcos(ad) * sp;
+                s.vy = fsin(ad) * sp;
+                if (b.ex_cur != 0) extra_tsound(g, b);
+                break;
+            }
+            case 0x20:
+                b.ex_flags |= flag;
+                b.ex_st[2].fa = d.fa;
+                b.ex_st[2].fb = d.fb;
+                b.ex_st[2].cur = 0;
+                b.ex_st[2].ia = d.ia;
+                if (b.ex_cur != 0) extra_tsound(g, b);
+                break;
+            case 0x40:
+            case 0x80:
+            case 0x100: {
+                b.ex_flags |= flag;
+                ExtraState &s = b.ex_st[3];
+                s.fb = d.fa * kExRadToDeg;   // angle parameter (degrees)
+                s.fa = d.fb > -999.0f ? d.fb * kExScale : b.speed;   // speed parameter
+                s.cur = 0;
+                s.ia = d.ia;
+                s.ib = d.ib;
+                s.ic = 0;
+                break;
+            }
+            case 0x400:
+            case 0x800: {
+                ExtraState &s = b.ex_st[4];
+                b.ex_flags |= flag;
+                s.fa = d.fa >= 0.0f ? d.fa * kExScale : b.speed;
+                s.ib = d.ia;
+                s.ic = 0;
+                break;
+            }
+            case 0x2000:
+                b.ex_despawn_prot = d.ia;
+                ++b.ex_cur;
+                continue;
+            case 0x4000: {
+                // Switch bullet template (types[ia], main sprite offset ib).
+                const int ia = d.ia;
+                if (ia < 0 || ia >= 32) return;
+                const int stype = ia < 11 ? ia : (ia % 11);
+                b.spr = ecl_bullet_sprite(g, stype, d.ib);
+                b.r = ecl_bullet_radius(stype);
+                g.extra_template_swaps++;
+                ++b.ex_cur;
+                continue;
+            }
+            case 0x20000:
+                b.ex_flags |= flag;
+                b.ex_st[5].cur = d.ia;
+                break;
+            case 0x40000:
+                b.ex_state = 5;
+                b.dissolve_timer = 18;
+                ++b.ex_cur;
+                return;
+            case 0x80000:
+                game_emit_se(g, d.ia, bullet_pan(b));
+                ++b.ex_cur;
+                continue;
+            case 0x400000:
+            case 0x800000:
+                b.ex_flags |= flag;
+                b.ex_st[6].cur = d.ia;
+                break;
+            case 0x1000000: {
+                const uint32_t pk = uint32_t(d.ia);
+                reemit_from_bullet(g, b, d);
+                b.ex_cur += 2;
+                if (pk & 0x80000000u) {
+                    b.ex_state = 5;
+                    b.dissolve_timer = 18;
+                    return;
+                }
+                continue;
+            }
+            default:
+                break;
         }
-        if ((b.ex_bflags & d.flags) == 0) {
-            b.ex_cur++;
-            continue;
-        }
-        b.ex_flags |= d.flags;
-        b.ex_timer = 0;
-        b.ex_counter = 0;
-        b.ex_vx = 0;
-        b.ex_vy = 0;
-        if (d.flags == 0x10) {
-            const float ang = d.fb > -990.0f ? d.fb : b.angle * (kPi / 180.0f);
-            b.ex_vx = fcos(ang * 180.0f / kPi) * d.fa * kExScale;
-            b.ex_vy = fsin(ang * 180.0f / kPi) * d.fa * kExScale;
-        } else if (d.flags == 0x400000 || d.flags == 0x800000 ||
-                   d.flags == 0x20000) {
-            b.ex_timer2 = uint16_t(d.ia < 0 ? 0 : d.ia);
-        }
-        b.ex_cur++;
+        ++b.ex_cur;
         return;
+    }
+}
+
+namespace {
+namespace {
+
+void extra_step_flag(Game &g, Bullet &b, uint32_t flag)
+{
+    switch (flag) {
+        case 1: {
+            ExtraState &s = b.ex_st[0];
+            if (s.cur <= 16) {
+                const float sp = ((5.0f - float(s.cur) * 5.0f / 16.0f) * kExScale) + b.speed;
+                set_vel(b, b.angle, sp);
+            } else {
+                b.ex_flags ^= 1u;
+            }
+            s.cur++;
+            break;
+        }
+        case 0x10: {
+            ExtraState &s = b.ex_st[1];
+            if (s.cur >= s.ia) b.ex_flags &= ~0x10u;
+            else {
+                b.vx += s.vx;
+                b.vy += s.vy;
+                if (fabsf(b.vx) > 0.0001f || fabsf(b.vy) > 0.0001f) {
+                    b.angle = atan2f(b.vy, b.vx) * kExRadToDeg;
+                }
+            }
+            s.cur++;
+            break;
+        }
+        case 0x20: {
+            ExtraState &s = b.ex_st[2];
+            if (s.cur >= s.ia) b.ex_flags &= ~0x20u;
+            else {
+                b.angle = wrap_deg(b.angle + s.fb * kExRadToDeg);
+                b.speed = s.fa * kExScale + b.speed;
+                set_vel(b, b.angle, b.speed);
+            }
+            s.cur++;
+            break;
+        }
+        case 0x40:
+        case 0x80:
+        case 0x100: {
+            ExtraState &s = b.ex_st[3];
+            float spd;
+            if (s.cur >= s.ia) {
+                extra_tsound(g, b);
+                s.ic++;
+                if (s.ic >= s.ib) b.ex_flags &= ~flag;
+                if (flag == 0x40) b.angle = wrap_deg(b.angle + s.fb);
+                else if (flag == 0x100) b.angle = wrap_deg(s.fb);
+                else b.angle = wrap_deg(aim_at(g, b.x, b.y) + s.fb);
+                spd = b.speed = s.fa;
+                s.cur = 0;
+            } else {
+                const float div = s.ia != 0 ? float(s.ia) : 1.0f;
+                spd = b.speed - float(s.cur) * b.speed / div;
+            }
+            set_vel(b, b.angle, spd);
+            s.cur++;
+            break;
+        }
+        case 0x400:
+        case 0x800:
+        case 0xc00: {
+            if (!bullet_in_view_ex(b)) {
+                extra_tsound(g, b);
+                const float ex = (b.x - kExOff) / kExScale;
+                const float ey = b.y / kExScale;
+                if (ex < 0.0f || ex >= 384.0f) b.angle = wrap_deg(-b.angle - 180.0f);
+                if (ey < 0.0f || (ey >= 448.0f && (b.ex_flags & 0x400u))) {
+                    b.angle = wrap_deg(-b.angle);
+                }
+                b.speed = b.ex_st[4].fa;
+                set_vel(b, b.angle, b.speed);
+                b.ex_st[4].ic++;
+                if (b.ex_st[4].ic >= b.ex_st[4].ib) b.ex_flags &= ~0xc00u;
+            }
+            break;
+        }
+        case 0x400000:
+        case 0x800000: {
+            ExtraState &s = b.ex_st[6];
+            if (flag == 0x400000u) {
+                float ex = (b.x - kExOff) / kExScale;
+                if (ex < 0.0f) ex += 384.0f;
+                else if (ex > 384.0f) ex -= 384.0f;
+                b.x = kExOff + ex * kExScale;
+            } else {
+                float ey = b.y / kExScale;
+                if (ey < 0.0f) ey += 448.0f;
+                else if (ey > 448.0f) ey -= 448.0f;
+                b.y = ey * kExScale;
+            }
+            if (s.cur <= 0) b.ex_flags ^= flag;
+            else s.cur--;
+            break;
+        }
+        case 0x20000: {
+            ExtraState &s = b.ex_st[5];
+            if (s.cur <= 0) b.ex_flags ^= 0x20000u;
+            else s.cur--;
+            break;
+        }
+        default:
+            break;
     }
 }
 
 void bullet_extras_step(Game &g, Bullet &b)
 {
-    if (b.ex_flags == 0 || b.ex_cur == 0) return;
-    const BulletExtraDef &d = b.ex_defs[b.ex_cur - 1];
-    const uint32_t flag = d.flags;
-    const float deg = 180.0f / kPi;
-    if (flag == 1) {
-        if (b.ex_timer <= 16) {
-            const float boost = 5.0f - float(b.ex_timer) * 5.0f / 16.0f;
-            const float sp = boost * kExScale + b.speed;
-            b.vx = fcos(b.angle) * sp;
-            b.vy = fsin(b.angle) * sp;
-        } else {
-            b.ex_flags &= ~1u;
-        }
-        b.ex_timer++;
-    } else if (flag == 0x10) {
-        if (int(b.ex_timer) >= d.ia) {
-            b.ex_flags &= ~0x10u;
-        } else {
-            b.vx += b.ex_vx;
-            b.vy += b.ex_vy;
-            if (fabsf(b.vx) > 0.0001f || fabsf(b.vy) > 0.0001f) {
-                b.angle = atan2f(b.vy, b.vx) * deg;
-            }
-        }
-        b.ex_timer++;
-    } else if (flag == 0x20) {
-        if (int(b.ex_timer) >= d.ia) {
-            b.ex_flags &= ~0x20u;
-        } else {
-            b.angle += d.fb * deg;
-            b.speed += d.fa * kExScale;
-            b.vx = fcos(b.angle) * b.speed;
-            b.vy = fsin(b.angle) * b.speed;
-        }
-        b.ex_timer++;
-    } else if (flag == 0x40 || flag == 0x80 || flag == 0x100) {
-        const float angle_val = d.fa * deg;
-        const float sp = d.fb > -999.0f ? d.fb * kExScale : b.speed;
-        if (int(b.ex_timer) >= d.ia) {
-            b.ex_counter++;
-            if (b.ex_counter >= d.ib) {
-                b.ex_flags &= ~flag;
-            }
-            if (flag == 0x40) {
-                b.angle += angle_val;
-            } else if (flag == 0x100) {
-                b.angle = angle_val;
-            } else {
-                b.angle = aim_at(g, b.x, b.y) + angle_val;
-            }
-            b.speed = sp;
-            b.vx = fcos(b.angle) * sp;
-            b.vy = fsin(b.angle) * sp;
-            b.ex_timer = 0;
-        } else {
-            const float div = d.ia > 0 ? float(d.ia) : 1.0f;
-            const float cur_speed = b.speed - float(b.ex_timer) * b.speed / div;
-            b.vx = fcos(b.angle) * cur_speed;
-            b.vy = fsin(b.angle) * cur_speed;
-        }
-        b.ex_timer++;
-    } else if (flag == 0x400 || flag == 0x800 || flag == 0xc00) {
-        const float ex = (b.x - kExOff) / kExScale;
-        const float ey = b.y / kExScale;
-        const bool out_x = ex < 0.0f || ex >= 384.0f;
-        const bool out_y = ey < 0.0f || (ey >= 448.0f && (flag & 0x400));
-        if (out_x || out_y) {
-            if (out_x) {
-                b.angle = -(b.angle * (kPi / 180.0f) + kPi) * deg;
-            }
-            if (out_y) b.angle = -b.angle;
-            b.speed = d.fa >= 0.0f ? d.fa * kExScale : b.speed;
-            b.vx = fcos(b.angle) * b.speed;
-            b.vy = fsin(b.angle) * b.speed;
-            b.ex_counter++;
-            if (b.ex_counter >= d.ia) b.ex_flags &= ~flag;
-        }
-    } else if (flag == 0x400000 || flag == 0x800000) {
-        float ex = (b.x - kExOff) / kExScale;
-        float ey = b.y / kExScale;
-        if (flag == 0x400000) {
-            if (ex < 0.0f) ex += 384.0f;
-            else if (ex > 384.0f) ex -= 384.0f;
-        } else {
-            if (ey < 0.0f) ey += 448.0f;
-            else if (ey > 448.0f) ey -= 448.0f;
-        }
-        b.x = kExOff + ex * kExScale;
-        b.y = ey * kExScale;
-        if (b.ex_timer2 <= 0) {
-            b.ex_flags &= ~flag;
-        } else {
-            b.ex_timer2--;
-        }
-    } else if (flag == 0x20000) {
-        if (b.ex_timer2 <= 0) {
-            b.ex_flags &= ~flag;
-        } else {
-            b.ex_timer2--;
-        }
+    static const uint32_t order[] = {1, 0x10, 0x20, 0x40, 0x100, 0x80, 0xc00,
+                                     0x400000, 0x800000, 0x20000};
+    for (uint32_t f : order) {
+        if (b.ex_flags & f) extra_step_flag(g, b, f);
     }
 }
 
-bool bullet_has_bounce(const Bullet &b)
-{
-    if (b.ex_flags & (0x400u | 0x800u | 0xc00u)) return true;
-    for (int i = 0; i < b.ex_count && i < 3; ++i) {
-        if (b.ex_defs[i].flags & (0x400u | 0x800u | 0xc00u)) return true;
-    }
-    return false;
-}
+}  // namespace
 
 void update_bullets(Game &g)
 {
@@ -1417,8 +1705,19 @@ void update_bullets(Game &g)
     for (int i = 0; i < g.bullet_count;) {
         Bullet &b = g.bullets[i];
         bullet_extras_activate(g, b);
+        if (b.ex_state == 5) {
+            b.x += b.vx * 0.5f;
+            b.y += b.vy * 0.5f;
+            if (b.dissolve_timer > 0) b.dissolve_timer--;
+            if (b.dissolve_timer == 0) {
+                g.bullets[i] = g.bullets[--g.bullet_count];
+                continue;
+            }
+            ++i;
+            continue;
+        }
         if (b.ex_flags != 0) bullet_extras_step(g, b);
-        if (b.ex_flags == 0) {
+        if (b.ex_flags == 0 && b.ex_chain < 0) {
             if (b.curve != 0.0f) {
                 b.angle += b.curve;
                 b.vx = fcos(b.angle) * b.speed;
@@ -1429,18 +1728,39 @@ void update_bullets(Game &g)
                 b.vy = fsin(b.angle) * b.speed;
             }
         }
-        b.x += b.vx;
-        b.y += b.vy;
+        if (b.ex_despawn_prot > 0) b.ex_despawn_prot--;
+        if (!g.world_paused) {
+            b.x += b.vx;
+            b.y += b.vy;
+        }
         if (b.life > 0 && --b.life == 0) {
             g.bullets[i] = g.bullets[--g.bullet_count];
             continue;
         }
-        if (b.despawn_protect > 0) {
-            b.despawn_protect--;
-        } else if ((b.x < -40.0f || b.x > kScreenW + 40.0f || b.y < -60.0f ||
-                    b.y > kScreenH + 40.0f) && !bullet_has_bounce(b)) {
-            g.bullets[i] = g.bullets[--g.bullet_count];
-            continue;
+        // Culling: original grace window only for bullets with active timed
+        // or bounce flags (0xdc0); protection 0x2000 suppresses culling.
+        if (b.ex_despawn_prot == 0) {
+            if (b.ex_chain >= 0) {
+                if (bullet_in_view_ex(b)) {
+                    b.ex_despawn_cnt = 0;
+                } else if (b.ex_flags & 0xdc0u) {
+                    b.ex_despawn_cnt++;
+                    if (b.ex_despawn_cnt >= 128) {
+                        g.bullets[i] = g.bullets[--g.bullet_count];
+                        continue;
+                    }
+                } else {
+                    if (b.ex_despawn_cnt != 0) b.ex_despawn_cnt--;
+                    else {
+                        g.bullets[i] = g.bullets[--g.bullet_count];
+                        continue;
+                    }
+                }
+            } else if (b.x < -40.0f || b.x > kScreenW + 40.0f || b.y < -60.0f ||
+                       b.y > kScreenH + 40.0f) {
+                g.bullets[i] = g.bullets[--g.bullet_count];
+                continue;
+            }
         }
         if (p.death_timer == 0) {
             const ShotProfileLite &prof = p.profile[p.focus ? 1 : 0];
@@ -1455,8 +1775,6 @@ void update_bullets(Game &g)
                 return;
             }
             if ((b.flags & BF_GRAZE) && !(b.flags & BF_GRAZED)) {
-                // Graze radius is character-specific (.sht graze_size: Reimu
-                // 2.8, Sakuya 6.0, Youmu 3.0).
                 const float graze_r = 20.0f + prof.graze_size * 2.5f;
                 if (dist2 < graze_r * graze_r) {
                     b.flags |= BF_GRAZED;
@@ -2170,19 +2488,26 @@ void handle_input(Game &g, const Input &in)
             return;
         }
         if (in.pressed && g.clear_frame > 60) {
-            // Advance along the canonical route, carrying score/lives/power.
-            // 4A (Reimu) vs 4B (Marisa) follows team as in msg4* assignments;
-            // 6A vs 6B is chosen by Time Orbs (original hour-clock dependency).
+            // Original GameplayControl::advance_stage + clock branch:
+            // shot in {0,3,4,5,10,11} (teams 0 & 3) -> 4B (Marisa boss, variant 104),
+            // others -> 4A (Reimu boss, variant 4).
+            // Stage 5 -> 6A/6B chosen by dialogue branch bits (game_flags & 0x1800).
+            // Reaching dawn (clock_time >= 12) before route 6 -> ending instead of next.
             const int cur = g.stage_variant;
-            const int team = g.character < 4 ? g.character : (g.character - 4) / 2;
+            const int shot = g.character;
+            const bool shot4b = (shot == 0 || shot == 3 || shot == 4 || shot == 5 ||
+                                 shot == 10 || shot == 11);
             int next = 0;
-            if (cur == 1) next = 2;
+            if (g.clock_time >= 12 && cur != 6 && cur != 7 && cur != 8) {
+                next = -1;   // dawn reached early -> ending / title
+            } else if (cur == 1) next = 2;
             else if (cur == 2) next = 3;
-            else if (cur == 3) next = (team == 0 || team == 3) ? 4 : 104;
+            else if (cur == 3) next = shot4b ? 104 : 4;
             else if (cur == 4 || cur == 104) next = 5;
-            else if (cur == 5) next = g.time_orbs >= 3000 ? 7 : 6;
+            else if (cur == 5) next = (g.game_flags & 0x1800u) ? 7 : 6;
             else if (cur == 6 || cur == 7) next = 8;   // then EXTRA stage
-            if (next != 0) {
+            else if (cur == 8) next = 0;
+            if (next > 0) {
                 game_start_stage_keep(next);
             } else {
                 game_reset_to_title();
@@ -2263,6 +2588,499 @@ void handle_input(Game &g, const Input &in)
 /* Update                                                                    */
 /* ------------------------------------------------------------------------- */
 
+/* ------------------------------------------------------------------------- */
+/* Sound events, screen effects, magic circles, darkness, spell FX helpers   */
+/* ------------------------------------------------------------------------- */
+
+void game_emit_se(Game &g, int id, int pan)
+{
+    if (id < 0 || id >= 46) return;
+    if (pan < -1000) pan = -1000;
+    if (pan > 1000) pan = 1000;
+    g.se_total_count++;
+    for (int i = 0; i < g.se_event_count; ++i) {
+        if (g.se_events[i].id == id) {
+            g.se_events[i].pan = int16_t((int(g.se_events[i].pan) + pan) / 2);
+            return;
+        }
+    }
+    if (g.se_event_count < 32) {
+        g.se_events[g.se_event_count].id = int16_t(id);
+        g.se_events[g.se_event_count].pan = int16_t(pan);
+        g.se_event_count++;
+    }
+}
+
+void game_emit_se_at(Game &g, int id, float ecl_x)
+{
+    const int pan = int((ecl_x - 192.0f) * 1000.0f / 192.0f);
+    game_emit_se(g, id, pan);
+}
+
+int game_emit_se_consume(Game &g, SeEvent *out, int max)
+{
+    if (out == nullptr || max <= 0) {
+        g.se_event_count = 0;
+        return 0;
+    }
+    int n = g.se_event_count < max ? g.se_event_count : max;
+    for (int i = 0; i < n; ++i) out[i] = g.se_events[i];
+    g.se_event_count = 0;
+    return n;
+}
+
+void game_damage_player(Game &g)
+{
+    kill_player(g);
+}
+
+bool game_is_player_youkai(const Game &g)
+{
+    const GaugeCfg c = gauge_config(g.character);
+    return g.gauge >= c.youkai_bonus;
+}
+
+void game_screen_effect(Game &g, int type, int duration, int a, int b, int c, uint32_t color)
+{
+    int slot = -1;
+    for (int i = 0; i < 2; ++i) {
+        if (g.screen_fx[i].type < 0) { slot = i; break; }
+    }
+    if (slot < 0) {
+        slot = g.screen_fx[0].type == 7 ? 1 : 0;
+    }
+    ScreenFx &s = g.screen_fx[slot];
+    s.type = type;
+    s.duration = duration;
+    s.a = a;
+    s.b = b;
+    s.c = c;
+    s.timer = 0;
+    s.alpha = 0;
+    s.color = color;
+}
+
+void game_start_spell_bg(Game &g, int variant)
+{
+    g.spell_bg_mode = int8_t(variant + 1);
+}
+
+void game_end_spell_bg(Game &g)
+{
+    g.spell_bg_mode = 0;
+}
+
+namespace {
+
+uint16_t argb565(uint32_t c)
+{
+    return rgb((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+}
+
+void fill_dither(int x, int y, int w, int h, uint16_t col, int alpha)
+{
+    if (w <= 0 || h <= 0 || alpha <= 0) return;
+    if (alpha > 220) {
+        gfx_fill(x, y, w, h, col);
+        return;
+    }
+    const int step = alpha > 140 ? 2 : (alpha > 70 ? 3 : 4);
+    for (int r = 0; r < h; r += step) {
+        gfx_fill(x, y + r, w, 1, col);
+    }
+}
+
+static void update_screen_fx(Game &g)
+{
+    int16_t sx = 0, sy = 0;
+    for (int i = 0; i < 2; ++i) {
+        ScreenFx &s = g.screen_fx[i];
+        if (s.type < 0) continue;
+        if (s.type == 7) {
+            s.timer++;
+            const int hold_end = s.a + s.b;
+            const int end = hold_end + s.c;
+            float f;
+            if (s.timer < s.a) f = s.a > 0 ? float(s.timer) / float(s.a) : 1.0f;
+            else if (s.timer < hold_end) f = 1.0f;
+            else if (s.timer < end) f = float(end - s.timer) / float(s.c > 0 ? s.c : 1);
+            else { s.type = -1; continue; }
+            const int amp = int(float(s.duration) * f);
+            sx = int16_t(sx + (int(rnd_unit() * 3.0f) - 1) * amp);
+            sy = int16_t(sy + (int(rnd_unit() * 3.0f) - 1) * amp);
+        } else if (s.type == 1) {
+            const int dur = s.duration > 0 ? s.duration : 1;
+            const float f = float(s.timer) / float(dur);
+            const int amp = int(float(s.a) + (float(s.b - s.a)) * f);
+            s.timer++;
+            if (s.timer >= s.duration) { s.type = -1; continue; }
+            sx = int16_t(sx + (int(rnd_unit() * 3.0f) - 1) * amp);
+            sy = int16_t(sy + (int(rnd_unit() * 3.0f) - 1) * amp);
+        } else if (s.type == 3) {
+            const int a0 = int((uint32_t(s.b) >> 24) & 0xFFu);
+            const int dur = s.duration > 0 ? s.duration : 1;
+            if (s.timer < dur) {
+                int al = a0 - int(float(s.timer) * float(a0) / float(dur));
+                s.alpha = al < 0 ? 0 : al;
+            } else {
+                s.alpha = 0;
+                s.a--;
+                if (s.a <= 0) { s.type = -1; continue; }
+                s.timer = -1;
+            }
+            s.timer++;
+        } else if (s.type == 0 || s.type == 4) {
+            const int dur = s.duration > 0 ? s.duration : 1;
+            if (s.timer >= dur) { s.type = -1; continue; }
+            s.alpha = s.type == 0 ? (255 - 255 * s.timer / dur) : (255 * s.timer / dur);
+            s.color = 0xFF000000u | (uint32_t(s.a) & 0xFFFFFFu);
+            s.timer++;
+        }
+    }
+    g.shake_x = sx;
+    g.shake_y = sy;
+}
+
+static void render_screen_fx(Game &g)
+{
+    for (int i = 0; i < 2; ++i) {
+        const ScreenFx &s = g.screen_fx[i];
+        if (s.type < 0 || s.type == 7 || s.type == 1) continue;
+        if (s.type == 3) {
+            const uint16_t col = argb565(uint32_t(s.b) & 0x00FFFFFFu);
+            fill_dither(int(kEclOff), 42, int(384.0f * kEclScale),
+                        kScreenH - 72, col, s.alpha);
+        } else {
+            fill_dither(0, 0, kScreenW, kScreenH, argb565(s.color), s.alpha);
+        }
+    }
+}
+
+static void render_spell_bg(Game &g)
+{
+    if (g.spell_bg_mode <= 0) return;
+    float cx, cy;
+    ecl_spell_ring_pos(g, cx, cy);
+    const float t = float(g.frame);
+    uint16_t col_outer = COL(230, 150, 170), col_inner = COL(170, 140, 240);
+    float r0 = 165.0f, r1 = 120.0f;
+    if (g.spell_bg_mode == 2) { col_outer = COL(150, 190, 255); col_inner = COL(200, 160, 255); r0 = 175.0f; }
+    if (g.spell_bg_mode == 3) { col_outer = COL(255, 200, 120); col_inner = COL(220, 120, 255); r1 = 110.0f; }
+    for (int ring = 0; ring < 3; ++ring) {
+        const float rad = ring == 0 ? r0 : (ring == 1 ? r1 : r0 * 0.72f);
+        const float dir = (ring & 1) ? -1.0f : 1.0f;
+        const float base_a = t * 0.013f * dir;
+        const int segs = 64;
+        uint16_t c = ring == 2 ? col_inner : col_outer;
+        for (int k = 0; k < segs; ++k) {
+            const float a = base_a + float(k) * (6.2831853f / float(segs));
+            const int px = int(cx + cosf(a) * rad);
+            const int py = int(cy + sinf(a) * rad);
+            if (px >= 0 && px < kScreenW && py >= 42 && py < kScreenH - 30) {
+                gfx_add_px(px, py, c);
+                if (ring == 0) gfx_add_px(px + 1, py, c);
+            }
+        }
+        if (ring == 0) {
+            for (int sp = 0; sp < 8; ++sp) {
+                const float sa = base_a + float(sp) * (6.2831853f / 8.0f);
+                for (int step = 0; step < 10; ++step) {
+                    const float rr = r1 + (r0 - r1) * float(step) / 10.0f;
+                    const int px = int(cx + cosf(sa) * rr);
+                    const int py = int(cy + sinf(sa) * rr);
+                    if (px >= 0 && px < kScreenW && py >= 42 && py < kScreenH - 30) {
+                        gfx_add_px(px, py, col_inner);
+                    }
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+int fx_alloc(Game &g)
+{
+    for (int i = 0; i < 96; ++i) {
+        if (g.fx[i].kind == 0) return i;
+    }
+    for (int i = 0; i < 96; ++i) {
+        if (g.fx[i].owner_ecl == 0xFFFF) return i;
+    }
+    return -1;
+}
+
+int fx_owner_ring_count(const Game &g, int ecl_slot)
+{
+    int n = 0;
+    for (int i = 0; i < 96; ++i) {
+        if (g.fx[i].kind == 13 && g.fx[i].owner_ecl == int(ecl_slot)) n++;
+    }
+    return n;
+}
+
+void game_spawn_effect(Game &g, int kind, int count, uint32_t color_argb,
+                       float p3, float p4, float p5,
+                       float ecl_x, float ecl_y, int owner_ecl_slot,
+                       float target_radius)
+{
+    (void)p4; (void)p5;
+    if (count < 1) count = 1;
+    if (kind == 13) count = 1;
+    for (int i = 0; i < count; ++i) {
+        const int idx = fx_alloc(g);
+        if (idx < 0) return;
+        FxItem &f = g.fx[idx];
+        f = FxItem{};
+        f.kind = uint16_t(kind);
+        f.owner_ecl = uint16_t(owner_ecl_slot >= 0 && kind == 13 ? owner_ecl_slot : 0xFFFF);
+        f.cx = ecl_x;
+        f.cy = ecl_y;
+        f.age = 0;
+        f.color = color_argb;
+        f.radius = target_radius;
+        f.target_radius = target_radius;
+        if (kind == 13) {
+            f.life = 1000000.0f;
+            f.ax = p3;
+            f.ay = p4;
+            f.angle = float(i) * 0.6f;
+            f.radius = 0.0f;
+        } else if (kind == 26 || kind == 21) {
+            float a = p3;
+            if (a <= -990.0f) a = rnd_unit() * 6.2831853f - 3.14159265f;
+            f.angle = a;
+            f.speed = rnd_unit() * 1.5f + 1.0f;
+            f.life = 90.0f;
+        } else if (kind == 17 || kind == 27 || kind == 18) {
+            f.angle = rnd_unit() * 6.2831853f;
+            f.life = kind == 18 ? 260.0f : 140.0f;
+            f.speed = kind == 18 ? 240.0f : 60.0f;
+            f.target_radius = 256.0f;
+        } else if (kind == 60 || kind == 61) {
+            const float th = p3 + float(i) * (6.2831853f / float(count));
+            f.cx = ecl_x + cosf(th) * 256.0f;
+            f.cy = ecl_y + sinf(th) * 256.0f;
+            f.angle = th + 1.5707963f;
+            f.life = 120.0f;
+        } else if (kind == 51 || kind == 63 || kind == 19) {
+            f.cx = ecl_x + (rnd_unit() * 280.0f - 140.0f);
+            f.cy = ecl_y + (rnd_unit() * 320.0f - 160.0f);
+            f.ax = (rnd_unit() - 0.5f) * 0.8f;
+            f.vy = (rnd_unit() - 0.5f) * 0.8f;
+            f.life = 150.0f;
+        } else if ((kind >= 35 && kind <= 59) || kind == 39) {
+            f.life = kind == 50 ? 120.0f : 90.0f;
+            f.radius = 20.0f;
+            f.target_radius = 160.0f + rnd_unit() * 60.0f;
+        } else {
+            f.angle = rnd_unit() * 6.2831853f;
+            f.speed = rnd_unit() * 3.5f + 1.0f;
+            f.life = 36.0f + rnd_unit() * 24.0f;
+        }
+    }
+}
+
+namespace {
+
+static void update_fx(Game &g)
+{
+    for (int i = 0; i < 96; ++i) {
+        FxItem &f = g.fx[i];
+        if (f.kind == 0) continue;
+        f.age += 1.0f;
+        if (f.age >= f.life) {
+            f.kind = 0;
+            continue;
+        }
+        if (f.owner_ecl != 0xFFFF) {
+            float sx, sy;
+            uint32_t fl;
+            if (!ecl_fx_owner_pos(g, int(f.owner_ecl), sx, sy, fl)) {
+                f.kind = 0;
+                continue;
+            }
+            if (f.kind == 13) {
+                if (f.radius < f.target_radius) f.radius += 0.3f;
+                else f.radius = f.target_radius;
+                f.angle += 0.031415928f;
+            }
+        } else if (f.kind == 51 || f.kind == 63 || f.kind == 19) {
+            f.cx += f.ax;
+            f.cy += f.vy;
+        }
+    }
+}
+
+static void draw_ring_points(float cx, float cy, float rx, float ry, float tilt,
+                             uint16_t col, int segs, int dot)
+{
+    const float ct = cosf(tilt), st = sinf(tilt);
+    for (int k = 0; k < segs; ++k) {
+        const float a = float(k) * (6.2831853f / float(segs));
+        const float lx = cosf(a) * rx, ly = sinf(a) * ry;
+        const int px = int(cx + lx * ct - ly * st);
+        const int py = int(cy + lx * st + ly * ct);
+        if (px >= 0 && px < kScreenW && py >= 42 && py < kScreenH - 30) {
+            gfx_fill(px - dot / 2, py - dot / 2, dot, dot, col);
+        }
+    }
+}
+
+static void render_fx(Game &g)
+{
+    for (int i = 0; i < 96; ++i) {
+        const FxItem &f = g.fx[i];
+        if (f.kind == 0) continue;
+        const uint16_t col = argb565(f.color);
+        if (f.kind == 13) {
+            if (f.owner_ecl == 0xFFFF) continue;
+            float sx, sy;
+            uint32_t fl;
+            if (!ecl_fx_owner_pos(g, int(f.owner_ecl), sx, sy, fl)) continue;
+            if ((fl & 0x10u) != 0) continue;
+            const float r = f.radius * kEclScale;
+            const float tilt = atan2f(f.ay, f.ax) + 0.5f * sinf(f.angle);
+            const float rx = r, ry = r * (0.42f + 0.35f * fabsf(f.ax));
+            draw_ring_points(sx + cosf(f.angle) * r * 0.25f,
+                             sy + sinf(f.angle) * r * 0.18f,
+                             rx, ry, tilt, col, 36, 2);
+        } else if (f.kind == 17 || f.kind == 27 || f.kind == 18) {
+            const float t = f.age < f.speed ? f.age / f.speed : 1.0f;
+            const float d = f.target_radius * (1.0f - t);
+            const float px = kEclOff + (f.cx + cosf(f.angle) * d) * kEclScale;
+            const float py = (f.cy + sinf(f.angle) * d) * kEclScale;
+            if (py >= 42 && py < kScreenH - 30) gfx_fill(int(px) - 1, int(py) - 1, 3, 3, col);
+        } else if (f.kind == 26 || f.kind == 21) {
+            const float u = f.age / 90.0f;
+            const float amount = 1.0f - (1.0f - u) * (1.0f - u);
+            const float dist = 128.0f * f.speed * amount;
+            const float px = kEclOff + (f.cx + cosf(f.angle) * dist) * kEclScale;
+            const float py = (f.cy + sinf(f.angle) * dist) * kEclScale;
+            if (px >= 0 && px < kScreenW && py >= 42 && py < kScreenH - 30) {
+                gfx_fill(int(px) - 1, int(py) - 1, 3, 3, col);
+            }
+        } else if (f.kind == 60 || f.kind == 61) {
+            const float px = kEclOff + f.cx * kEclScale;
+            const float py = f.cy * kEclScale;
+            const float dx = cosf(f.angle) * 5.0f, dy = sinf(f.angle) * 5.0f;
+            for (int k = -2; k <= 2; ++k) {
+                gfx_fill(int(px + dx * k * 0.5f), int(py + dy * k * 0.5f), 2, 2, col);
+            }
+        } else if (f.kind == 51 || f.kind == 63 || f.kind == 19) {
+            const float px = kEclOff + f.cx * kEclScale;
+            const float py = f.cy * kEclScale;
+            if (px >= 0 && px < kScreenW && py >= 42 && py < kScreenH - 30) {
+                gfx_add_px(int(px), int(py), col);
+                gfx_add_px(int(px) + 1, int(py), col);
+                gfx_add_px(int(px), int(py) + 1, col);
+            }
+        } else if ((f.kind >= 35 && f.kind <= 59) || f.kind == 39) {
+            const float u = f.age / f.life;
+            const float r = (20.0f + (f.target_radius - 20.0f) * u) * kEclScale;
+            const float sx = kEclOff + f.cx * kEclScale, sy = f.cy * kEclScale;
+            draw_ring_points(sx, sy, r, r * 0.8f, f.age * 0.02f, col, 32, 2);
+        } else {
+            const float d = f.speed * f.age * 0.6f;
+            const float px = kEclOff + (f.cx + cosf(f.angle) * d) * kEclScale;
+            const float py = (f.cy + sinf(f.angle) * d) * kEclScale;
+            if (px >= 0 && px < kScreenW && py >= 42 && py < kScreenH - 30) {
+                gfx_fill(int(px), int(py), 2, 2, col);
+            }
+        }
+    }
+}
+
+static void render_darkness(Game &g)
+{
+    if (g.blindness_color == 0) return;
+    int alpha = int(g.blindness_color & 0xFFu);
+    if (alpha < 0) alpha = 0;
+    const float r = g.blindness_radius > 4.0f ? g.blindness_radius * kEclScale : 4.0f;
+    const int cx = int(g.player.x), cy = int(g.player.y);
+    const int x0 = int(kEclOff), x1 = int(kEclOff + 384.0f * kEclScale);
+    const int y0 = 42, y1 = kScreenH - 30;
+    const int lx = cx - int(r), rx = cx + int(r);
+    const int ty = cy - int(r), by = cy + int(r);
+    if (alpha >= 240) {
+        if (lx > x0) gfx_fill(x0, y0, lx - x0, y1 - y0, COL(0, 0, 0));
+        if (x1 > rx) gfx_fill(rx, y0, x1 - rx, y1 - y0, COL(0, 0, 0));
+        const int tx0 = lx < x0 ? x0 : lx;
+        const int tx1 = rx > x1 ? x1 : rx;
+        if (ty > y0 && tx1 > tx0) gfx_fill(tx0, y0, tx1 - tx0, ty - y0, COL(0, 0, 0));
+        if (by < y1 && tx1 > tx0) gfx_fill(tx0, by, tx1 - tx0, y1 - by, COL(0, 0, 0));
+    } else {
+        fill_dither(x0, y0, x1 - x0, ty - y0, COL(0, 0, 0), alpha);
+        fill_dither(x0, by, x1 - x0, y1 - by, COL(0, 0, 0), alpha);
+        fill_dither(x0, ty, lx - x0, by - ty, COL(0, 0, 0), alpha);
+        fill_dither(rx, ty, x1 - rx, by - ty, COL(0, 0, 0), alpha);
+    }
+    if (r > 2.0f) {
+        const uint16_t ring_col = COL(220, 210, 255);
+        for (int k = 0; k < 64; ++k) {
+            const float a = float(k) * (6.2831853f / 64.0f);
+            const int px = int(cx + cosf(a) * r);
+            const int py = int(cy + sinf(a) * r);
+            if (px >= x0 && px < x1 && py >= y0 && py < y1) gfx_add_px(px, py, ring_col);
+        }
+    }
+}
+
+static void render_clock(Game &g)
+{
+    if (g.clock_alpha <= 0 || g.mode != Mode::Playing) return;
+    const int cx = int(kEclOff) + 24, cy = 76, r = 14;
+    for (int k = 0; k < 32; ++k) {
+        const float a = float(k) * (6.2831853f / 32.0f);
+        gfx_fill(cx + int(cosf(a) * r), cy + int(sinf(a) * r), 2, 2, C_YELLOW);
+    }
+    const float a = float(g.clock_time) * (6.2831853f / 12.0f) - 1.5707963f;
+    for (int s = 1; s <= 10; ++s) {
+        gfx_fill(cx + int(cosf(a) * s), cy + int(sinf(a) * s), 2, 2, C_WHITE);
+    }
+    if (g.clock_ding_timer > 0) {
+        for (int k = 0; k < 24; ++k) {
+            const float b = float(k) * (6.2831853f / 24.0f);
+            gfx_add_px(cx + int(cosf(b) * (r + 4)), cy + int(sinf(b) * (r + 4)), C_CYAN);
+        }
+    }
+}
+
+static void render_background_rows(Game &g)
+{
+    if (g.assets.bg_ram == nullptr) {
+        gfx_clear(rgb(20, 16, 32));
+        return;
+    }
+    if ((g.bg_tint >> 24) != 0 && g.bg_tinted_ram != nullptr) {
+        if (g.applied_bg_tint != g.bg_tint) {
+            const int tr = (g.bg_tint >> 16) & 0xFF;
+            const int tg = (g.bg_tint >> 8) & 0xFF;
+            const int tb = g.bg_tint & 0xFF;
+            for (int y = 0; y < kScreenW; ++y) {
+                const uint16_t *src = g.assets.bg_ram + size_t(y) * kScreenW;
+                uint16_t *dst = g.bg_tinted_ram + size_t(y) * kScreenW;
+                for (int x = 0; x < kScreenW; ++x) {
+                    const uint16_t c = src[x];
+                    int r = ((c >> 11) & 0x1F) * 255 / 31;
+                    int gg = ((c >> 5) & 0x3F) * 255 / 63;
+                    int b = (c & 0x1F) * 255 / 31;
+                    r = r * tr / 128; if (r > 255) r = 255;
+                    gg = gg * tg / 128; if (gg > 255) gg = 255;
+                    b = b * tb / 128; if (b > 255) b = 255;
+                    dst[x] = uint16_t(((r * 31 / 255) << 11) | ((gg * 63 / 255) << 5) | (b * 31 / 255));
+                }
+            }
+            g.applied_bg_tint = g.bg_tint;
+        }
+        gfx_copy_rows(g.bg_tinted_ram, 42, kScreenH - 30);
+    } else {
+        gfx_copy_rows(g.assets.bg_ram, 42, kScreenH - 30);
+    }
+}
+
+}  // namespace
+
 void game_update(const Input &input)
 {
     if (s_game == nullptr) return;
@@ -2282,9 +3100,22 @@ void game_update(const Input &input)
             }
             save_add_play_frames(1);
             g.frame++;
-            update_player(g);
+            g.bg_tint = 0;
+            if (g.announce_timer > 0) g.announce_timer--;
+            if (g.clock_ding_timer > 0) g.clock_ding_timer--;
+            if (g.last_spell_timer > 0) {
+                g.last_spell_timer--;
+                if (g.last_spell_timer == 0) {
+                    g.game_flags &= ~0x180u;
+                    ecl_defeat_bosses(g);
+                }
+            }
+            if (!g.world_paused && g.last_spell_timer <= 0) {
+                update_player(g);
+            }
             bomb_tick(g);
-            if (g.mode == Mode::Playing) shots_tick(g);
+            if (g.mode == Mode::Playing && !g.world_paused &&
+                g.last_spell_timer <= 0) shots_tick(g);
             update_enemies(g);
             update_bullets(g);
             if (g.mode == Mode::Playing) laser_update(g);
@@ -2292,6 +3123,8 @@ void game_update(const Input &input)
             item_tick(g);
             gauge_tick(g);
             update_particles(g);
+            update_screen_fx(g);
+            update_fx(g);
             if (dlg_active(g)) {
                 if (g.autoplay) dlg_advance(g);
                 dlg_tick(g);
@@ -2460,12 +3293,16 @@ void dlg_read(Game &g, int entry)
         d.message = -1;
         return;
     }
-    if (entry == 10 && g.stage_variant == 5) {
-        // Stage 5 ending: the original maps entry 10 through save records
-        // (FinalA / FinalB / choose again). Without save data it defaults to
-        // entry 1 (FinalA).
-        entry = 1;
-        g.dialogue_branch = 0;
+    if (entry == 10 && variant_stage_route(g.stage_variant) == 5) {
+        // Original Dialogue.cpp index==10 on Stage 5: picks entry 1/2/3 from
+        // cleared route A/B records and sets game_flags bits 0x1800.
+        const SaveData &sv = game_save_data();
+        const bool cleared_a = sv.route_clear[3] != 0;
+        const bool cleared_b = (sv.route_clear[4] != 0 || g.character > 3);
+        entry = cleared_b ? 3 : (cleared_a ? 2 : 1);
+        d.selected = (entry != 1) ? 1 : 0;
+        g.game_flags = (g.game_flags & ~0x1800u) | (uint32_t(d.selected) << 11);
+        g.dialogue_branch = d.selected;
     }
     if (entry < 0 || uint32_t(entry) >= d.entry_count) {
         d.active = 0;
@@ -2624,6 +3461,7 @@ void dlg_tick(Game &g)
             }
             case 22: {  // ReadSelected: continue in entry selected+1
                 g.dialogue_branch = uint8_t(d.selected & 1);
+                g.game_flags = (g.game_flags & ~0x1800u) | ((uint32_t(d.selected) & 3u) << 11);
                 const int target = int(d.selected) + 1;
                 dlg_read(g, target);
                 return;
@@ -2847,19 +3685,19 @@ void draw_hud(Game &g)
 
     // bottom status bar / touch buttons
     if (g.mode == Mode::Playing || g.mode == Mode::Paused) {
-        snprintf(buffer, sizeof(buffer), "POWER %d%%", g.player.power * 100 / 128);
-        gfx_text(font, buffer, 8, kScreenH - 22, C_YELLOW);
-        snprintf(buffer, sizeof(buffer), "GRAZE %d", g.player.graze);
-        gfx_text(font, buffer, 150, kScreenH - 22, C_PURPLE);
-        snprintf(buffer, sizeof(buffer), "TIME %d/%d", g.time_orbs,
-                 g.last_spell_requirement);
-        gfx_text(font, buffer, 250, kScreenH - 22,
+        snprintf(buffer, sizeof(buffer), "P %d%%", g.player.power * 100 / 128);
+        gfx_text(font, buffer, 6, kScreenH - 22, C_YELLOW);
+        snprintf(buffer, sizeof(buffer), "GRAZE %d", g.player.graze > 9999 ? 9999 : g.player.graze);
+        gfx_text(font, buffer, 58, kScreenH - 22, C_PURPLE);
+        snprintf(buffer, sizeof(buffer), "T %d", g.time_orbs);
+        gfx_text(font, buffer, 158, kScreenH - 22,
                  g.time_orbs >= g.last_spell_requirement ? C_YELLOW : C_WHITE);
         snprintf(buffer, sizeof(buffer), "PT %d", g.point_value);
-        gfx_text(font, buffer, 390, kScreenH - 22, C_GRAY);
+        const int pt_w = int(strlen(buffer)) * 8;
+        gfx_text(font, buffer, kScreenW - 6 - pt_w, kScreenH - 22, C_GRAY);
         if (g.settings.show_fps) {
             snprintf(buffer, sizeof(buffer), "%d FPS", g.fps_display);
-            gfx_text(font, buffer, kScreenW - 8 - 6 * 8, kScreenH - 22,
+            gfx_text(font, buffer, kScreenW - 52, kScreenH - 36,
                      g.fps_display >= 30 ? C_GREEN : C_RED);
         }
     }
@@ -2917,11 +3755,36 @@ void draw_hud(Game &g)
         int fill = int(float(w) * float(boss->hp) / float(boss->maxhp));
         fill = fill < 0 ? 0 : (fill > w ? w : fill);
         gfx_fill(x, y, fill, h, C_RED);
+        for (int k = 0; k < 8; ++k) {
+            const int32_t s0 = g.spell_segment_start[k];
+            const int32_t s1 = g.spell_segment_end[k];
+            if (s1 <= s0 || boss->maxhp <= 0) continue;
+            if (s0 >= boss->hp) continue;
+            const int32_t hi = (s1 < boss->hp) ? s1 : boss->hp;
+            int xa = int(int64_t(s0) * w / boss->maxhp);
+            int xb = int(int64_t(hi) * w / boss->maxhp);
+            xa = xa < 0 ? 0 : (xa > w ? w : xa);
+            xb = xb < 0 ? 0 : (xb > w ? w : xb);
+            if (xb <= xa) continue;
+            const uint32_t c = g.spell_segment_color[k];
+            const uint16_t col = rgb((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+            gfx_fill(x + xa, y + 1, xb - xa, 3, col);
+        }
+        if (g.boss_lives_display > 0) {
+            const int count = g.boss_lives_display > 32 ? 32 : g.boss_lives_display;
+            for (int j = 0; j < count; ++j) {
+                const int bx = x + 4 + j * (w - 8) / count;
+                gfx_fill(bx, y + h + 2, count <= 5 ? 3 : 2, 4, C_WHITE);
+            }
+        }
         const char *name = g.boss_name != nullptr
                                ? g.boss_name
                                : kBossSpell[boss->phase < 4 ? boss->phase : 0];
         utf8_center(g.assets, name, kScreenW / 2, y + 16, C_WHITE);
-        if (g.spell_name != nullptr && (g.spell_active || g.spell_timer > 0)) {
+        const bool show_banner = (g.announce_timer > 0 && g.spell_name != nullptr) ||
+                                 (g.spell_name != nullptr &&
+                                  (g.spell_active || g.spell_timer > 0));
+        if (show_banner && !g.spell_banner_hidden) {
             utf8_center(g.assets, g.spell_name, kScreenW / 2, y + 32, C_MAGENTA);
         }
     }
@@ -3035,8 +3898,8 @@ void draw_history(Game &g)
         draw_button(int(kHistNext.x), int(kHistNext.y), int(kHistNext.w), int(kHistNext.h), ">", C_WHITE, 2);
     } else {
         static const char *const kCh[12] = {
-            "RM/YK", "MR/AL", "SK/RM", "YM/YY", "RM", "YK",
-            "MR", "AL", "SK", "RS", "YM", "YY",
+            "RM/YK", "MR/AL", "SK/RE", "YM/YY", "REIMU", "YUKARI",
+            "MARISA", "ALICE", "SAKUYA", "REMILIA", "YOUMU", "YUYUKO",
         };
         gfx_text(font, "CH", 16, 102, C_GRAY);
         gfx_text(font, "E", 92, 102, C_GRAY);
@@ -3246,7 +4109,8 @@ void game_render(uint16_t *framebuffer)
         return;
     }
 
-    gfx_copy_rows(g.assets.bg_ram, 42, kScreenH - 30);
+    render_background_rows(g);
+    render_spell_bg(g);
 
     // items
     for (int i = 0; i < kMaxItems; ++i) {
@@ -3337,6 +4201,8 @@ void game_render(uint16_t *framebuffer)
         }
     }
 
+    render_fx(g);
+
     // particles
     for (int i = 0; i < kMaxParticles; ++i) {
         const Particle &p = g.particles[i];
@@ -3361,12 +4227,15 @@ void game_render(uint16_t *framebuffer)
                  inset > 24 ? 24 : inset, C_CYAN);
     }
 
+    render_darkness(g);
+    render_clock(g);
     draw_dialogue(g);
 
     gfx_copy_strip(g.assets.hud_top.pix, kScreenW, 0, 42);
     gfx_copy_strip(g.assets.hud_bottom.pix, kScreenW, kScreenH - 30, 30);
     draw_hud(g);
     draw_banner(g);
+    render_screen_fx(g);
 
     if (g.mode == Mode::Paused) {
         draw_overlay_text(g, "PAUSED", nullptr);

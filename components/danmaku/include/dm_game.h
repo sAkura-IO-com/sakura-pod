@@ -12,7 +12,7 @@
 
 namespace dm {
 
-constexpr int kMaxBullets = 2048;
+constexpr int kMaxBullets = 1600;
 constexpr int kMaxEnemies = 64;
 constexpr int kMaxShots = 96;
 constexpr int kMaxItems = 128;
@@ -32,6 +32,41 @@ struct BulletExtraDef {
     float fa = 0, fb = 0;
 };
 
+struct ExtraState {
+    int32_t cur = 0, ia = 0, ib = 0, ic = 0;
+    float fa = 0, fb = 0;
+    float vx = 0, vy = 0;
+};
+
+struct ExtraChain {
+    BulletExtraDef slot[18];
+};
+
+struct SeEvent {
+    int16_t id = 0;
+    int16_t pan = 0;   // -1000..1000 (original SoundEffects pan scale)
+};
+
+struct ScreenFx {
+    int32_t type = -1;      // 3=Flash, 7=EnvelopeShake, 1=Shake, 0=FadeIn, 4=FadeOut
+    int32_t duration = 0;
+    int32_t a = 0, b = 0, c = 0;
+    int32_t timer = 0;
+    int32_t alpha = 0;
+    uint32_t color = 0;
+};
+
+struct FxItem {
+    uint16_t kind = 0;               // 0 = unused
+    uint16_t owner_ecl = 0xFFFF;     // owner ECL slot for attached fx
+    float cx = 0, cy = 0;            // ECL px position (or anchor)
+    float age = 0, life = 60;
+    float angle = 0, speed = 0;
+    float radius = 0, target_radius = 0;
+    float ax = 1, ay = 0, vy = 0;
+    uint32_t color = 0xFFFFFFFFu;
+};
+
 struct Bullet {
     float x, y;
     float vx, vy;
@@ -49,15 +84,15 @@ struct Bullet {
     uint8_t extra_mode;  // 0 none, 1 angle+delta, 2 aim+delta
     uint8_t reisen;      // illusion state (natives 12 / 14)
     uint32_t ex_flags = 0;    // active bullet-extra transform flags
-    uint32_t ex_bflags = 0;   // bullet flags word (op arg7 / op113)
-    uint8_t ex_count = 0;
-    uint8_t ex_cur = 0;
-    uint16_t despawn_protect = 0;
-    uint16_t ex_timer = 0;
-    uint16_t ex_timer2 = 0;
-    int32_t ex_counter = 0;
-    float ex_vx = 0, ex_vy = 0;
-    BulletExtraDef ex_defs[3];
+    uint32_t ex_bflags = 0;   // bullet flags word (shoot arg7)
+    uint16_t ex_cur = 0;      // current_extra cursor (0..18)
+    int16_t ex_chain = -1;    // shared chain in Game::ex_chain_pool
+    int16_t transform_sound = 25;
+    int32_t ex_despawn_prot = 0;
+    uint16_t ex_despawn_cnt = 0;
+    ExtraState ex_st[7];      // st[0]=1, st[1]=0x10, st[2]=0x20, st[3]=0x40/80/100, st[4]=bounce, st[5]=0x20000, st[6]=wrap
+    uint8_t ex_state = 1;     // 1 = normal, 5 = dissolving (extra 0x40000)
+    uint8_t dissolve_timer = 0;
     uint8_t r;      // collision radius
     uint8_t flags;
     uint8_t life;   // 0 = infinite
@@ -85,6 +120,8 @@ struct Enemy {
     uint8_t hit_r;
     uint8_t alive;
     int16_t ecl_slot;   // >= 0 when driven by a compiled ECL script
+    uint32_t ecl_flags = 0x4d, ecl_flags2 = 0;  // original EclVm flags mirror
+    uint8_t ecl_frozen = 0;
 };
 
 struct Shot {
@@ -419,6 +456,37 @@ struct Game {
     int captured_spells = 0;
     uint16_t spell_attempts[222] = {};
     uint8_t spell_captures[222] = {};
+
+    // Bullet extra shared chains (18 slots per emitter chain, deduplicated).
+    ExtraChain ex_chain_pool[256];
+    uint16_t ex_chain_used = 0, ex_chain_next = 0;
+
+    // Logical sound events (original SoundEffects 0..45), drained by session.
+    SeEvent se_events[32];
+    uint8_t se_event_count = 0;
+    uint32_t se_total_count = 0;
+
+    // Screen effects, world pause, darkness and spell background (natives/ECL).
+    ScreenFx screen_fx[2];
+    int16_t shake_x = 0, shake_y = 0;
+    uint32_t bg_tint = 0, applied_bg_tint = 0;
+    uint16_t *bg_tinted_ram = nullptr;
+    int8_t spell_bg_mode = 0;          // 0=off, 1..3 = variants 0..2
+    bool spell_banner_hidden = false;
+    int announce_timer = 0;            // >0 shows native-22 announcement banner
+    uint32_t blindness_color = 0;
+    float blindness_radius = 0;
+    int boss_lives_display = 0;
+    uint32_t game_flags = 0;           // original globals.game_flags (0x80, 0x100, 0x2000, 0x4000)
+    bool world_paused = false;         // original globals.paused (native 26)
+    uint32_t spell_flags = 0;          // original globals.spell_flags bits
+    uint16_t extra_reemit_count = 0;   // diagnostics
+    uint16_t extra_template_swaps = 0;
+    FxItem fx[96];
+    int clock_alpha = 0, clock_ding_timer = 0;
+    int last_spell_timer = 0;
+    uint8_t spell_time700 = 0;
+    uint32_t spell_segment_color[8] = {};
     int spell_result_timer = 0;
     int spell_result_kind = 0;  // 1 = capture, 2 = failed
     int time_orbs = 0;

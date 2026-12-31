@@ -265,7 +265,7 @@ int main(int argc, char **argv)
         if (frame % 60 == 0) {
             char summary[2048];
             dm::game_debug_summary(summary, sizeof(summary));
-            printf("frame=%d %s\n", frame, summary);
+            printf("frame=%d se=%u %s\n", frame, unsigned(dm::game().se_total_count), summary);
             if (getenv("DM_ECL_DEBUG") != nullptr) {
                 char dbg[1024];
                 dm::ecl_debug_summary(dbg, sizeof(dbg));

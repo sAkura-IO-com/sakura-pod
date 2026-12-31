@@ -27,7 +27,7 @@ namespace {
 
 constexpr const char *TAG = "dm_ecl";
 constexpr int kMaxEcl = kMaxEnemies;
-constexpr int kMaxExtras = 10;
+constexpr int kMaxExtras = 18;
 constexpr float kPi = 3.14159265358979f;
 constexpr float kEclW = 384.0f;
 constexpr float kEclH = 448.0f;
@@ -164,6 +164,10 @@ struct EState {
     int32_t lifetime = 0;
     int timeout = 0, timeout_sub = -1, timeout_timer = 0;
     int thresholds[4] = {-1, -1, -1, -1};
+    uint32_t spawn_seq = 0;
+    uint8_t draw_layer = 2;
+    uint8_t base_fx = 0;
+    float effect_radius = 0;
     int threshold_subs[4] = {-1, -1, -1, -1};
     int32_t score = 0, item = 0, point_items = 0, power_items = 0;
     int32_t death_sub = -1;
@@ -179,7 +183,10 @@ struct EState {
     uint32_t em_flags = 0;
     float em_ox = 0, em_oy = 0;
     Extra extras[kMaxExtras] = {};
-    float protect = 0;
+    int32_t em_sound = 7, transform_sound = 25;
+    bool chain_dirty = true;
+    int16_t chain_id = -1;
+    float protect = 0;   // player_protect_squared (squared ECL pixels, op82)
     float bounds[4] = {0, 0, 384, 448};
     int last_damage = 0;
     float last_dx = 0, last_dy = 0;
@@ -232,6 +239,7 @@ struct Runtime {
     const uint8_t *blobs[24] = {};
     size_t blob_sizes[24] = {};
     int stage_id = 1;
+    int stage_route = 0;
     int signals[4] = {-1, -1, -1, -1};
     bool boss_seen = false;
     // ANM animation files: 0 enemy.anm, 1..9 stage enemy sheets, 10..15 extra,
@@ -241,6 +249,23 @@ struct Runtime {
     const AnmFile *card_file = nullptr;
     AnmVm card[4];
     bool card_active = false;
+    int32_t shared_int[8] = {};
+    float shared_float[8] = {};
+    int32_t int_args[4] = {};
+    float flt_args[4] = {};
+    int32_t difficulty = 2;
+    int32_t shot = 0;
+    int32_t youkai = 0;
+    int32_t time_orbs = 0;
+    int32_t last_spell_quota = 0;
+    int32_t spell_flags_mirror = 0;
+    int32_t spell_remaining = 0;
+    int32_t stage_interrupt = 0;
+    int32_t timeline_parameter = 0;
+    uint32_t spawn_seq_counter = 1;
+    uint32_t bg_interrupt_count = 0;
+    bool spell_ring_fixed = false;
+    float spell_ring_x = 192.0f, spell_ring_y = 224.0f;
 };
 
 Runtime *s_rt = nullptr;
@@ -286,6 +311,9 @@ struct Access {
 bool int_field(Access a, int32_t id, int32_t **out)
 {
     if (id >= 10000 && id <= 10007) { *out = &a.ctx.vi[id - 10000]; return true; }
+    if (id >= 10008 && id <= 10015) { *out = &s_rt->shared_int[id - 10008]; return true; }
+    if (id >= 10061 && id <= 10064) { *out = &s_rt->int_args[id - 10061]; return true; }
+    if (id >= 10088 && id <= 10091) { *out = &a.st.thresholds[id - 10088]; return true; }
     if (id >= 10036 && id <= 10039) { *out = &a.ctx.vc[id - 10036]; return true; }
     if (id >= 10053 && id <= 10056) { *out = &a.ctx.via[id - 10053]; return true; }
     switch (id) {
@@ -294,7 +322,8 @@ bool int_field(Access a, int32_t id, int32_t **out)
         case 10092: *out = &a.st.item; return true;
         case 10093: *out = &a.st.score; return true;
         case 10084: *out = &a.st.boss_id; return true;
-        case 10040: { static int32_t diff; diff = 1; *out = &diff; return true; }
+        case 10040: *out = &s_rt->difficulty; return true;
+        case 10041: *out = &s_rt->rank; return true;
         default: return false;
     }
 }
@@ -303,6 +332,8 @@ bool float_field(Access a, int32_t id, float **out)
 {
     if (id >= 10016 && id <= 10023) { *out = &a.ctx.vf[id - 10016]; return true; }
     if (id >= 10057 && id <= 10060) { *out = &a.ctx.vfa[id - 10057]; return true; }
+    if (id >= 10024 && id <= 10031) { *out = &s_rt->shared_float[id - 10024]; return true; }
+    if (id >= 10065 && id <= 10068) { *out = &s_rt->flt_args[id - 10065]; return true; }
     if (id >= 10094 && id <= 10095) { *out = &a.ctx.ve[id - 10094]; return true; }
     switch (id) {
         case 10042: *out = &a.st.x; return true;
@@ -328,6 +359,25 @@ bool float_field(Access a, int32_t id, float **out)
     }
 }
 
+int familiar_count_of(const EState &st)
+{
+    if (st.parent >= 0 && st.parent < kMaxEcl) return 0;
+    const int self_idx = int(&st - &s_rt->ents[0]);
+    int n = 0;
+    for (int i = 0; i < kMaxEcl; ++i) {
+        if (s_rt->ents[i].used && s_rt->ents[i].parent == self_idx) ++n;
+    }
+    return n;
+}
+
+float wrap_pi(float a)
+{
+    int it = 0;
+    while (a > kPi) { a -= 2.0f * kPi; if (it++ > 32) break; }
+    while (a < -kPi) { a += 2.0f * kPi; if (it++ > 32) break; }
+    return a;
+}
+
 int32_t read_int(Access a, int32_t id)
 {
     if (int32_t *p = nullptr; int_field(a, id, &p)) return *p;
@@ -344,8 +394,17 @@ int32_t read_int(Access a, int32_t id)
             const float dy = s_rt->player_y - a.st.y;
             return int32_t(sqrtf(dx * dx + dy * dy));
         }
-        case 10096: return 0;
-        case 10097: return 0;
+        case 10052: return s_rt->shot;
+        case 10083: return a.st.last_damage;
+        case 10085: return int32_t(a.st.last_dx);
+        case 10086: return int32_t(a.st.last_dy);
+        case 10087: return 0;
+        case 10096: return familiar_count_of(a.st);
+        case 10097: return s_rt->youkai;
+        case 10098: return s_rt->time_orbs >= s_rt->last_spell_quota ? 2 : 0;
+        case 10099: return (s_rt->spell_flags_mirror &
+                            (s_rt->spell_flags_mirror & 1 ? 4u : 512u)) != 0 ? 1 : 0;
+        case 10100: return s_rt->spell_remaining;
         default: return id;
     }
 }
@@ -370,8 +429,10 @@ float read_float(Access a, int32_t id)
         case 10084: return float(a.st.boss_id);
         case 10085: return a.st.last_dx;
         case 10086: return a.st.last_dy;
-        case 10096: return 0;
-        case 10097: return 0;
+        case 10052: return float(s_rt->shot);
+        case 10096: case 10097: case 10098: case 10099: case 10100:
+            return float(read_int(a, id));
+        case 10087: return 0.0f;
         default: return float(id);
     }
 }
@@ -470,10 +531,12 @@ void update_motion(EState &e)
             e.vx = e.vy = 0;
         }
     } else if (mode == 3) {
-        e.orbit_a += e.orbit_v;
+        e.orbit_a = wrap_pi(e.orbit_a + e.orbit_v);
         e.orbit_r += e.orbit_g;
-        e.vx = e.orbit_ox + cosf(e.orbit_a) * e.orbit_r - e.x;
-        e.vy = e.orbit_oy + sinf(e.orbit_a) * e.orbit_r - e.y;
+        e.orbit_ox = e.ox;
+        e.orbit_oy = e.oy;
+        e.vx = e.ox + cosf(e.orbit_a) * e.orbit_r - e.x;
+        e.vy = e.oy + sinf(e.orbit_a) * e.orbit_r - e.y;
         e.dir = atan2f(e.vy, e.vx);
     }
     if ((mode == 1 || mode == 3) && e.move_dur > 0) {
@@ -516,30 +579,47 @@ uint8_t bullet_radius(int type)
     return 4;
 }
 
-void apply_extras(const EState &e, Bullet &b, uint32_t bullet_flags)
+void apply_extras(Game &g, EState &e, Bullet &b, uint32_t bullet_flags)
 {
     b.ex_flags = 0;
     b.ex_bflags = bullet_flags;
     b.ex_cur = 0;
-    b.ex_count = 0;
-    b.ex_timer = 0;
-    b.ex_timer2 = 0;
-    b.ex_counter = 0;
-    for (int i = 0; i < kMaxExtras && b.ex_count < 3; ++i) {
-        const Extra &ex = e.extras[i];
-        if (ex.flags == 0) break;
-        BulletExtraDef &d = b.ex_defs[b.ex_count++];
-        d.flags = ex.flags;
-        d.mode = ex.mode;
-        d.ia = ex.ia;
-        d.ib = ex.ib;
-        d.fa = ex.fa;
-        d.fb = ex.fb;
+    b.ex_despawn_prot = 0;
+    b.ex_despawn_cnt = 0;
+    b.ex_state = 1;
+    b.dissolve_timer = 0;
+    b.transform_sound = int16_t(e.transform_sound);
+    b.curve = 0;
+    b.accel = 0;
+    memset(b.ex_st, 0, sizeof(b.ex_st));
+
+    // Deduplicate emitter extra chains into the shared pool (18 slots each).
+    ExtraChain *pool = g.ex_chain_pool;
+    const ExtraChain *hint = (e.chain_id >= 0 && e.chain_id < 256) ? &pool[e.chain_id] : nullptr;
+    int found = -1;
+    if (hint != nullptr && !e.chain_dirty &&
+        memcmp(hint->slot, e.extras, sizeof(BulletExtraDef) * 18) == 0) {
+        found = e.chain_id;
+    } else {
+        const uint16_t used = g.ex_chain_used > 256 ? 256 : g.ex_chain_used;
+        for (uint16_t i = 0; i < used; ++i) {
+            if (memcmp(pool[i].slot, e.extras, sizeof(BulletExtraDef) * 18) == 0) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) {
+            const uint16_t slot = g.ex_chain_next;
+            g.ex_chain_next = uint16_t((g.ex_chain_next + 1) % 256);
+            if (g.ex_chain_used < 256) g.ex_chain_used++;
+            memcpy(pool[slot].slot, e.extras, sizeof(BulletExtraDef) * 18);
+            found = slot;
+        }
+        e.chain_id = int16_t(found);
+        e.chain_dirty = false;
     }
-    // Append a terminator slot so activation stops cleanly.
-    if (b.ex_count < 3) {
-        b.ex_defs[b.ex_count].flags = 0;
-    }
+    b.ex_chain = int16_t(found);
+    bullet_extras_activate(g, b);   // original runs initialize_extra at birth
 }
 
 void emit_bullets(Game &g, EState &e, const EInsn &ins)
@@ -556,10 +636,19 @@ void emit_bullets(Game &g, EState &e, const EInsn &ins)
     const float spread = float_operand(a, ins, 6);
     const uint32_t flags = raw_arg(ins, 7);
     if (count <= 0 || count > 256) return;
-    // Player-protection range (op 82): no bullets while the player is inside.
-    if (e.protect > 0.0f) {
+    if ((flags & 0x8000u) != 0 && !(e.flags & 0x800u)) return;
+    if ((flags & 0x10000u) != 0 && (e.flags & 0x800u) != 0) return;
+    const bool is_emit109 = (ins.op == 109);
+    // Emitter flags: shoot ops overwrite emitter.flags with arg7; op109 emit keeps
+    // the emitter's own flags (modified by op113).
+    if (!is_emit109) e.em_flags = flags;
+    if ((e.em_flags & 0x200u) != 0) {
+        game_emit_se_at(g, e.em_sound, e.x);
+    }
+    // Player-protection range (op 82): shoot suppressed inside radius (strict <).
+    if (!is_emit109 && e.protect > 0.0f) {
         const float pdx = s_rt->player_x - e.x, pdy = s_rt->player_y - e.y;
-        if (pdx * pdx + pdy * pdy <= e.protect * e.protect) return;
+        if (pdx * pdx + pdy * pdy < e.protect) return;
     }
     int adj_count = count;
     int adj_layers = layers;
@@ -643,7 +732,7 @@ void emit_bullets(Game &g, EState &e, const EInsn &ins)
                           spr, radius, BF_GRAZE, 0);
             if (g.bullet_count > before) {
                 b = &g.bullets[before];
-                apply_extras(e, *b, flags);
+                apply_extras(g, e, *b, flags);
                 if (flags & 0x100) {
                     // bullet is cancelled on bomb / off-field: keep default.
                 }
@@ -674,6 +763,9 @@ EState *alloc_state()
             EState &e = s_rt->ents[i];
             e = EState{};
             e.used = true;
+            e.flags = 0x4du;
+            e.protect = 1024.0f;
+            e.spawn_seq = s_rt->spawn_seq_counter++;
             return &e;
         }
     }
@@ -692,7 +784,18 @@ const Sprite *boss_frames(const Game &g, int *count)
 
 const char *boss_display_name()
 {
-    return s_rt->stage_id == 2 ? "MYSTIA LORELEI" : "WRIGGLE NIGHTBUG";
+    switch (s_rt->stage_route) {
+        case 0: return "WRIGGLE NIGHTBUG";
+        case 1: return "MYSTIA LORELEI";
+        case 2: return "KEINE KAMISHIRASAWA";
+        case 3: return "REIMU HAKUREI";
+        case 4: return "MARISA KIRISAME";
+        case 5: return "REISEN UDONGEIN";
+        case 6: return "EIRIN YAGOKORO";
+        case 7: return "KAGUYA HOURAISAN";
+        case 8: return "FUJIWARA NO MOKOU";
+        default: return "BOSS";
+    }
 }
 
 void step_ctx(Game &g, EState &st, Ctx &ctx);
@@ -766,16 +869,49 @@ void despawn(Game &g, EState &st)
         e.alive = 0;
         e.ecl_slot = -1;
     }
-    if (st.boss_id >= 0 && st.boss_id < 8) s_rt->boss_slots[st.boss_id] = nullptr;
     if (st.boss) {
         st.boss = 0;
-        g.boss_alive = 0;
-        g.boss_name = nullptr;
+        st.boss_id = -1;
     }
     for (int i = 0; i < 8; ++i) {
         if (s_rt->boss_slots[i] == &st) s_rt->boss_slots[i] = nullptr;
     }
+    bool any_boss_left = false;
+    for (int i = 0; i < 8; ++i) {
+        if (s_rt->boss_slots[i] != nullptr) any_boss_left = true;
+    }
+    if (!any_boss_left) {
+        g.boss_alive = 0;
+        g.boss_name = nullptr;
+    }
     st.used = false;
+}
+
+float resolved_x(const EState &st)
+{
+    if ((st.flags & 0x200u) != 0 && st.parent >= 0 && st.parent < kMaxEcl &&
+        s_rt->ents[st.parent].used) {
+        return st.x + s_rt->ents[st.parent].x;
+    }
+    return st.x;
+}
+
+float resolved_y(const EState &st)
+{
+    if ((st.flags & 0x200u) != 0 && st.parent >= 0 && st.parent < kMaxEcl &&
+        s_rt->ents[st.parent].used) {
+        return st.y + s_rt->ents[st.parent].y;
+    }
+    return st.y;
+}
+
+bool ecl_is_frozen_now(const Game &g, const EState &st)
+{
+    if ((g.game_flags & 0x400u) != 0) return true;
+    if ((st.flags2 & 0x80u) != 0) return true;
+    if ((st.flags & 0x40000000u) != 0 &&
+        (g.player.bomb_active != 0 || g.player.death_timer > 0)) return true;
+    return false;
 }
 
 void sync_enemy(Game &g, EState &st)
@@ -783,10 +919,13 @@ void sync_enemy(Game &g, EState &st)
     if (st.enemy_slot < 0) return;
     Enemy &e = g.enemies[st.enemy_slot];
     if (!e.alive) return;
-    e.x = screen_x(st.x);
-    e.y = screen_y(st.y);
+    e.x = screen_x(resolved_x(st));
+    e.y = screen_y(resolved_y(st));
     e.hp = st.life;
     e.maxhp = st.initial_life;
+    e.ecl_flags = st.flags;
+    e.ecl_flags2 = st.flags2;
+    e.ecl_frozen = ecl_is_frozen_now(g, st) ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -870,9 +1009,7 @@ void step_timeline(Game &g)
                     // `boss_seen` set tl_done and ended the stage early).
                     if (!rt.boss_seen) {
                         set_banner(g, boss_display_name(),
-                                   s_rt->stage_id == 2 ? "STAGE 2 BOSS"
-                                                       : "STAGE 1 BOSS",
-                                   120);
+                                   stage_route_label(s_rt->stage_route), 120);
                     }
                     break;
                 }
@@ -924,7 +1061,7 @@ void step_timeline(Game &g)
                     break;
             }
         }
-        if (wait) return;  // stay on this instruction; timer does not advance
+        if (wait) return;
         rt.tl_pc += ins.size;
     }
     rt.tl_timer++;
@@ -1164,12 +1301,18 @@ void exec_lifecycle(Access a, EState &st, const EInsn &ins, Game &g)
                 const int32_t index = n(0) == -1 ? st.boss_id : st.boss_id;
                 if (index >= 0 && index < 8) s_rt->boss_slots[index] = nullptr;
                 st.boss = 0;
+                st.boss_id = -1;
                 st.flags &= ~2u;
             } else if (slot < 8) {
                 s_rt->boss_slots[slot] = &st;
                 st.boss = 1;
                 st.boss_id = int8_t(slot);
                 st.flags |= 2;
+                st.protect = 0.0f;
+                for (int k = 0; k < 8; ++k) {
+                    g.spell_segment_start[k] = 0;
+                    g.spell_segment_end[k] = 0;
+                }
                 if (st.enemy_slot >= 0) {
                     Enemy &en = g.enemies[st.enemy_slot];
                     en.boss = 1;
@@ -1192,13 +1335,18 @@ void exec_lifecycle(Access a, EState &st, const EInsn &ins, Game &g)
             break;
         }
         case 129:
+            st.flags = (st.flags & ~0x700000u) | ((uint32_t(raw_arg(ins, 0)) & 7u) << 20);
             break;
         case 130:
-            st.death_sub = int16_t(n(0));
+            st.death_sub = int16_t(raw_arg(ins, 0));
             break;
         case 131:
             st.life = n(0);
             st.initial_life = st.life > 0 ? st.life : 1;
+            for (int k = 0; k < 8; ++k) {
+                g.spell_segment_start[k] = 0;
+                g.spell_segment_end[k] = 0;
+            }
             break;
         case 132:
             st.lifetime = n(0);
@@ -1327,7 +1475,9 @@ void exec_control(Access a, EState &st, const EInsn &ins)
             st.point_items = n(0);
             st.power_items = n(1);
             break;
-        case 145: break;
+        case 145:
+            st.flags = (st.flags & ~0x2000000u) | ((raw_arg(ins, 0) & 1u) << 25);
+            break;
         case 149: case 150: break;
         case 151: break;
         case 152:
@@ -1342,9 +1492,18 @@ void exec_control(Access a, EState &st, const EInsn &ins)
             st.timeout_sub = st.death_sub;
             st.lifetime = 0;
             break;
-        case 155: case 156: break;
-        case 159: break;
-        case 165: break;
+        case 155:
+            st.flags = (st.flags & ~0x8000000u) | ((raw_arg(ins, 0) & 1u) << 27);
+            break;
+        case 156: break;
+        case 159: {
+            const int layer = n(0) & 0xFF;
+            st.draw_layer = uint8_t(layer < 4 ? layer : 0);
+            break;
+        }
+        case 165:
+            st.anim[0].rot_z = f(0);
+            break;
         case 166: {
             const float angle = f(2);
             const float scale = f(3);
@@ -1359,7 +1518,9 @@ void exec_control(Access a, EState &st, const EInsn &ins)
             if (float *target = float_target(a, ins, 0)) *target = angle;
             break;
         }
-        case 173: break;
+        case 173:
+            st.flags = (st.flags & ~0x40000000u) | ((uint32_t(n(0)) & 1u) << 30);
+            break;
         default: unsupported(ins.op); break;
     }
 }
@@ -1388,7 +1549,7 @@ void exec_scene(Access a, EState &st, const EInsn &ins, Game &g)
             // Clear all enemies (with cancel score) except the caller.
             for (int i = 0; i < kMaxEcl; ++i) {
                 EState &other = s_rt->ents[i];
-                if (other.used && &other != &st) {
+                if (other.used && &other != &st && !(other.flags2 & 0x40u)) {
                     if (other.enemy_slot >= 0) {
                         Enemy &e = g.enemies[other.enemy_slot];
                         if (e.alive) {
@@ -1402,12 +1563,37 @@ void exec_scene(Access a, EState &st, const EInsn &ins, Game &g)
             break;
         }
         case 124:
+            game_emit_se_at(g, n(0), st.x);
             break;
-        case 128:
+        case 128: {
+            const int slot_id = int(&st - &s_rt->ents[0]);
+            if (fx_owner_ring_count(g, slot_id) < 24) {
+                const float ax = read_f32(raw_arg(ins, 1));
+                const float ay = read_f32(raw_arg(ins, 2));
+                float px = ax, py = ay;
+                const float len = sqrtf(px * px + py * py);
+                if (len > 0.001f) { px /= len; py /= len; } else { px = 1.0f; py = 0.0f; }
+                const float r_target = read_f32(raw_arg(ins, 4));
+                game_spawn_effect(g, 13, 1, 0xff6060d0u, px, py, 0.0f,
+                                  st.x, st.y, slot_id, r_target);
+            }
             break;
+        }
         case 139:
-        case 140:
+        case 140: {
+            const int kind = n(0);
+            int count = n(1);
+            if (count < 1) count = 1;
+            if (count > 32) count = 32;
+            if (kind < 0 || kind >= 66) break;
+            const int32_t *ct = int_target(a, ins, 2);
+            const uint32_t color = uint32_t(ct != nullptr ? *ct : int32_t(raw_arg(ins, 2)));
+            const float p3 = ins.op == 140 ? f(3) : 0.0f;
+            const float p4 = ins.op == 140 ? f(4) : 0.0f;
+            const float p5 = ins.op == 140 ? f(5) : 0.0f;
+            game_spawn_effect(g, kind, count, color, p3, p4, p5, st.x, st.y, -1, 0.0f);
             break;
+        }
         case 141: {
             const int type = n(0);
             if (type >= 0 && type <= 8) {
@@ -1431,11 +1617,22 @@ void exec_scene(Access a, EState &st, const EInsn &ins, Game &g)
             st.lifetime += n(0);
             break;
         case 147:
+            s_rt->stage_interrupt = n(0);
+            s_rt->bg_interrupt_count++;
             break;
         case 148:
+            g.boss_lives_display = n(0) > 0 ? n(0) : 0;
+            st.lifetime += 1800;
             break;
-        case 158:
+        case 158: {
+            const int idx = n(0);
+            if (idx >= 0 && idx < 8) {
+                g.spell_segment_start[idx] = n(1);
+                g.spell_segment_end[idx] = n(2);
+                g.spell_segment_color[idx] = uint32_t(n(3));
+            }
             break;
+        }
         case 161:
             if (f(0) > 0) clear_enemy_bullets(g, true);
             break;
@@ -1443,16 +1640,51 @@ void exec_scene(Access a, EState &st, const EInsn &ins, Game &g)
             clear_enemy_bullets(g, true);
             break;
         case 163:
+            s_rt->timeline_parameter = n(0);
             break;
-        case 164:
+        case 164: {
+            const int mode = n(0);
+            g.spell_flags = (g.spell_flags & ~64u) | ((uint32_t(mode) & 1u) << 6);
+            if (mode == 0) {
+                s_rt->spell_ring_x = f(1);
+                s_rt->spell_ring_y = f(2);
+                s_rt->spell_ring_fixed = true;
+            }
             break;
+        }
         case 174:
+            st.base_fx = (st.flags & 0x800u) ? 2 : 1;
             break;
-        case 176:
+        case 176: {
+            g.game_flags = (g.game_flags & ~0x2180u) | 0x80u;
+            bool special = false;
+            if ((g.game_flags & 0x4000u) != 0) {
+                const int cs = s_rt->current_spell;
+                special = (cs >= 143 && cs <= 146) || (cs >= 171 && cs <= 190);
+            } else {
+                special = (variant_stage_route(g.stage_variant) == 6 ||
+                           variant_stage_route(g.stage_variant) == 7);
+            }
+            if (special) g.game_flags |= 0x2000u;
+            st.flags |= 0x40000000u;
             break;
-        case 179: case 180: case 181:
+        }
+        case 179:
+            g.clock_alpha = 255;
+            break;
+        case 180:
+            g.clock_alpha = 0;
+            break;
+        case 181:
+            if (g.clock_time < 12) {
+                game_emit_se(g, 45, 0);
+                g.clock_time++;
+                g.clock_ding_timer = 24;
+                g.clock_alpha = 255;
+            }
             break;
         case 184:
+            g.spell_flags = (g.spell_flags & ~2048u) | ((uint32_t(n(0)) & 1u) << 11);
             break;
         default:
             unsupported(ins.op);
@@ -1499,14 +1731,25 @@ void exec_emitter(Access a, EState &st, const EInsn &ins, Game &g)
                 ex.ib = n(4);
                 ex.fa = f(5);
                 ex.fb = f(6);
+                st.chain_dirty = true;
+            } else {
+                unsupported(ins.op);
             }
             break;
         }
         case 112:
             clear_enemy_bullets(g, true);
             break;
-        case 113:
+        case 113: {
+            const int s0 = n(0), s1 = n(1);
+            if (s0 < 0) st.em_flags &= ~0x200u;
+            else {
+                st.em_sound = s0;
+                st.em_flags |= 0x200u;
+            }
+            st.transform_sound = s1;
             break;
+        }
         default:
             unsupported(ins.op);
             break;
@@ -1531,6 +1774,10 @@ void call_sub_preserve(Ctx &ctx, int sub)
     memcpy(saved.ve, ctx.ve, sizeof(ctx.ve));
     memcpy(saved.interp, ctx.interp, sizeof(ctx.interp));
     start_sub(ctx, sub);
+    for (int k = 0; k < 4; ++k) {
+        ctx.via[k] = s_rt->int_args[k];
+        ctx.vfa[k] = s_rt->flt_args[k];
+    }
 }
 
 void exec_boss(Access a, EState &st, const EInsn &ins)
@@ -1603,6 +1850,12 @@ void exec_boss(Access a, EState &st, const EInsn &ins)
                     AsyncCtx &ac = s_rt->async_pool[i];
                     ac.used = true;
                     ac.owner = int16_t(&st - &s_rt->ents[0]);
+                    memcpy(ac.ctx.vi, st.ctx.vi, sizeof(ac.ctx.vi));
+                    memcpy(ac.ctx.vc, st.ctx.vc, sizeof(ac.ctx.vc));
+                    memcpy(ac.ctx.via, st.ctx.via, sizeof(ac.ctx.via));
+                    memcpy(ac.ctx.vf, st.ctx.vf, sizeof(ac.ctx.vf));
+                    memcpy(ac.ctx.vfa, st.ctx.vfa, sizeof(ac.ctx.vfa));
+                    memcpy(ac.ctx.ve, st.ctx.ve, sizeof(ac.ctx.ve));
                     ac.ctx = Ctx{};
                     start_sub(ac.ctx, sub);
                     memcpy(ac.ctx.vi, a.ctx.vi, sizeof(ac.ctx.vi));
@@ -1793,9 +2046,10 @@ void spell_end(Game &g)
     if (!g.spell_active) {
         g.spell_name = nullptr;
         g.spell_timer = 0;
+        g.spell_flags &= ~1u;
         return;
     }
-    const bool captured = g.spell_captured != 0;
+    const bool captured = (g.spell_flags & 4u) != 0 && (g.spell_flags & 8u) == 0;
     g.spell_active = 0;
     g.spell_result_kind = captured ? 1 : 2;
     g.spell_result_timer = captured ? 90 : 70;
@@ -1804,7 +2058,9 @@ void spell_end(Game &g)
         const int threshold = g.spell_initial_timeout - g.spell_initial_timeout / 7;
         const int remaining = g.spell_timeout;
         int items;
-        if (remaining >= threshold) {
+        if (g.spell_time700) {
+            items = 700;
+        } else if (remaining >= threshold) {
             items = 1000;
         } else if (remaining < 180) {
             items = 100;
@@ -1820,25 +2076,47 @@ void spell_end(Game &g)
             save_note_spell_capture(g.spell_number, int(remaining));
             save_note_lw_clear(g.spell_number, game_save_diff_index(g));
         }
+        g.spell_flags |= 0x200u;
+        if ((g.game_flags & 0x180u) != 0) {
+            g.game_flags = (g.game_flags & ~0x80u) | 0x100u;
+        }
+    } else {
+        g.spell_flags &= ~0x200u;
+        if ((g.game_flags & 0x180u) != 0) g.game_flags &= ~0x180u;
     }
+    g.spell_flags &= ~(1u | 2048u);
+    if (s_rt->boss_slots[0] != nullptr) s_rt->boss_slots[0]->flags &= ~0x8000000u;
     g.spell_name = nullptr;
     g.spell_timer = 0;
     g.spell_timeout = 0;
     g.spell_captured = 0;
+    g.spell_banner_hidden = false;
+    g.blindness_color = 0;
 }
 
 void spell_tick(Game &g)
 {
     if (g.spell_result_timer > 0) g.spell_result_timer--;
     if (!g.spell_active) return;
-    if (g.spell_timeout > 0) g.spell_timeout--;
-    if (g.spell_bonus_decay != 0 && g.spell_bonus_cur > 0) {
+    EState *boss = s_rt->boss_slots[0] != nullptr ? s_rt->boss_slots[0]
+                 : (s_rt->boss_slots[1] != nullptr ? s_rt->boss_slots[1] : nullptr);
+    if (boss != nullptr && boss->timeout > 0) {
+        g.spell_timeout = boss->timeout > boss->lifetime ? boss->timeout - boss->lifetime : 0;
+    }
+    const bool no_decay = (g.spell_flags & 0x800u) != 0 ||
+                          (boss != nullptr && (boss->flags & 0x8000000u) != 0);
+    if (!no_decay && g.spell_bonus_decay != 0 && g.spell_bonus_cur > 0) {
         const uint32_t step = g.spell_bonus_decay / 60;
         g.spell_bonus_cur = g.spell_bonus_cur > step ? g.spell_bonus_cur - step : 0;
         g.spell_bonus_cur -= g.spell_bonus_cur % 10;
     }
     g.spell_timer = g.spell_timeout;
-    if (g.spell_timeout <= 0) spell_end(g);
+    if (g.spell_timeout <= 0 && (boss == nullptr || boss->timeout <= 0)) {
+        if (!(g.spell_flags & 8u)) {
+            g.spell_flags = (g.spell_flags & ~4u) | 8u;
+            g.spell_captured = 0;
+        }
+    }
 }
 
 bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
@@ -1941,6 +2219,7 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
             return true;
         }
         case 37:
+            if (float *t = float_target(a, ins, 0)) *t = wrap_pi(f(0));
             return true;
         case 38: {
             const float angle = f(2);
@@ -2004,6 +2283,10 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
             memcpy(saved.ve, ctx.ve, sizeof(ctx.ve));
             memcpy(saved.interp, ctx.interp, sizeof(ctx.interp));
             start_sub(ctx, sub);
+            for (int k = 0; k < 4; ++k) {
+                ctx.via[k] = s_rt->int_args[k];
+                ctx.vfa[k] = s_rt->flt_args[k];
+            }
             return false;
         }
         case 53: {
@@ -2048,10 +2331,40 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
             return true;
         case 78:
             return true;
-        case 82:
-            st.protect = f(0);
+        case 82: {
+            const float r = f(0);
+            st.protect = r * r;
             return true;
-        case 79: case 80: case 81: case 83:
+        }
+        case 79: {
+            const uint32_t v = uint32_t(n(0));
+            uint32_t fl = st.flags & ~0x1000005cu;
+            fl |= (v & 1u) ? 0u : 0x40u;
+            fl |= (v & 2u) ? 0u : 4u;
+            fl |= (v & 4u) ? 0u : 8u;
+            fl |= (v & 8u) ? 0x10u : 0u;
+            fl |= (v & 16u) ? 0x10000000u : 0u;
+            st.flags = fl;
+            st.flags2 = (st.flags2 & ~0x40u) | ((v & 32u) ? 0x40u : 0u);
+            return true;
+        }
+        case 80:
+        case 81: {
+            const uint32_t v = uint32_t(n(0));
+            const bool en = (ins.op == 80);
+            auto set_bit = [](auto &word, uint32_t mask, bool on) {
+                if (on) word |= mask; else word &= ~mask;
+            };
+            if (v & 1u) set_bit(st.flags, 0x40u, !en);
+            if (v & 2u) set_bit(st.flags, 4u, !en);
+            if (v & 4u) set_bit(st.flags, 8u, !en);
+            if (v & 8u) set_bit(st.flags, 0x10u, en);
+            if (v & 16u) set_bit(st.flags, 0x10000000u, en);
+            if (v & 32u) set_bit(st.flags2, 0x40u, en);
+            return true;
+        }
+        case 83:
+            st.flags2 = (st.flags2 & ~2u) | ((uint32_t(n(0)) & 1u) << 1);
             return true;
         case 86: case 87: case 88: case 89:
         case 125: case 126: case 135:
@@ -2075,8 +2388,20 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
             const int score = n(familiar ? 5 : 6);
             EState *child = alloc_state();
             if (child != nullptr) {
+                memcpy(child->ctx.vi, st.ctx.vi, sizeof(child->ctx.vi));
+                memcpy(child->ctx.vc, st.ctx.vc, sizeof(child->ctx.vc));
+                memcpy(child->ctx.via, st.ctx.via, sizeof(child->ctx.via));
+                memcpy(child->ctx.vf, st.ctx.vf, sizeof(child->ctx.vf));
+                memcpy(child->ctx.vfa, st.ctx.vfa, sizeof(child->ctx.vfa));
+                memcpy(child->ctx.ve, st.ctx.ve, sizeof(child->ctx.ve));
                 spawn_ecl_enemy(g, *child, sub, x, y, life, item, score);
                 child->parent = int16_t(&st - &s_rt->ents[0]);
+                child->flags |= 0x100u;
+                child->flags = (child->flags & ~0x800u) | (uint32_t(s_rt->youkai) << 11);
+                child->draw_layer = s_rt->youkai ? 0 : 2;
+                child->flags &= ~4u;
+                child->flags2 = (child->flags2 & ~2u) | (uint32_t(s_rt->youkai) << 1);
+                if (ins.op == 92) child->flags |= 0x200u;
             }
             return true;
         }
@@ -2131,7 +2456,14 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
             const int timeout = st.timeout > 0 ? st.timeout : (st.timeout == 0 ? 1800 : 0);
             if (timeout > 0 && number < 222) {
                 g.spell_active = 1;
-                g.spell_captured = 0;
+                g.spell_captured = 1;
+                g.spell_banner_hidden = false;
+                uint32_t sf = g.spell_flags & ~uint32_t(1 | 4 | 8 | 16 | 512 | 1024 | 2048);
+                sf |= 1u | 4u;
+                if ((g.game_flags & 0x80u) != 0) sf |= 0x20u;
+                g.spell_flags = sf;
+                g.spell_time700 = (st.flags & 0x8000000u) ? 1 : 0;
+                s_rt->spell_ring_fixed = false;
                 g.spell_timeout = timeout;
                 g.spell_initial_timeout = timeout;
                 g.spell_bonus_cur = bonus;
@@ -2184,19 +2516,77 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
 
 // Native callbacks 136 (immediate) / 137 (per-frame). `args[0]` mirrors the
 // raw argument at instruction offset +16 (legacy raw(1)).
+
+void native8_orbit(Game &g, EState &self, Ctx &ctx)
+{
+    (void)g;
+    if (self.parent < 0 || self.parent >= kMaxEcl) return;
+    EState *sibs[kMaxEcl];
+    int ns = 0;
+    for (int i = 0; i < kMaxEcl; ++i) {
+        EState &o = s_rt->ents[i];
+        if (o.used && o.parent == self.parent) sibs[ns++] = &o;
+    }
+    for (int i = 1; i < ns; ++i) {
+        EState *key = sibs[i];
+        int j = i - 1;
+        while (j >= 0 && sibs[j]->spawn_seq > key->spawn_seq) {
+            sibs[j + 1] = sibs[j];
+            --j;
+        }
+        sibs[j + 1] = key;
+    }
+    const int32_t group = ctx.vc[2];
+    int32_t count = 0, first = -1;
+    for (int k = 0; k < ns; ++k) {
+        EState *o = sibs[k];
+        const int32_t oc2 = (o == &self) ? group : o->ctx.vc[2];
+        if (oc2 != group) continue;
+        o->ctx.vc[1] = count;
+        if (o == &self) ctx.vc[1] = count;
+        if (count == 0) first = k;
+        ++count;
+    }
+    ctx.vi[5] = 0;
+    if (ctx.vi[6] != count) {
+        if (ctx.vi[6]) ctx.vi[5] = 1;
+        ctx.vi[6] = count;
+    }
+    const int32_t index = ctx.vc[1];
+    ctx.vi[7] = int32_t(uint32_t(ctx.vi[7]) + 1u);
+    if (index == 0) return;
+    if (first < 0 || count <= 0) return;
+    EState *f = sibs[first];
+    float target = wrap_pi(f->orbit_a + float(index) * (2.0f * kPi) / float(count));
+    if (f->ctx.vi[7] != ctx.vi[7]) target = wrap_pi(target + f->orbit_v);
+    float delta = target - wrap_pi(self.orbit_a + self.orbit_v);
+    if (fabsf(delta) > kPi) delta += (delta <= 0.0f ? 2.0f * kPi : -2.0f * kPi);
+    self.orbit_a = wrap_pi(self.orbit_a + delta * 0.02f);
+}
+
 void native_run(Game &g, EState &st, Ctx &ctx, int id, const uint32_t *args)
 {
     if (id < 0 || id >= 32) return;
     switch (id) {
         case 0:
-            // Mystia darkness: handled by spell presentation; no-op here.
+            g.blindness_color = uint32_t(ctx.vi[0]);
+            g.blindness_radius = ctx.vf[0];
             break;
         case 1:
+            game_screen_effect(g, 3, 60, 1, -1, 0, 0xffffffffu);
+            break;
         case 17:
+            game_screen_effect(g, 3, 180, 1, -1, 0, 0xffffffffu);
+            break;
         case 10:
+            game_screen_effect(g, 3, 30, 5, 0x40ffffff, 0, 0x40ffffffu);
+            game_screen_effect(g, 7, 4, 120, 190, 60, 0);
+            break;
         case 13:
+            g.bg_tint = 0xffc03030u;
+            break;
         case 15:
-            g.flash_timer = 8;
+            game_screen_effect(g, 7, 16, 20, 20, 20, 0);
             break;
         case 2: {
             // Fairy bounce: reflect on stage bounds.
@@ -2205,10 +2595,19 @@ void native_run(Game &g, EState &st, Ctx &ctx, int id, const uint32_t *args)
             break;
         }
         case 3:
-        case 5:
-        case 6:
+            game_start_spell_bg(g, 0);
+            break;
         case 20:
-            g.flash_timer = 4;
+            game_start_spell_bg(g, 1);
+            break;
+        case 6:
+            game_start_spell_bg(g, 2);
+            break;
+        case 5:
+            game_end_spell_bg(g);
+            break;
+        case 8:
+            native8_orbit(g, st, ctx);
             break;
         case 4:
         case 7:
@@ -2337,10 +2736,16 @@ void native_run(Game &g, EState &st, Ctx &ctx, int id, const uint32_t *args)
             ctx.vi[0] = s_rt->current_spell;
             break;
         case 22:
-            g.flash_timer = 6;
+            // Spell Resurrection announcement (style 1, no bonus label).
+            g.spell_flags = (g.spell_flags | 1024u) & ~17u;
+            g.spell_name = "\xe3\x80\x8c\xe3\x83\xaa\xe3\x82\xb6\xe3\x83\xac\xe3\x82\xaf\xe3\x82\xb7\xe3\x83\xa7\xe3\x83\xb3\xe3\x80\x8d";
+            g.spell_banner_hidden = false;
+            g.announce_timer = 180;
+            game_emit_se(g, 14, 0);   // se_cat00 spell announcement sound
             break;
         case 23:
-            g.spell_timer = 0;
+            // end_enemy_announcement: purely retires the banner UI.
+            g.spell_banner_hidden = true;
             break;
         case 24:
             ctx.vi[0] = g.captured_spells;
@@ -2354,6 +2759,8 @@ void native_run(Game &g, EState &st, Ctx &ctx, int id, const uint32_t *args)
             break;
         }
         case 26:
+            g.world_paused = (args[0] & 0xFFu) != 0;
+            break;
         default:
             break;
     }
@@ -2391,11 +2798,13 @@ void step_ctx(Game &g, EState &st, Ctx &ctx)
             call_sub_preserve(ctx, sub);
         }
     }
+    if (ctx.native_id >= 0 && st.life > 0) {
+        native_run(g, st, ctx, ctx.native_id, ctx.native_args);
+    }
     if (ctx.wait > 0) {
         ctx.wait--;
         return;
     }
-    if (ctx.native_id >= 0) native_run(g, st, ctx, ctx.native_id, ctx.native_args);
     int budget = 256;
     while (budget-- > 0) {
         if (ctx.pc < 0 || uint32_t(ctx.pc) + 12 > s_rt->stage.size) {
@@ -2409,6 +2818,8 @@ void step_ctx(Game &g, EState &st, Ctx &ctx)
             continue;
         }
         bool advance = true;
+        if (ctx.sub == 34 && ctx.depth == 0 && st.phase_timer <= 2) {
+        }
         if ((ins.diff & s_rt->diff_mask) == s_rt->diff_mask) {
             advance = exec_one(g, st, ins, ctx);
         }
@@ -2423,29 +2834,65 @@ void step_ctx(Game &g, EState &st, Ctx &ctx)
     ctx.timer++;
 }
 
+void reset_emitter_template(EState &st)
+{
+    memset(st.extras, 0, sizeof(st.extras));
+    st.chain_dirty = true;
+    st.em_sound = 7;
+    st.transform_sound = 25;
+    st.em_flags = 0;
+    st.emitter_period = 0;
+    st.emitter_time = 0;
+    st.em_ox = st.em_oy = 0;
+}
+
 void apply_life_changes(Game &g, EState &st)
 {
-    // Life thresholds spawn their subroutine when crossed.
+    // Life thresholds (original EnemyPopulation::check_life): clamp life to the
+    // threshold, clear threshold slot, switch main context to threshold sub,
+    // reset emitter and timeout.
     for (int i = 0; i < 4; ++i) {
         if (st.thresholds[i] >= 0 && st.life < st.thresholds[i] &&
             st.threshold_subs[i] >= 0) {
+            const int32_t thr = st.thresholds[i];
             const int sub = st.threshold_subs[i];
             st.thresholds[i] = -1;
+            st.threshold_subs[i] = -1;
+            st.life = thr;
+            if (st.enemy_slot >= 0 && g.enemies[st.enemy_slot].alive) {
+                g.enemies[st.enemy_slot].hp = thr;
+            }
             clear_enemy_bullets(g, true);
             clear_ctx(st.ctx);
             start_sub(st.ctx, sub);
+            st.timeout = -1;
+            st.timeout_timer = 0;
+            st.lifetime = 0;
+            reset_emitter_template(st);
+            // Protect player briefly on phase transition (player_state=3, 70f).
+            if (!g.player.invuln || g.player.invuln < 70) g.player.invuln = 70;
+            break;
         }
     }
-    if (st.timeout > 0) {
-        st.timeout_timer++;
-        if (st.timeout_timer >= st.timeout) {
-            const int sub = st.timeout_sub;
-            st.timeout = 0;
-            st.timeout_timer = 0;
+    // Original check_timeout: compares enemy.lifetime against timeout, switches
+    // main to timeout_sub and fails capture (unless op155 flag27 set).
+    if (st.timeout > 0 && st.lifetime >= st.timeout) {
+        const int sub = st.timeout_sub;
+        st.timeout = -1;
+        st.timeout_sub = st.death_sub;
+        st.lifetime = 0;
+        st.timeout_timer = 0;
+        clear_ctx(st.ctx);
+        if (sub >= 0) start_sub(st.ctx, sub);
+        if (!(st.flags & 0x8000000u)) {
+            if (g.spell_active) {
+                g.spell_flags = (g.spell_flags & ~4u) | 8u;
+                g.spell_captured = 0;
+                g.spell_bonus_cur = 0;
+            }
             clear_enemy_bullets(g, true);
-            clear_ctx(st.ctx);
-            if (sub >= 0) start_sub(st.ctx, sub);
         }
+        reset_emitter_template(st);
     }
     if (st.enemy_slot >= 0) {
         Enemy &e = g.enemies[st.enemy_slot];
@@ -2752,6 +3199,7 @@ bool ecl_stage_start(Game &g)
     s_rt->boss_seen = false;
     for (int i = 0; i < 4; ++i) s_rt->signals[i] = -1;
     s_rt->diff_mask = 1u << (g.settings.difficulty & 3);
+    s_rt->stage_route = variant_stage_route(variant);
     s_rt->stage_anm = stage_anm_for(variant);
     s_rt->card_file = card_anm_for(variant);
     s_rt->card_active = false;
@@ -2782,7 +3230,14 @@ void ecl_stage_tick(Game &g)
     if (s_rt == nullptr || !s_rt->started) return;
     s_rt->player_x = (g.player.x - kOffX) / kScale;
     s_rt->player_y = g.player.y / kScale;
+    s_rt->shot = g.character;
+    s_rt->youkai = game_is_player_youkai(g) ? 1 : 0;
+    s_rt->time_orbs = g.time_orbs;
+    s_rt->last_spell_quota = g.last_spell_requirement;
+    s_rt->difficulty = g.settings.difficulty;
     spell_tick(g);
+    s_rt->spell_flags_mirror = g.spell_flags;
+    s_rt->spell_remaining = g.spell_timeout;
     step_timeline(g);
 
     for (int i = 0; i < kMaxEcl; ++i) {
@@ -2797,36 +3252,86 @@ void ecl_stage_tick(Game &g)
                 }
             }
         }
-        st.phase_timer++;
-        if (st.enemy_slot >= 0) {
-            Enemy &en = g.enemies[st.enemy_slot];
-            if (en.alive) st.life = en.hp;
-        }
-        step_ctx(g, st, st.ctx);
-        update_interpolation(st.ctx, st);
-        for (int slot = 0; slot < 4; ++slot) {
-            const int ai = st.async_slot[slot];
-            if (ai < 0 || ai >= kMaxAsync) continue;
-            AsyncCtx &ac = s_rt->async_pool[ai];
-            if (!ac.used) {
-                st.async_slot[slot] = -1;
-                continue;
+        const bool frozen = ecl_is_frozen_now(g, st);
+        if (!frozen) {
+            st.phase_timer++;
+            if (st.enemy_slot >= 0) {
+                Enemy &en = g.enemies[st.enemy_slot];
+                if (en.alive) st.life = en.hp;
             }
-            step_ctx(g, st, ac.ctx);
-            update_interpolation(ac.ctx, st);
-            if (ac.ctx.finished) {
-                ac.used = false;
-                st.async_slot[slot] = -1;
+            step_ctx(g, st, st.ctx);
+            update_interpolation(st.ctx, st);
+            for (int slot = 0; slot < 4; ++slot) {
+                const int ai = st.async_slot[slot];
+                if (ai < 0 || ai >= kMaxAsync) continue;
+                AsyncCtx &ac = s_rt->async_pool[ai];
+                if (!ac.used) {
+                    st.async_slot[slot] = -1;
+                    continue;
+                }
+                step_ctx(g, st, ac.ctx);
+                update_interpolation(ac.ctx, st);
+                if (ac.ctx.finished) {
+                    ac.used = false;
+                    st.async_slot[slot] = -1;
+                }
             }
+            if (!st.used) continue;
+            update_motion(st);
+            repeat_shot(g, st);
+            update_enemy_pose(st);
+            if (!g.world_paused) st.lifetime++;
+            if (st.flags & 0x100u) {
+                st.flags = (st.flags & ~0x800u) | (uint32_t(s_rt->youkai) << 11);
+                st.draw_layer = s_rt->youkai ? 0 : 2;
+                if (st.base_fx != 0) st.base_fx = s_rt->youkai ? 2 : 1;
+            }
+            if ((st.flags2 & 2u) != 0 && !(st.flags & 0x800u) && (st.lifetime & 1) == 0) {
+                game_spawn_effect(g, 38, 1, 0xffffffffu, 0, 0, 0, st.x, st.y, -1, 0.0f);
+            }
+            apply_life_changes(g, st);
         }
-        update_motion(st);
-        repeat_shot(g, st);
-        update_enemy_pose(st);
-        apply_life_changes(g, st);
-        if (st.enemy_slot >= 0) sync_enemy(g, st);
-        if (st.used) update_enemy_animations(st);
         if (!st.used) continue;
-        if (st.ctx.finished || (!st.boss && st.phase_timer > 1200)) {
+        if (st.enemy_slot >= 0) {
+            sync_enemy(g, st);
+            // On-screen latch for offscreen recycling (0x1000000).
+            if (st.x >= 0.0f && st.x <= kEclW && st.y >= -32.0f && st.y <= kEclH + 32.0f) {
+                st.flags |= 0x1000000u;
+            }
+            if (g.enemies[st.enemy_slot].alive) {
+                g.enemies[st.enemy_slot].ecl_flags = st.flags;
+            }
+        }
+        // Contact collision and body graze (original EnemyContact).
+        if (!frozen && g.mode == Mode::Playing && g.player.death_timer == 0 &&
+            g.last_spell_timer <= 0 && st.life > 0) {
+            const float sx = screen_x(resolved_x(st)), sy = screen_y(resolved_y(st));
+            const float dx = sx - g.player.x, dy = sy - g.player.y;
+            const float d2 = dx * dx + dy * dy;
+            if ((st.flags & 4u) != 0 && (st.flags & 0x830u) == 0) {
+                float hr = (st.hitbox_x + st.hitbox_y) * 0.5f * kScale / 1.5f;
+                if (hr < 5.0f) hr = 5.0f;
+                if (d2 < hr * hr) {
+                    if (!st.boss && !(st.flags & 0x80u)) {
+                        st.life -= 10;
+                        if (st.enemy_slot >= 0) g.enemies[st.enemy_slot].hp = st.life;
+                    }
+                    game_damage_player(g);
+                }
+            }
+            if ((st.flags & 0x80u) != 0 && (st.lifetime % 6) == 0) {
+                float gr = (st.hitbox_x + st.hitbox_y) * 0.5f * kScale / 0.7f;
+                if (d2 < gr * gr) {
+                    g.player.graze++;
+                    g.score += 120;
+                    g.sfx_seq[SFX_GRAZE]++;
+                }
+            }
+        }
+        if (st.enemy_slot >= 0) sync_enemy(g, st);
+        if (!st.used) continue;
+        if (st.ctx.finished ||
+            (!st.boss && st.phase_timer > 1200 && !(st.flags & 0x10000000u))) {
             if (st.boss && st.enemy_slot >= 0) {
                 Enemy &boss_enemy = g.enemies[st.enemy_slot];
                 ecl_enemy_defeated(g, boss_enemy);
@@ -2842,10 +3347,13 @@ void ecl_stage_tick(Game &g)
         if (e.alive && e.ecl_slot >= 0) {
             EState &st = s_rt->ents[e.ecl_slot];
             st.enemy_slot = int16_t(k);
-            e.x = screen_x(st.x);
-            e.y = screen_y(st.y);
+            e.x = screen_x(resolved_x(st));
+            e.y = screen_y(resolved_y(st));
             e.hp = st.life;
             e.maxhp = st.initial_life;
+            e.ecl_flags = st.flags;
+            e.ecl_flags2 = st.flags2;
+            e.ecl_frozen = ecl_is_frozen_now(g, st) ? 1 : 0;
         }
     }
 
@@ -2899,9 +3407,19 @@ void ecl_enemy_defeated(Game &g, Enemy &e)
     if (e.ecl_slot >= 0 && e.ecl_slot < kMaxEcl && s_rt != nullptr) {
         st = &s_rt->ents[e.ecl_slot];
     }
-    // Life thresholds run before a boss can die: if the damage this tick
-    // dropped hp past a threshold, clamp hp to the threshold and start the
-    // phase subroutine instead of killing the enemy.
+    if (st != nullptr && e.hp <= 0) {
+        // flags2 0x40 / 0x8 suppress life<=0 auto death (original die condition).
+        if ((st->flags2 & 0x48u) != 0) {
+            st->life = e.hp = 1;
+            return;
+        }
+        if (ecl_is_frozen_now(g, *st)) {
+            st->life = e.hp = 1;
+            return;
+        }
+    }
+    // Life thresholds run before a boss can die: clamp hp to threshold and
+    // switch to the threshold subroutine instead of killing.
     if (st != nullptr) {
         for (int i = 0; i < 4; ++i) {
             if (st->thresholds[i] >= 0 && st->life <= st->thresholds[i] &&
@@ -2909,13 +3427,29 @@ void ecl_enemy_defeated(Game &g, Enemy &e)
                 const int32_t thr = st->thresholds[i];
                 const int sub = st->threshold_subs[i];
                 st->thresholds[i] = -1;
+                st->threshold_subs[i] = -1;
                 st->life = thr;
                 e.hp = thr;
                 clear_enemy_bullets(g, true);
                 clear_ctx(st->ctx);
                 start_sub(st->ctx, sub);
+                st->timeout = -1;
+                st->timeout_timer = 0;
+                st->lifetime = 0;
+                reset_emitter_template(*st);
                 return;
             }
+        }
+    }
+    if (st != nullptr) {
+        const int dmode = int((st->flags & 0x700000u) >> 20);
+        if (dmode == 1 || (st->flags & 0x100000u) != 0) {
+            // Fake-death mode: clear hit/contact/hitbox flags, keep entity active.
+            st->flags = (st->flags | 0x800000u) & ~0x4cu;
+            st->life = e.hp = 1;
+            e.ecl_flags = st->flags;
+            if (g.spell_active) spell_end(g);
+            return;
         }
     }
     spawn_burst(g, e.x, e.y, e.boss ? rgb(240, 110, 220) : rgb(255, 160, 60),
@@ -2925,7 +3459,6 @@ void ecl_enemy_defeated(Game &g, Enemy &e)
     g.score += uint32_t(e.score > 0 ? e.score : 100);
     if (e.boss) {
         if (g.spell_active) {
-            g.spell_captured = 1;
             spell_end(g);
         }
         clear_enemy_bullets(g, true);
@@ -2933,9 +3466,6 @@ void ecl_enemy_defeated(Game &g, Enemy &e)
         set_banner(g, "BOSS DOWN", nullptr, 120);
         g.score += 200000;
     }
-    // Original enemy drop rules (EnemyDrops): item_reward >= 0 drops that
-    // item type; -1 drops a cycling power/point sequence every third enemy;
-    // power_items/point_items scatter around the enemy.
     const int reward = st != nullptr ? int(st->item) : 1;
     if (reward >= 0 && reward <= 8) {
         spawn_item(g, e.x, e.y, reward);
@@ -2963,12 +3493,10 @@ void ecl_enemy_defeated(Game &g, Enemy &e)
         }
         st->power_items = 0;
         st->point_items = 0;
-    }
-    if (st != nullptr) {
         st->life = 0;
         st->used = false;
-        if (st->boss_id >= 0 && st->boss_id < 8) {
-            s_rt->boss_slots[st->boss_id] = nullptr;
+        for (int k = 0; k < 8; ++k) {
+            if (s_rt->boss_slots[k] == st) s_rt->boss_slots[k] = nullptr;
         }
     }
     e.alive = 0;
@@ -3153,11 +3681,10 @@ void ecl_dialogue_faces(Game &g, const AnmFile *out[4])
 
 bool ecl_draw_enemy(Game &g, const Enemy &e)
 {
-    (void)g;
     if (s_rt == nullptr || e.ecl_slot < 0 || e.ecl_slot >= kMaxEcl) return false;
     EState &st = s_rt->ents[e.ecl_slot];
     if (!st.used) return false;
-    if (st.anim[0].file == nullptr) return false;
+    if ((st.flags & 0x10u) != 0) return true;   // 0x10 hidden: nothing drawn
     float dir = 0.0f;
     if (st.vx != 0.0f || st.vy != 0.0f) dir = atan2f(st.vy, st.vx);
     const auto place_sat = [&](int slot) {
@@ -3173,16 +3700,87 @@ bool ecl_draw_enemy(Game &g, const Enemy &e)
         anm_draw(copy, e.x + ox, e.y + oy);
     };
     place_sat(1);
-    {
+    if ((st.flags & 0x20u) == 0 && st.anim[0].file != nullptr) {
         AnmVm copy = st.anim[0];
-        if ((st.flags & 0x2000000) != 0) {
-            copy.rot_z = norm_angle_cl(copy.rot_z + dir);
+        if ((st.flags & 0x2000000u) != 0) {
+            copy.rot_z = dir;   // op145: rotation.z = direction (assignment)
         }
         anm_draw(copy, e.x + copy.pos2_x, e.y + copy.pos2_y);
+    } else if (st.anim[0].file == nullptr && (st.flags & 0x20u) == 0) {
+        return false;
     }
     place_sat(2);
-    (void)st;
     return true;
+}
+
+}  // namespace dm
+
+namespace dm {
+
+/* ------------------------------------------------------------------ */
+/* Public helpers for effects / bullet extras                          */
+/* ------------------------------------------------------------------ */
+
+const Sprite *ecl_bullet_sprite(Game &g, int type, int color)
+{
+    return bullet_sprite(g, type, color);
+}
+
+uint8_t ecl_bullet_radius(int type)
+{
+    return bullet_radius(type);
+}
+
+bool ecl_fx_owner_pos(Game &g, int ecl_slot, float &sx, float &sy, uint32_t &flags)
+{
+    if (s_rt == nullptr || ecl_slot < 0 || ecl_slot >= kMaxEcl) return false;
+    EState &st = s_rt->ents[ecl_slot];
+    if (!st.used) return false;
+    sx = screen_x(resolved_x(st));
+    sy = screen_y(resolved_y(st));
+    flags = st.flags;
+    (void)g;
+    return true;
+}
+
+void ecl_defeat_bosses(Game &g)
+{
+    if (s_rt == nullptr) return;
+    for (int i = 0; i < kMaxEcl; ++i) {
+        EState &st = s_rt->ents[i];
+        if (!st.used || !st.boss) continue;
+        st.flags &= ~0x40000000u;
+        st.flags2 &= ~0x80u;
+        st.thresholds[0] = st.thresholds[1] = st.thresholds[2] = st.thresholds[3] = -1;
+        st.life = 0;
+        if (st.enemy_slot >= 0 && g.enemies[st.enemy_slot].alive) {
+            g.enemies[st.enemy_slot].ecl_flags = st.flags;
+            g.enemies[st.enemy_slot].hp = 0;
+            ecl_enemy_defeated(g, g.enemies[st.enemy_slot]);
+        }
+    }
+}
+
+void ecl_spell_ring_pos(Game &g, float &sx, float &sy)
+{
+    if (s_rt != nullptr && s_rt->spell_ring_fixed &&
+        (g.spell_flags & 0x40u) != 0) {
+        sx = screen_x(s_rt->spell_ring_x);
+        sy = screen_y(s_rt->spell_ring_y);
+        return;
+    }
+    if (s_rt != nullptr) {
+        for (int i = 0; i < 8; ++i) {
+            EState *b = s_rt->boss_slots[i];
+            if (b != nullptr && b->used) {
+                sx = screen_x(resolved_x(*b));
+                sy = screen_y(resolved_y(*b));
+                return;
+            }
+        }
+    }
+    sx = kOffX + 192.0f * kScale;
+    sy = 150.0f;
 }
 
 }  // namespace dm

@@ -619,7 +619,9 @@ void shots_tick(Game &g)
     // Auto shooting pulse (same 20-frame cadence as the original).
     if (p.shooting_timer < 0) p.shooting_timer = 0;
     const int frame = p.shooting_timer;
-    if (p.death_timer == 0) emit_stream(g, p.focus ? 1 : 0, frame);
+    if (p.death_timer == 0 && (g.game_flags & 0x2000u) == 0) {
+        emit_stream(g, p.focus ? 1 : 0, frame);
+    }
     p.shooting_timer++;
     if (p.shooting_timer >= 20) p.shooting_timer = -1;
     if (p.shooting_timer < 0) p.shooting_timer = 0;
@@ -651,6 +653,13 @@ void shots_tick(Game &g)
 void shots_damage_enemy(Game &g, Enemy &e)
 {
     if (!g.shots_ready) return;
+    // Original combat gates: game_flags 0x2000 absorbs player shots (time items,
+    // no HP damage); enemy flags 0x40 hit enable and 0x830 mask (0x10/0x20/0x800).
+    if ((g.game_flags & 0x2000u) != 0) return;
+    if (e.ecl_slot >= 0 &&
+        ((e.ecl_flags & 0x40u) == 0 || (e.ecl_flags & 0x830u) != 0 || e.ecl_frozen)) {
+        return;
+    }
     const float esize = float(e.hit_r) * 2.0f;
     const float ex0 = e.x - esize * 0.5f, ex1 = e.x + esize * 0.5f;
     const float ey0 = e.y - esize * 0.5f, ey1 = e.y + esize * 0.5f;
@@ -685,7 +694,13 @@ void shots_damage_enemy(Game &g, Enemy &e)
     }
     if (gauge_youkai_bonus(g)) total = total * 106 / 100;
     if (total > 0) {
-        e.hp -= total;
+        // Enemy flag 0x8 enables HP deduction; with 0x40 on and 0x8 off bullets
+        // still register hits, flash and score without reducing HP.
+        if (e.ecl_slot < 0 || (e.ecl_flags & 0x8u) != 0) {
+            e.hp -= total;
+        } else {
+            g.score += uint32_t(total);
+        }
         e.flash = 3;
         g.sfx_seq[SFX_HIT]++;
     }
