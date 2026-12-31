@@ -175,6 +175,18 @@ uint8_t *game_stream_blob(const char *name, size_t &size_out)
 {
     size_out = 0;
     if (name == nullptr) return nullptr;
+    // Prefer resident PSRAM pack if present; fall back to stream reader.
+    if (s_pack_base != nullptr && s_pack_entries != nullptr) {
+        for (uint32_t i = 0; i < s_pack_count; ++i) {
+            if (s_pack_entries[i].w == 0xFFFF &&
+                strncmp(s_pack_entries[i].name, name, 16) == 0) {
+                size_out = s_pack_entries[i].mask;
+                return const_cast<uint8_t *>(s_pack_base + s_pack_entries[i].pix);
+            }
+        }
+    }
+    return nullptr;
+
     if (s_pack_reader != nullptr) {
         const long want = s_pack_reader(name, nullptr, 0);
         if (want > 0 && want <= (64L * 1024 * 1024) && s_stream_used < 16) {
@@ -191,20 +203,15 @@ uint8_t *game_stream_blob(const char *name, size_t &size_out)
             }
         }
     }
-    if (s_pack_base != nullptr && s_pack_entries != nullptr) {
-        for (uint32_t i = 0; i < s_pack_count; ++i) {
-            if (s_pack_entries[i].w == 0xFFFF &&
-                strncmp(s_pack_entries[i].name, name, 16) == 0) {
-                size_out = s_pack_entries[i].mask;
-                return const_cast<uint8_t *>(s_pack_base + s_pack_entries[i].pix);
-            }
-        }
-    }
     return nullptr;
 }
 
+static const uint8_t *s_end_blob = nullptr;
+static size_t s_end_sz = 0;
+
 void game_stream_reset()
 {
+
     ecl_stream_faces_reset();
     for (int i = 0; i < s_stream_used; ++i) {
         if (s_stream_bufs[i] != nullptr) heap_caps_free(s_stream_bufs[i]);
@@ -214,6 +221,15 @@ void game_stream_reset()
     if (s_game != nullptr && s_bg1_ram != nullptr) {
         s_game->assets.bg_ram = s_bg1_ram;
         s_game->assets.bg_screen.pix = s_bg1_ram;
+    }
+
+    s_end_blob = nullptr;
+    s_end_sz = 0;
+    if (s_game != nullptr) {
+        if (s_game->end.staff_anm.sprites != nullptr) {
+            heap_caps_free(s_game->end.staff_anm.sprites);
+        }
+        s_game->end = EndState{};
     }
 }
 
@@ -448,7 +464,7 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         if (dim != nullptr) {
             memcpy(dim, bg, bg_bytes);
             gfx_bind(dim);
-            gfx_fill_blend(0, 0, kScreenW, kScreenH, C_BLACK, 150);
+            gfx_fill_blend(0, 0, kScreenW, kScreenH, C_BLACK, 132);
             a.bg_dim.pix = dim;
             a.bg_dim.w = kScreenW;
             a.bg_dim.h = kScreenH;
@@ -757,10 +773,329 @@ void clear_enemy_bullets(Game &g, bool into_items)
 /* Reset                                                                     */
 /* ------------------------------------------------------------------------- */
 
+
+void game_reset_to_title();
+
+namespace {
+
+bool end_read_cmd(int script_idx, int cursor, uint32_t &type, int32_t &a, int32_t &b,
+                  char out_text[128])
+{
+    if (s_end_blob == nullptr || s_end_sz < 120) return false;
+    uint32_t count = 0;
+    memcpy(&count, s_end_blob + 4, 4);
+    if (count == 0 || count > 64) return false;
+    const size_t cmd_base = 8 + size_t(count) * 8;
+    uint32_t st = 0, cnt = 0;
+    if (script_idx < 0 || int(script_idx) >= int(count)) return false;
+    const size_t idx_off = 8 + size_t(script_idx) * 8;
+    if (idx_off + 8 > s_end_sz) return false;
+    memcpy(&st, s_end_blob + idx_off, 4);
+    memcpy(&cnt, s_end_blob + idx_off + 4, 4);
+    (void)st;
+    if (cursor < 0 || cursor >= int(cnt)) return false;
+    const size_t rec = cmd_base + size_t(st) * 132 + size_t(cursor) * 132;
+    if (rec + 132 > s_end_sz) return false;
+    memcpy(&type, s_end_blob + rec, 4);
+    memcpy(&a, s_end_blob + rec + 4, 4);
+    memcpy(&b, s_end_blob + rec + 8, 4);
+    memcpy(out_text, s_end_blob + rec + 12, 120);
+    out_text[120] = '\0';
+    out_text[strnlen(out_text, 120)] = '\0';
+    return true;
+}
+
+bool end_jump_to_index(EndState &es, int index)
+{
+    if (s_end_blob == nullptr || s_end_sz < 16 || index < 0 || index >= 64) return false;
+    uint32_t count = 0;
+    memcpy(&count, s_end_blob + 4, 4);
+    if (index >= int(count)) return false;
+    uint32_t st = 0, cnt = 0;
+    const size_t idx_off = 8 + size_t(index) * 8;
+    if (idx_off + 8 > s_end_sz) return false;
+    memcpy(&st, s_end_blob + idx_off, 4);
+    memcpy(&cnt, s_end_blob + idx_off + 4, 4);
+    es.entry = index;
+    es.start_cmd = int(st);
+    es.cmd_count = int(cnt);
+    es.cursor = 0;
+    es.wait = 0;
+    es.page_wait = 0;
+    es.line_count = 0;
+    memset(es.lines, 0, sizeof(es.lines));
+    es.is_staff = (index >= 12);
+    es.fade_timer = 0;
+    es.fade_out = false;
+    for (int i = 0; i < 15; ++i) anm_reset(es.staff_vms[i]);
+    return true;
+}
+
+void end_append_line(EndState &es, const char *text)
+{
+    if (es.line_count >= 14) {
+        es.line_count = 0;
+        memset(es.lines, 0, sizeof(es.lines));
+        es.page_wait = 30;
+    }
+    if (es.page_wait > 0) return;
+    char *dst = es.lines[es.line_count++];
+    size_t n = strnlen(text, sizeof(es.lines[0]) - 1);
+    memcpy(dst, text, n);
+    dst[n] = '\0';
+}
+
+void end_exec(Game &g, bool skip_waits)
+{
+    EndState &es = g.end;
+    for (int budget = 0; budget < 4096; ++budget) {
+        if (es.cursor >= es.cmd_count || es.cursor < 0) {
+            game_reset_to_title();
+            return;
+        }
+        uint32_t type = 0;
+        int32_t a = 0, b = 0;
+        char text[128] = {};
+        if (!end_read_cmd(es.entry, es.cursor, type, a, b, text)) {
+            game_reset_to_title();
+            return;
+        }
+        es.cursor++;
+
+        switch (type) {
+            case 0:
+                game_reset_to_title();
+                return;
+            case 1:
+                end_append_line(es, text);
+                if (es.page_wait <= 0) es.wait = skip_waits ? 10 : es.line_delay;
+                return;
+            case 2: {
+                size_t bsz = 0;
+                uint8_t *blob = game_stream_blob(text, bsz);
+                if (blob != nullptr && bsz >= size_t(4 + 394 * 460 * 2)) {
+                    es.cg_ptr = blob + 4;
+                }
+                break;
+            }
+            case 3:
+                es.wait = skip_waits ? 12 : (a > 0 ? a : 30);
+                return;
+            case 4:
+                es.page_wait = skip_waits ? 30 : (a > 0 ? a : 120);
+                return;
+            case 5: {
+                size_t len = strnlen(text, sizeof(text));
+                if (len > 0) {
+                    const bool has_wav = len >= 4 && strcmp(text + len - 4, ".wav") == 0;
+                    snprintf(es.music_track, sizeof(es.music_track), has_wav ? "%s" : "%s.wav", text);
+                    g.music_fade_timer = 0;
+                    g.music_fade_pct = 100;
+                    g.music_stopped = false;
+                }
+                break;
+            }
+            case 6: {
+                const int sec = a > 0 ? a : 1;
+                g.music_fade_total = sec * 60;
+                g.music_fade_timer = g.music_fade_total;
+                break;
+            }
+            case 7:
+                es.fade_total = b > 0 ? b : 60;
+                es.fade_timer = es.fade_total;
+                es.fade_out = (a != 1);
+                break;
+            case 8:
+                es.scroll_y = a > 0 ? float(a) : 0.0f;
+                break;
+            case 9:
+                es.scroll_speed = b != 0 ? float(a) / float(b) : 0.0f;
+                break;
+            case 10:
+                es.line_count = 0;
+                memset(es.lines, 0, sizeof(es.lines));
+                for (int i = 0; i < 15; ++i) anm_reset(es.staff_vms[i]);
+                break;
+            case 11:
+                if (!end_jump_to_index(es, a)) {
+                    game_reset_to_title();
+                    return;
+                }
+                break;
+            case 12:
+                end_append_line(es, text);
+                break;
+            case 14:
+                if (a >= 2 && a <= 180) es.line_delay = a;
+                break;
+            case 15: {  // VM_A: staff01.anm VM slot (slot, script, sprite)
+                const int slot = int((a >> 16) & 0xFF);
+                const int sprite = int(a & 0xFFFF);
+                const int script = int(b);
+                if (!es.staff_anm_loaded) {
+                    size_t ssz = 0;
+                    uint8_t *sb = game_stream_blob("staff_anm", ssz);
+                    if (sb != nullptr && ssz >= 8) {
+                        memset(&es.staff_anm, 0, sizeof(AnmFile));
+                        if (ecl_parse_blob_to_anm(sb, ssz, es.staff_anm)) {
+                            es.staff_anm_loaded = true;
+                        }
+                    }
+                }
+                if (es.staff_anm_loaded && slot >= 0 && slot < 15) {
+                    AnmVm &vm = es.staff_vms[slot];
+                    anm_start(&es.staff_anm, vm, script);
+                    anm_set_sprite(vm, sprite);
+                    // Default anchor centre-ish in playfield coordinates until script moves it.
+                    if (vm.pos_x == 0.0f && vm.pos_y == 0.0f) {
+                        vm.pos_x = 192.0f;
+                        vm.pos_y = 224.0f;
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
+void tick_ending(Game &g, const Input &in)
+{
+    EndState &es = g.end;
+    es.elapsed++;
+    if (g.mode != Mode::Ending) return;
+    if (in.bomb_pressed || (in.pressed && in.x >= 358.0f && in.y >= 416.0f)) {
+        game_reset_to_title();
+        return;
+    }
+    if (g.autoplay) {
+        if (es.wait > 6) es.wait = 6;
+        if (es.page_wait > 6) es.page_wait = 6;
+    } else if (in.pressed) {
+        if (es.page_wait > 0) es.page_wait = 0;
+        else if (es.wait > 0) es.wait = 0;
+    }
+
+    if (es.page_wait > 0) {
+        --es.page_wait;
+        if (es.page_wait == 0) {
+            es.line_count = 0;
+            memset(es.lines, 0, sizeof(es.lines));
+            for (int i = 0; i < 15; ++i) anm_reset(es.staff_vms[i]);
+        }
+    }
+    if (es.wait > 0) --es.wait;
+    if (es.fade_timer > 0) --es.fade_timer;
+    if (es.scroll_y > 0.0f && es.scroll_speed != 0.0f) {
+        es.scroll_y -= es.scroll_speed;
+        if (es.scroll_y <= 0.0f) { es.scroll_y = 0.0f; es.scroll_speed = 0.0f; }
+    }
+
+    if (es.staff_anm_loaded) {
+        for (int i = 0; i < 15; ++i) {
+            AnmVm &vm = es.staff_vms[i];
+            if (vm.file != nullptr && vm.pc != nullptr && !vm.stopped) {
+                anm_step(vm);
+            }
+        }
+    }
+
+    if (es.wait <= 0 && es.page_wait <= 0 && g.mode == Mode::Ending) {
+        end_exec(g, g.autoplay);
+    }
+}
+
+}  // namespace
+
+void game_start_ending(int route, int kind)
+{
+    if (s_game == nullptr) return;
+    Game &g = *s_game;
+    game_stream_reset();
+
+    s_end_blob = game_stream_blob("end_data", s_end_sz);
+    if (s_end_blob == nullptr || s_end_sz < 120) {
+        game_reset_to_title();
+        return;
+    }
+    uint32_t magic = 0, count = 0;
+    memcpy(&magic, s_end_blob, 4);
+    memcpy(&count, s_end_blob + 4, 4);
+    if (magic != 0x31444E45u || count < 12 || count > 64 ||
+        s_end_sz < 8 + size_t(count) * 8) {
+        game_reset_to_title();
+        return;
+    }
+
+    static const int kTeams[12] = {0, 1, 2, 3, 0, 0, 1, 1, 2, 2, 3, 3};
+    const int ch = (g.character >= 0 && g.character < 12) ? g.character : 0;
+    const int team = kTeams[ch];
+    int use_kind = kind;
+    if (use_kind < 0) {
+        // TH08 ending selection (Ending::setup): Final B (route 7) yields 'c' (good,
+        // kind 2 -> staff00) when cleared without continues, else 'b' (kind 1 ->
+        // staff00b). Final A (route 6) yields 'b' without continues or 'a' (bad,
+        // kind 0, no staff) with continues. Early dawn passes kind 0 explicitly.
+        if (route == 7) {
+            use_kind = (g.continue_count == 0 && (g.game_flags & 0x100u) == 0) ? 2 : 1;
+        } else {
+            use_kind = (g.continue_count == 0) ? 1 : 0;
+        }
+    }
+    if (use_kind < 0) use_kind = 0;
+    if (use_kind > 2) use_kind = 2;
+
+    EndState es{};
+    es.line_delay = 12;
+    if (!end_jump_to_index(es, team * 3 + use_kind)) {
+        game_reset_to_title();
+        return;
+    }
+
+    g.end = es;
+    g.dlg.active = 0;
+    g.dlg.message = -1;
+    g.dlg.results_timer = 0;
+    g.bullet_count = 0;
+    g.shot_count = 0;
+    memset(g.enemies, 0, sizeof(g.enemies));
+    memset(g.items, 0, sizeof(g.items));
+    memset(g.lasers, 0, sizeof(g.lasers));
+    memset(g.particles, 0, sizeof(g.particles));
+    g.boss_alive = 0;
+    g.boss_name = nullptr;
+    g.spell_name = nullptr;
+    g.spell_active = 0;
+    g.spell_timer = 0;
+    g.spell_bg_mode = 0;
+    g.bg_tint = 0;
+    g.clock_alpha = 0;
+    g.blindness_radius = 0.0f;
+    g.blindness_color = 0;
+    g.shake_x = 0;
+    g.shake_y = 0;
+    g.music_stopped = false;
+    g.music_fade_timer = 0;
+    g.music_fade_pct = 100;
+    g.mode = Mode::Ending;
+
+    end_exec(g, false);
+}
+
+
 void game_reset_to_title()
 {
     Game &g = *s_game;
+    game_stream_reset();
     g.mode = Mode::Title;
+    g.music_fade_timer = 0;
+    g.music_fade_total = 0;
+    g.music_fade_pct = 100;
+    g.music_stopped = false;
+    g.continue_count = 0;
+    g.continue_count = 0;
     g.title_frame = 0;
     g.bullet_count = 0;
     g.shot_count = 0;
@@ -844,6 +1179,7 @@ static void apply_route_background(Game &g, int variant)
 
 void game_start_stage(int variant)
 {
+    game_stream_reset();  // releases prior stage/ending stream & staff buffers
     Game &g = *s_game;
     game_reset_to_title();
     g.mode = Mode::Playing;
@@ -949,7 +1285,9 @@ void game_start_stage_keep(int variant)
     const int points = g.points;
     const int point_extends = g.point_extends;
     const int next_extend = g.next_point_extend;
+    const int conts = g.continue_count;
     game_start_stage(variant);
+    g.continue_count = conts;
     g.high_score = hi > score ? hi : score;
     g.score = score;
     g.player.lives = lives;
@@ -2440,6 +2778,7 @@ void handle_settings(Game &g, const Input &in)
 
 void handle_input(Game &g, const Input &in)
 {
+    if (g.mode == Mode::Ending) return;  // input handled by tick_ending
     if (g.mode == Mode::Title) {
         if (in.pressed) {
             if (hit_rect(in.x, in.y, kTitleButtons[0])) {
@@ -2564,7 +2903,9 @@ void handle_input(Game &g, const Input &in)
                 game_reset_to_title();
                 g.mode = Mode::ExtraSelect;
             } else {
-                game_start_stage(g.stage_variant);
+                const int cc = g.continue_count + 1;
+                game_start_stage_keep(g.stage_variant);
+                g.continue_count = cc;
             }
         }
         return;
@@ -2597,18 +2938,21 @@ void handle_input(Game &g, const Input &in)
             const bool shot4b = (shot == 0 || shot == 3 || shot == 4 || shot == 5 ||
                                  shot == 10 || shot == 11);
             int next = 0;
-            if (g.clock_time >= 12 && cur != 6 && cur != 7 && cur != 8) {
-                next = -1;   // dawn reached early -> ending / title
+            int rt = variant_stage_route(cur);
+            if ((rt == 6 || rt == 7) && !variant_is_practice(cur) && !variant_is_last_word(cur)) {
+                // Final A (6A) or Final B (6B) mainline clear -> Ending (not Extra).
+                game_start_ending(rt, -1);
+            } else if (g.clock_time >= 12 && rt < 6 && rt >= 0) {
+                game_start_ending(rt, 0);
             } else if (cur == 1) next = 2;
             else if (cur == 2) next = 3;
             else if (cur == 3) next = shot4b ? 104 : 4;
             else if (cur == 4 || cur == 104) next = 5;
             else if (cur == 5) next = (g.game_flags & 0x1800u) ? 7 : 6;
-            else if (cur == 6 || cur == 7) next = 8;   // then EXTRA stage
             else if (cur == 8) next = 0;
             if (next > 0) {
                 game_start_stage_keep(next);
-            } else {
+            } else if (g.mode != Mode::Ending) {
                 game_reset_to_title();
             }
         }
@@ -3261,6 +3605,9 @@ void game_update(const Input &input)
         case Mode::Clear:
             update_particles(g);
             break;
+        case Mode::Ending:
+            tick_ending(g, input);
+            break;
     }
 }
 
@@ -3341,6 +3688,69 @@ void utf8_draw(const Assets &a, const char *text, int x, int y, uint16_t color)
 void utf8_center(const Assets &a, const char *text, int cx, int y, uint16_t color)
 {
     utf8_draw(a, text, cx - utf8_width(a, text) / 2, y, color);
+}
+
+void draw_ending(Game &g)
+{
+    const EndState &es = g.end;
+    const Assets &a = g.assets;
+    gfx_clear(rgb(0, 0, 0));
+
+    if (es.cg_ptr != nullptr) {
+        uint16_t *fb = gfx_framebuffer();
+        const int x0 = (kScreenW - 394) / 2;
+        if (fb != nullptr) {
+            for (int y = 0; y < 460 && y < kScreenH; ++y) {
+                memcpy(fb + y * kScreenW + x0, es.cg_ptr + size_t(y) * 394 * 2, 394 * 2);
+            }
+        }
+        gfx_fill_blend(0, 0, kScreenW, kScreenH, C_BLACK, 150);
+    }
+
+    if (es.staff_anm_loaded) {
+        for (int i = 0; i < 15; ++i) {
+            const AnmVm &vm = es.staff_vms[i];
+            if (vm.spr == nullptr || !vm.visible) continue;
+            AnmVm copy = vm;
+            // ANM positions are in original 640x480 screen coordinates.
+            const float ox = vm.pos_x + vm.pos2_x;
+            const float oy = vm.pos_y + vm.pos2_y;
+            // Main staff cards are authored around script x=176 (centre of 352-unit
+            // space); map them to screen centre. Far-right captions map on 640-space.
+            const float cx = (ox <= 352.0f) ? (float(kScreenW) * 0.5f)
+                                            : (ox * (float(kScreenW) / 640.0f));
+            const float cy = oy * (float(kScreenH) / 480.0f) * 0.92f + 6.0f;
+            copy.scale_x = vm.scale_x * 1.08f;
+            copy.scale_y = vm.scale_y * 1.08f;
+            anm_draw(copy, cx, cy);
+        }
+    }
+
+    for (int i = 0; i < es.line_count && i < 14; ++i) {
+        const char *line = es.lines[i];
+        if (line[0] == '\0') continue;
+        const int y = 26 + i * 27;
+        uint16_t col = es.is_staff ? ((i & 1) ? C_YELLOW : C_WHITE)
+                                  : rgb(242, 238, 222);
+        if (es.page_wait > 0) col = rgb(160, 156, 148);
+        utf8_center(a, line, kScreenW / 2, y, col);
+    }
+
+    if (es.fade_timer > 0 && es.fade_total > 0) {
+        int alpha = es.fade_out
+            ? (255 * (es.fade_total - es.fade_timer)) / es.fade_total
+            : (255 * es.fade_timer) / es.fade_total;
+        if (alpha < 0) alpha = 0;
+        if (alpha > 255) alpha = 255;
+        if (alpha > 0) gfx_fill_blend(0, 0, kScreenW, kScreenH, C_BLACK, alpha);
+    } else if (es.fade_out) {
+        gfx_fill(0, 0, kScreenW, kScreenH, C_BLACK);
+    }
+
+    gfx_fill_blend(358, 416, 94, 34, C_BLACK, 190);
+    gfx_fill(358, 416, 94, 1, C_GRAY);
+    gfx_fill(358, 449, 94, 1, C_GRAY);
+    gfx_text_center(a.font, "SKIP", 405, 426, C_CYAN, 1);
 }
 
 // -------------------------------------------------------------------------
@@ -4282,6 +4692,9 @@ void game_render(uint16_t *framebuffer)
     if (g.mode == Mode::History) {
         draw_history(g);
         return;
+    }    if (g.mode == Mode::Ending) {
+        draw_ending(g);
+        return;
     }
 
     if (g.stage_intro > 0) {
@@ -4569,6 +4982,9 @@ const char *game_debug_summary(char *buffer, size_t size)
 const char *game_bgm_name()
 {
     static const char *const kTitle = "th08_01.wav";
+    if (s_game != nullptr && s_game->mode == Mode::Ending) {
+        return s_game->end.music_track[0] != '\0' ? s_game->end.music_track : nullptr;
+    }
     // Rows follow stage route 0..8: 1,2,3,4A,4B,5,6A,6B,EX (from stage*.std), 9 = Last Word.
     static const char *const kStage[][3] = {
         {"th08_00.wav", "th08_03.wav", nullptr},        // 1

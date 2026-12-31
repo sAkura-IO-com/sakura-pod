@@ -160,6 +160,7 @@ bool is_streamed_category(const char *name)
     return std::strncmp(name, "fce_", 4) == 0 ||    // dialogue portrait ANMs
            std::strncmp(name, "bgr_", 4) == 0 ||    // per-route stage backgrounds
            std::strncmp(name, "endcg_", 6) == 0 ||  // ending CG images
+           std::strncmp(name, "staff_anm", 9) == 0 ||  // staff card ANM (streamed)
            title_sprite;
 }
 

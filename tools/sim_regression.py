@@ -218,6 +218,29 @@ def main() -> int:
             eo = _struct.unpack_from('<I', pdata, 24 + ei*32 + 20)[0]
             magic, ecnt = _struct.unpack_from('<II', pdata, eo)
             c.check(magic == 0x31444E45 and ecnt == 14, f"end_data header bad magic={magic:x} count={ecnt}")
+        c.check('staff_anm' in pnames, "full pack must contain staff_anm for real staff cards")
+        # Real gameplay -> 6B Clear -> tap -> Ending (mode=12)
+        r_a = subprocess.run(
+            [str(ROOT / "tools/sim/dm_sim"), str(pack), "--stage", "7", "--diff", "2",
+             "--autoplay", "--frames", "35000", "--prefix", str(tmp / "end_a")],
+            capture_output=True, text=True, timeout=90)
+        clear_frame = None
+        for ln in r_a.stdout.splitlines():
+            m = re.match(r"^frame=(\d+) [^\n]* mode=7\b", ln)
+            if m:
+                clear_frame = int(m.group(1))
+                break
+        c.check(clear_frame is not None, "6B autoplay did not reach Clear in 35000 frames")
+        if clear_frame is not None:
+            tap_at = clear_frame + 90
+            r_b = subprocess.run(
+                [str(ROOT / "tools/sim/dm_sim"), str(pack), "--stage", "7", "--diff", "2",
+                 "--autoplay", "--frames", str(clear_frame + 700),
+                 "--tap", f"{tap_at},230,230", "--prefix", str(tmp / "end_b")],
+                capture_output=True, text=True, timeout=90)
+            has_ending = any(re.match(r"^frame=\d+ [^\n]* mode=12\b", ln)
+                             for ln in r_b.stdout.splitlines())
+            c.check(has_ending, "6B Clear tap did not enter Mode::Ending (mode=12)")
         endcg = [n for n in pnames if n.startswith('endcg_')]
         c.check(len(endcg) >= 28, f"ending CG images missing ({len(endcg)})")
         # Lazy external face streaming via file-backed reader

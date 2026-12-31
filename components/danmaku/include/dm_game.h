@@ -286,7 +286,25 @@ inline const char *stage_route_label(int route)
     return route >= 0 && route < 9 ? kLabels[route] : "";
 }
 
-enum class Mode : uint8_t { Title, StageSelect, CharacterSelect, DifficultySelect, Playing, Paused, GameOver, Clear, Settings, ExtraSelect, PracticeSelect, History };
+enum class Mode : uint8_t { Title, StageSelect, CharacterSelect, DifficultySelect, Playing, Paused, GameOver, Clear, Settings, ExtraSelect, PracticeSelect, History, Ending };
+
+struct EndState {
+    int entry = 0;              // index into end_data table (0..13)
+    int start_cmd = 0, cmd_count = 0, cursor = 0;
+    int wait = 0, page_wait = 0, line_delay = 12;
+    int line_count = 0;
+    float scroll_y = 0.0f, scroll_speed = 0.0f;
+    int fade_timer = 0, fade_total = 0;
+    bool fade_out = false;
+    char lines[14][128] = {};
+    bool is_staff = false;
+    const uint8_t *cg_ptr = nullptr;  // 394x460 big-endian RGB565 pixels
+    char music_track[24] = {};
+    int elapsed = 0;
+    AnmVm staff_vms[15]{};
+    AnmFile staff_anm{};
+    bool staff_anm_loaded = false;
+};
 
 struct DialogueState {
     const uint8_t *blob = nullptr;
@@ -451,6 +469,8 @@ struct Game {
     uint32_t spell_bonus = 0;
     const uint8_t *spell_name_sjis = nullptr;
     DialogueState dlg;
+    EndState end{};
+    int continue_count = 0;
     int32_t spell_segment_start[8] = {};
     int32_t spell_segment_end[8] = {};
     int spell_active = 0;
@@ -515,6 +535,7 @@ Game &game();
 void game_set_high_score(uint32_t value);
 void game_reset_to_title();
 void game_start_stage(int variant = 0);
+void game_start_ending(int route, int kind = -1);
 /** Start the next stage of a run, carrying score/lives/bombs/power/graze/time. */
 void game_start_stage_keep(int variant);
 /** Release engine memory and state so a different pack can be loaded. */

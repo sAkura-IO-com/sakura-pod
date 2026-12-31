@@ -3152,6 +3152,11 @@ void apply_life_changes(Game &g, EState &st)
 
 }  // namespace
 
+bool ecl_parse_blob_to_anm(const uint8_t *blob, size_t size, AnmFile &out)
+{
+    return parse_face_blob_into(out, blob, size);
+}
+
 void ecl_stream_faces_reset()
 {
     if (s_rt == nullptr) return;

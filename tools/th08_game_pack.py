@@ -368,6 +368,83 @@ def add_face_pack(pack: "Pack", archive: Archive, key: str, name: str,
 # Pack writer
 # ---------------------------------------------------------------------------
 
+def add_staff_pack(pack: "Pack", archive: Archive) -> int:
+    """Pack staff01.anm into one self-contained blob `staff_anm`.
+
+    Layout matches face ANM blobs: u16 sprite_count, u16 script_count, u32 script
+    offsets (from blob start), then 12-byte sprite records (w, h, pix_off, mask_off)
+    followed by script bytes, RGB565 pixels and 1-bit masks. All 13 sprites keep
+    their original global index 0..12 and all scripts keep indices 0..7 so the
+    original `@a slot, script, sprite` arguments map 1:1.
+    """
+    data = archive.read("staff01.anm")
+    sprites = []   # (x, y, w, h, atlas)
+    scripts = []
+    for ent, rects, ns, nt in anm_entry_list(data):
+        atlas = decode_anm_pixels(ent)
+        if atlas is None:
+            raise ValueError("staff01.anm: entry has no texture")
+        for i in range(ns):
+            x, y, w, h = rects[i]
+            sprites.append((x, y, w, h, atlas))
+        for i in range(nt):
+            o = struct.unpack_from("<I", ent, 64 + ns * 4 + i * 8 + 4)[0]
+            cur = o
+            while True:
+                op, size = struct.unpack_from("<hH", ent, cur)
+                if op == -1:
+                    cur += 8
+                    break
+                if size < 8:
+                    raise ValueError("staff01.anm: bad script")
+                cur += size
+            scripts.append(ent[o:cur])
+    # Remap script sprite-select instructions (op 3) identity (indices unchanged)
+    new_scripts = [bytes(b) for b in scripts]
+    sc = len(new_scripts)
+    kept = []
+    for x, y, w, h, atlas in sprites:
+        img = atlas.crop((x, y, x + w, y + h)).convert("RGBA")
+        alpha = img.getchannel("A").point(lambda v: 255 if v >= 10 else 0)
+        bb = alpha.getbbox()
+        if bb is not None:
+            bx0 = max(0, bb[0] - 2); by0 = max(0, bb[1] - 2)
+            bx1 = min(img.width, bb[2] + 2); by1 = min(img.height, bb[3] + 2)
+            if bx1 > bx0 and by1 > by0:
+                img = img.crop((bx0, by0, bx1, by1))
+        nw, nh = img.size
+        kept.append((img, nw, nh))
+    spn = len(kept)
+    header_len = 4 + 4 * sc + 12 * spn
+    payload = bytearray()
+    script_offsets = []
+    for b in new_scripts:
+        script_offsets.append(header_len + len(payload))
+        payload += b
+
+    def align4() -> None:
+        while (header_len + len(payload)) % 4:
+            payload.append(0)
+
+    pix_offsets = []
+    for img, nw, nh in kept:
+        align4()
+        pix_offsets.append(header_len + len(payload))
+        payload += _face_pix565(img)
+    mask_offsets = []
+    for img, nw, nh in kept:
+        align4()
+        mask_offsets.append(header_len + len(payload))
+        payload += _face_bitmask(img)
+    header = bytearray(struct.pack("<HH", spn, sc))
+    for so in script_offsets:
+        header += struct.pack("<I", so)
+    for i, (img, nw, nh) in enumerate(kept):
+        header += struct.pack("<HHII", nw, nh, pix_offsets[i], mask_offsets[i])
+    pack.add_blob("staff_anm", bytes(header) + bytes(payload))
+    return spn
+
+
 class Pack:
     def __init__(self) -> None:
         # (name, w, h, pixel bytes, mask payload, flags)
@@ -850,7 +927,7 @@ def build_route_backgrounds(archive: Archive) -> list[tuple[str, bytes]]:
 END_TYPES = {
     "END": 0, "TEXT": 1, "BG": 2, "WAIT": 3, "PAGE": 4, "MUSIC": 5,
     "MFADE": 6, "FADE": 7, "SCROLL": 8, "SETY": 9, "CLR": 10, "CHAIN": 11,
-    "STAFF": 12, "ALPHA": 13, "SPEED": 14,
+    "STAFF": 12, "ALPHA": 13, "SPEED": 14, "VM_A": 15,
 }
 
 
@@ -978,7 +1055,7 @@ def build_endings(archive: Archive):
             elif cmd2 == "@V":
                 emit("SETY", int(arg_str or 0), bares[0])
             elif cmd2 == "@R":
-                emit("SCROLL", 60)
+                emit("CLR")
             elif cmd2 == "@r":
                 # Flush accumulated text lines after a page beat in engine
                 emit("PAGE", int(arg_str or 1200), bares[0])
@@ -987,11 +1064,14 @@ def build_endings(archive: Archive):
             elif cmd2 == "@c":
                 emit("ALPHA", int(arg_str or 0))
             elif cmd2 == "@a":
-                gidx = int(arg_str or 0) % len(staff_lines)
-                line = staff_lines[gidx]
-                extra_chars.update(line)
-                emit("STAFF", gidx, bares[0], line)
-                emit("WAIT", max(40, min(240, last_wait // 3)))
+                # Original @a slot, script, sprite -> spawn real staff01.anm VM card.
+                try:
+                    slot_n = int(arg_str) if arg_str != "" else 0
+                except ValueError:
+                    slot_n = 0
+                sc_n = bares[0] if len(bares) >= 1 else 0
+                sp_n = bares[1] if len(bares) >= 2 else 0
+                emit("VM_A", ((slot_n & 0xFF) << 16) | (sp_n & 0xFFFF), sc_n)
             elif cmd2 == "@F":
                 target_base = arg_str.rsplit("/", 1)[-1]
                 emit("CHAIN", _end_index_for_name(target_base))
@@ -1206,6 +1286,8 @@ def main() -> None:
         try:
             end_blob, endcg_blobs, end_chars = build_endings(archive)
             pack.add_blob("end_data", end_blob)
+            staff_spn = add_staff_pack(pack, archive)
+            print(f"staff_anm packed ({staff_spn} sprites)")
             for ename, edata in sorted(endcg_blobs.items()):
                 pack.add_blob(ename, edata)
             all_chars |= end_chars

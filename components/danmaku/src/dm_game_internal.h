@@ -120,4 +120,5 @@ bool faces_external();
 bool faces_external();
 void ecl_stream_faces_reset();
 
+bool ecl_parse_blob_to_anm(const uint8_t *blob, size_t size, AnmFile &out);
 }  // namespace dm
