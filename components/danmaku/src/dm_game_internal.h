@@ -114,4 +114,10 @@ enum PatternId : int {
 
 void enemy_fire(Game &g, Enemy &e);
 
+void ecl_stream_faces_reset();
+bool faces_external();
+
+bool faces_external();
+void ecl_stream_faces_reset();
+
 }  // namespace dm

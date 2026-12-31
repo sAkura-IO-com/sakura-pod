@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "dm_audio.h"
@@ -45,11 +46,13 @@ constexpr size_t kFrameBytes = size_t(kWidth) * kHeight * 2;
 constexpr int64_t kTickUs = 16666;
 constexpr const char *kSdPackPath = "/sdcard/th08/game_pack.bin";
 constexpr const char *kHighScoreKey = "dm_hi";
-// Full pack is ~10.4 MB. Allow SD packs up to 14 MB as long as PSRAM can hold
-// the file plus a 2 MB reserve for framebuffers / game state; otherwise fall
-// back to the embedded pack (which may be smaller on features).
-constexpr size_t kMaxSdPackBytes = 14u * 1024u * 1024u;
+// The full SD pack can be large (~25 MB with all assets/backgrounds/endings):
+// only compact resident blobs are copied into PSRAM, while portraits (fce_*),
+// stage backgrounds (bgr_*) and ending CGs (endcg_*) are streamed from SD on
+// demand. Falls back to the embedded flash pack if the subset will not fit.
+constexpr size_t kMaxSdPackBytes = 64u * 1024u * 1024u;
 constexpr size_t kSdPackPsramReserve = 2u * 1024u * 1024u;
+constexpr size_t kSdPackPostFreeReserve = 4608u * 1024u;  // 4.5 MB after subset
 
 std::atomic_bool s_active{false};
 std::atomic_bool s_stop{false};
@@ -146,40 +149,314 @@ void flush_save_to_nvs()
 
 bool load_embedded_pack(PackView &out, const char *reason);
 
+// Streamed blob categories (kept on the SD card and read on demand via callback).
+bool is_streamed_category(const char *name)
+{
+    // Stage title text sprites (`ant1_...`..`ant8_...`): the engine renders its
+    // own stage title card banner, and skipping these saves ~620 KB PSRAM.
+    // (`anm_t1` script blobs start with "anm_", so they are kept.)
+    const bool title_sprite = std::strncmp(name, "ant", 3) == 0 &&
+                              name[3] >= '0' && name[3] <= '9';
+    return std::strncmp(name, "fce_", 4) == 0 ||    // dialogue portrait ANMs
+           std::strncmp(name, "bgr_", 4) == 0 ||    // per-route stage backgrounds
+           std::strncmp(name, "endcg_", 6) == 0 ||  // ending CG images
+           title_sprite;
+}
+
+uint32_t rd32(const uint8_t *p)
+{
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) |
+           (uint32_t(p[3]) << 24);
+}
+
+void wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = uint8_t(v & 0xFF);
+    p[1] = uint8_t((v >> 8) & 0xFF);
+    p[2] = uint8_t((v >> 16) & 0xFF);
+    p[3] = uint8_t((v >> 24) & 0xFF);
+}
+
+struct SdDirEntry { char name[17]; uint32_t off, size; };
+SdDirEntry s_sd_dir[1024];
+int s_sd_dir_count = 0;
+FILE *s_sd_fp = nullptr;
+
+void close_sd_streamer()
+{
+    dm::game_set_pack_reader(nullptr);
+    if (s_sd_fp != nullptr) {
+        std::fclose(s_sd_fp);
+        s_sd_fp = nullptr;
+    }
+    s_sd_dir_count = 0;
+}
+
+long sd_stream_reader(const char *name, uint8_t *out, size_t cap)
+{
+    if (s_sd_fp == nullptr || name == nullptr) return 0;
+    for (int i = 0; i < s_sd_dir_count; ++i) {
+        if (std::strncmp(s_sd_dir[i].name, name, 16) != 0) continue;
+        const uint32_t sz = s_sd_dir[i].size;
+        if (out == nullptr) return long(sz);
+        if (cap < sz) return 0;
+        if (std::fseek(s_sd_fp, long(s_sd_dir[i].off), SEEK_SET) != 0) return 0;
+        const size_t got = std::fread(out, 1, sz, s_sd_fp);
+        return got == sz ? long(sz) : 0L;
+    }
+    return 0;
+}
+
+void register_sd_streamer(uint8_t *table, uint32_t count)
+{
+    s_sd_dir_count = 0;
+    for (uint32_t i = 0; i < count && s_sd_dir_count < 1024; ++i) {
+        const uint8_t *e = table + size_t(i) * 32;
+        const uint16_t w = uint16_t(e[16] | (e[17] << 8));
+        if (w != 0xFFFF) continue;
+        SdDirEntry &d = s_sd_dir[s_sd_dir_count++];
+        std::memcpy(d.name, e, 16);
+        d.name[16] = 0;
+        d.off = rd32(e + 20);
+        d.size = rd32(e + 24);
+    }
+    s_sd_fp = std::fopen(kSdPackPath, "rb");
+    if (s_sd_fp != nullptr) {
+        dm::game_set_pack_reader(sd_stream_reader);
+        ESP_LOGI(TAG, "SD stream reader ready (%d blobs indexed)", s_sd_dir_count);
+    }
+}
+
+struct SpanCopy { uint32_t src_off, span, dst_off; };
+
+int add_unique_span(SpanCopy *spans, int &n, uint32_t off, uint32_t span, uint32_t file_len)
+{
+    if (off == 0 || span == 0 || uint64_t(off) + uint64_t(span) > uint64_t(file_len)) return -1;
+    for (int i = 0; i < n; ++i) {
+        if (spans[i].src_off == off) return i;
+    }
+    spans[n].src_off = off;
+    spans[n].span = span;
+    spans[n].dst_off = 0;
+    ++n;
+    return n - 1;
+}
+
+void sort_spans(SpanCopy *spans, int n)
+{
+    for (int i = 1; i < n; ++i) {
+        SpanCopy key = spans[i];
+        int j = i - 1;
+        while (j >= 0 && spans[j].src_off > key.src_off) {
+            spans[j + 1] = spans[j];
+            --j;
+        }
+        spans[j + 1] = key;
+    }
+}
+
+uint32_t span_dst_for(const SpanCopy *spans, int n, uint32_t src_off, uint32_t fallback)
+{
+    for (int i = 0; i < n; ++i) {
+        if (spans[i].src_off == src_off) return spans[i].dst_off;
+    }
+    return fallback;
+}
+
 bool load_pack(PackView &out)
 {
+    close_sd_streamer();
     FILE *file = std::fopen(kSdPackPath, "rb");
     if (file != nullptr) {
         std::fseek(file, 0, SEEK_END);
-        const long length = std::ftell(file);
+        const long flen_long = std::ftell(file);
         std::fseek(file, 0, SEEK_SET);
-        const size_t len = length > 0 ? size_t(length) : 0;
-        const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-        const size_t psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
-        if (len > 4096 && len <= kMaxSdPackBytes &&
-            psram_largest > len + kSdPackPsramReserve &&
-            psram_free > len + kSdPackPsramReserve) {
-            void *buffer = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
-            if (buffer != nullptr) {
-                const size_t read = std::fread(buffer, 1, len, file);
-                std::fclose(file);
-                if (read == len) {
-                    out.data = static_cast<const uint8_t *>(buffer);
-                    out.size = read;
-                    out.owned = buffer;
-                    ESP_LOGI(TAG, "pack from SD (%u bytes)", unsigned(read));
-                    return true;
-                }
-                heap_caps_free(buffer);
-            } else {
-                std::fclose(file);
-                ESP_LOGW(TAG, "PSRAM alloc failed for SD pack (%u bytes)", unsigned(len));
+        const uint32_t file_len = flen_long > 0 ? uint32_t(flen_long) : 0;
+        uint8_t hdr[24];
+        uint8_t *table = nullptr;
+        SpanCopy *spans = nullptr;
+        if (file_len > 4096 && file_len <= kMaxSdPackBytes &&
+            std::fread(hdr, 1, 24, file) == 24 &&
+            std::memcmp(hdr, "DMPK", 4) == 0) {
+            const uint32_t count = uint16_t(hdr[6] | (hdr[7] << 8));
+            if (count > 0 && count <= 1024 && 24ull + uint64_t(count) * 32ull <= file_len) {
+                table = static_cast<uint8_t *>(std::malloc(size_t(count) * 32));
+                spans = static_cast<SpanCopy *>(std::malloc(size_t(count) * 2 * sizeof(SpanCopy)));
             }
-        } else {
-            std::fclose(file);
-            ESP_LOGW(TAG, "skip SD pack (%u bytes): psram free=%u largest=%u",
-                     unsigned(len), unsigned(psram_free), unsigned(psram_largest));
+            if (table != nullptr && spans != nullptr &&
+                std::fread(table, 1, size_t(count) * 32, file) == size_t(count) * 32) {
+                const uint32_t font_off = rd32(hdr + 12);
+                const uint32_t bgm_off = rd32(hdr + 16);
+                uint32_t font_len = 0;
+                uint32_t bgm_len = 0;
+                if (font_off != 0 && font_off + 7 <= file_len) {
+                    uint8_t fh[7];
+                    std::fseek(file, long(font_off), SEEK_SET);
+                    if (std::fread(fh, 1, 7, file) == 7) {
+                        font_len = 7u + uint32_t(fh[0] | (fh[1] << 8)) *
+                                       uint32_t(fh[2] | (fh[3] << 8)) * uint32_t(fh[4]);
+                        if (font_off + font_len > file_len) font_len = 0;
+                    }
+                }
+                if (bgm_off != 0 && bgm_off + 4 <= file_len) {
+                    uint8_t bh[4];
+                    std::fseek(file, long(bgm_off), SEEK_SET);
+                    if (std::fread(bh, 1, 4, file) == 4) {
+                        const uint32_t bc = rd32(bh);
+                        if (bc > 0 && bc <= 64) bgm_len = 4 + bc * 36;
+                    }
+                }
+
+                int span_n = 0;
+                uint32_t kept_count = 0;
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint8_t *e = table + size_t(i) * 32;
+                    char nm[17];
+                    std::memcpy(nm, e, 16);
+                    nm[16] = 0;
+                    if (is_streamed_category(nm)) continue;
+                    const uint16_t w = uint16_t(e[16] | (e[17] << 8));
+                    const uint16_t h = uint16_t(e[18] | (e[19] << 8));
+                    const uint32_t off = rd32(e + 20);
+                    const uint32_t mask = rd32(e + 24);
+                    bool ok = false;
+                    if (w == 0xFFFF) {
+                        ok = add_unique_span(spans, span_n, off, mask, file_len) >= 0;
+                    } else if (w > 0 && h > 0) {
+                        const uint32_t pb = uint32_t(w) * h * 2;
+                        if (add_unique_span(spans, span_n, off, pb, file_len) >= 0) {
+                            ok = true;
+                            if (mask != 0) {
+                                const uint32_t mb = (e[28] & 1) ?
+                                    (uint32_t((w + 7) >> 3) * h) : (uint32_t(w) * h);
+                                add_unique_span(spans, span_n, mask, mb, file_len);
+                            }
+                        }
+                    }
+                    if (ok) ++kept_count;
+                }
+
+                sort_spans(spans, span_n);
+                uint64_t cursor = 24ull + uint64_t(kept_count) * 32ull;
+                for (int i = 0; i < span_n; ++i) cursor += (spans[i].span + 3u) & ~3u;
+                cursor = (cursor + 3u) & ~uint64_t(3u);
+                if (font_len) cursor = ((cursor + 3u) & ~uint64_t(3u)) + font_len;
+                if (bgm_len) cursor = ((cursor + 3u) & ~uint64_t(3u)) + bgm_len;
+                cursor = (cursor + 3u) & ~uint64_t(3u);
+                const size_t subset_bytes = size_t(cursor);
+
+                const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+                const size_t psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+                if (kept_count > 0 && font_len > 0 &&
+                    psram_largest > subset_bytes + kSdPackPsramReserve &&
+                    psram_free > subset_bytes + kSdPackPostFreeReserve) {
+                    uint8_t *mem = static_cast<uint8_t *>(
+                        heap_caps_malloc(subset_bytes, MALLOC_CAP_SPIRAM));
+                    if (mem != nullptr) {
+                        std::memset(mem, 0, size_t(24 + kept_count * 32));
+                        std::memcpy(mem, hdr, 24);
+                        uint8_t *wcount = mem + 6;
+                        wcount[0] = uint8_t(kept_count & 0xFF);
+                        wcount[1] = uint8_t((kept_count >> 8) & 0xFF);
+
+                        uint32_t pos = uint32_t(24 + kept_count * 32);
+                        for (int i = 0; i < span_n; ++i) {
+                            spans[i].dst_off = pos;
+                            std::fseek(file, long(spans[i].src_off), SEEK_SET);
+                            const size_t got = std::fread(mem + pos, 1, spans[i].span, file);
+                            if (got != spans[i].span) {
+                                ESP_LOGW(TAG, "short read on span %d", i);
+                                heap_caps_free(mem);
+                                mem = nullptr;
+                                break;
+                            }
+                            pos = uint32_t((pos + spans[i].span + 3u) & ~3u);
+                        }
+
+                        if (mem != nullptr) {
+                            uint32_t tpos = 24;
+                            for (uint32_t i = 0; i < count; ++i) {
+                                const uint8_t *e = table + size_t(i) * 32;
+                                char nm[17];
+                                std::memcpy(nm, e, 16);
+                                nm[16] = 0;
+                                if (is_streamed_category(nm)) continue;
+                                const uint16_t w = uint16_t(e[16] | (e[17] << 8));
+                                const uint32_t off = rd32(e + 20);
+                                const uint32_t mask = rd32(e + 24);
+                                uint32_t new_pix = 0, new_mask = 0;
+                                bool present = false;
+                                for (int k = 0; k < span_n; ++k) {
+                                    if (spans[k].src_off == off) {
+                                        new_pix = spans[k].dst_off;
+                                        present = true;
+                                        break;
+                                    }
+                                }
+                                if (!present) continue;
+                                if (w != 0xFFFF && mask != 0) {
+                                    new_mask = span_dst_for(spans, span_n, mask, 0);
+                                }
+                                uint8_t *dst = mem + tpos;
+                                std::memcpy(dst, e, 32);
+                                wr32(dst + 20, new_pix);
+                                if (w != 0xFFFF) wr32(dst + 24, new_mask);
+                                tpos += 32;
+                            }
+
+                            if (font_len > 0) {
+                                pos = (pos + 3u) & ~3u;
+                                std::fseek(file, long(font_off), SEEK_SET);
+                                std::fread(mem + pos, 1, font_len, file);
+                                wr32(mem + 12, pos);
+                                pos = uint32_t((pos + font_len + 3u) & ~3u);
+                            } else {
+                                wr32(mem + 12, 0);
+                            }
+                            if (bgm_len > 0) {
+                                pos = (pos + 3u) & ~3u;
+                                std::fseek(file, long(bgm_off), SEEK_SET);
+                                std::fread(mem + pos, 1, bgm_len, file);
+                                wr32(mem + 16, pos);
+                                pos = uint32_t((pos + bgm_len + 3u) & ~3u);
+                            } else {
+                                wr32(mem + 16, 0);
+                            }
+                            wr32(mem + 8, pos);
+
+                            std::fclose(file);
+                            file = nullptr;
+                            register_sd_streamer(table, count);
+                            std::free(table);
+                            std::free(spans);
+                            out.data = mem;
+                            out.size = pos;
+                            out.owned = mem;
+                            ESP_LOGI(TAG,
+                                     "SD subset pack in PSRAM: %u resident bytes (%u entries kept, %u streamed-only excluded), psram free after=%u",
+                                     unsigned(pos), unsigned(kept_count),
+                                     unsigned(count - kept_count),
+                                     unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+                            return true;
+                        }
+                    } else {
+                        ESP_LOGW(TAG, "subset PSRAM alloc failed (%u bytes)", unsigned(subset_bytes));
+                    }
+                } else {
+                    ESP_LOGW(TAG, "subset too large (%u B): free=%u largest=%u",
+                             unsigned(subset_bytes), unsigned(psram_free),
+                             unsigned(psram_largest));
+                }
+                // Even on embedded fallback, expose SD streaming so portraits and
+                // per-route backgrounds can be streamed from the card.
+                std::fclose(file);
+                file = nullptr;
+                register_sd_streamer(table, count);
+            }
         }
+        if (table != nullptr) std::free(table);
+        if (spans != nullptr) std::free(spans);
+        if (file != nullptr) std::fclose(file);
     }
     return load_embedded_pack(out, "embedded fallback");
 }
@@ -426,8 +703,8 @@ extern "C" bool danmaku_session_run(void)
                      (long long)(b3 - b2), (long long)(b4 - b3),
                      (long long)(b5 - b4));
         }
-        const bool audio_ok = dm_audio::start(pack.data, pack.size);
 #endif
+        const bool audio_ok = dm_audio::start(pack.data, pack.size);
         display_draw_frame_raw(frames[0], 0, 0, kWidth, kHeight);
         ESP_LOGI(TAG,
                  "start: %dx%d pack=%s psram=%u internal=%u",
@@ -488,6 +765,13 @@ extern "C" bool danmaku_session_run(void)
                 if (seq != sfx_seen[i]) {
                     sfx_seen[i] = seq;
                     dm_audio::trigger(i);
+                }
+            }
+            {
+                dm::SeEvent se_ev[32];
+                const int n_se = dm::game_emit_se_consume(dm::game(), se_ev, 32);
+                for (int i = 0; i < n_se; ++i) {
+                    dm_audio::play_se_logical(se_ev[i].id, se_ev[i].pan);
                 }
             }
             dm_audio::set_music(dm::game().mode != dm::Mode::Paused &&
@@ -613,9 +897,10 @@ extern "C" bool danmaku_session_run(void)
             frame = nullptr;
         }
     }
+    // Engine sprites/streams reference pack.owned or SD reader; tear down first.
+    dm::game_shutdown();
+    close_sd_streamer();
     if (pack.owned != nullptr) {
-        // Engine sprites point into pack.owned; drop them before freeing.
-        dm::game_shutdown();
         heap_caps_free(pack.owned);
         pack.owned = nullptr;
     }

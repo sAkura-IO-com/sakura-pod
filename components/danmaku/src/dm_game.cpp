@@ -159,8 +159,67 @@ void *game_owned_alloc(size_t size)
     return p;
 }
 
+static DmPackReader s_pack_reader = nullptr;
+static bool s_faces_external = false;
+static void *s_stream_bufs[16];
+static int s_stream_used = 0;
+static const uint8_t *s_pack_base = nullptr;
+static const PackEntryRaw *s_pack_entries = nullptr;
+static uint32_t s_pack_count = 0;
+
+void game_set_pack_reader(DmPackReader cb) { s_pack_reader = cb; }
+void game_set_faces_external(bool external) { s_faces_external = external; }
+bool faces_external() { return s_faces_external; }
+
+uint8_t *game_stream_blob(const char *name, size_t &size_out)
+{
+    size_out = 0;
+    if (name == nullptr) return nullptr;
+    if (s_pack_reader != nullptr) {
+        const long want = s_pack_reader(name, nullptr, 0);
+        if (want > 0 && want <= (64L * 1024 * 1024) && s_stream_used < 16) {
+            void *mem = heap_caps_malloc(size_t(want), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (mem != nullptr) {
+                const long got = s_pack_reader(name, static_cast<uint8_t *>(mem),
+                                               size_t(want));
+                if (got >= want) {
+                    s_stream_bufs[s_stream_used++] = mem;
+                    size_out = size_t(want);
+                    return static_cast<uint8_t *>(mem);
+                }
+                heap_caps_free(mem);
+            }
+        }
+    }
+    if (s_pack_base != nullptr && s_pack_entries != nullptr) {
+        for (uint32_t i = 0; i < s_pack_count; ++i) {
+            if (s_pack_entries[i].w == 0xFFFF &&
+                strncmp(s_pack_entries[i].name, name, 16) == 0) {
+                size_out = s_pack_entries[i].mask;
+                return const_cast<uint8_t *>(s_pack_base + s_pack_entries[i].pix);
+            }
+        }
+    }
+    return nullptr;
+}
+
+void game_stream_reset()
+{
+    ecl_stream_faces_reset();
+    for (int i = 0; i < s_stream_used; ++i) {
+        if (s_stream_bufs[i] != nullptr) heap_caps_free(s_stream_bufs[i]);
+        s_stream_bufs[i] = nullptr;
+    }
+    s_stream_used = 0;
+    if (s_game != nullptr && s_bg1_ram != nullptr) {
+        s_game->assets.bg_ram = s_bg1_ram;
+        s_game->assets.bg_screen.pix = s_bg1_ram;
+    }
+}
+
 bool game_init(const uint8_t *pack, size_t pack_size)
 {
+    game_stream_reset();
     for (int i = 0; i < 1024; ++i) {
         s_sin[i] = sinf(float(i) * (2.0f * 3.14159265f / 1024.0f));
     }
@@ -353,10 +412,12 @@ bool game_init(const uint8_t *pack, size_t pack_size)
         }
         memcpy(bg, a.bg_screen.pix, bg_bytes);
         a.bg_ram = bg;
-    g.bg_tinted_ram = static_cast<uint16_t *>(
-        game_owned_alloc(size_t(kScreenW) * size_t(kScreenW) * 2));
         a.bg_screen.pix = bg;
         s_bg1_ram = bg;
+        g.bg_tinted_ram = nullptr;  // lazily allocated on first tinted frame
+        s_pack_base = pack;
+        s_pack_entries = entries;
+        s_pack_count = count;
 
         const int top_rows = 42;
         const int bottom_rows = 30;
@@ -392,23 +453,17 @@ bool game_init(const uint8_t *pack, size_t pack_size)
             a.bg_dim.w = kScreenW;
             a.bg_dim.h = kScreenH;
         }
-        // Optional stage 2 background.
+        // bgr_<route> is streamed on stage start; keep only the bg2 sprite fallback.
+        a.bg2_ram = nullptr;
         if (boss2_ok && load_sprite(g, pack, entries, count, "bg2", a.bg2_screen)) {
-            uint16_t *bg2 = static_cast<uint16_t *>(
-                game_owned_alloc(bg_bytes));
-            if (bg2 != nullptr) {
-                memcpy(bg2, a.bg2_screen.pix, bg_bytes);
-                a.bg2_screen.pix = bg2;
-                a.bg2_ram = bg2;
-                a.has_stage2 = true;
-            }
+            a.has_stage2 = true;
         }
         // The logo is 65 KB in flash; materialise it in PSRAM as well.
         const Sprite &logo = a.logo;
         if (logo.pix != nullptr) {
             const size_t bytes = size_t(logo.w) * logo.h * 2;
             uint16_t *logo_ram = static_cast<uint16_t *>(
-                heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM));
+                game_owned_alloc(bytes));
             if (logo_ram != nullptr) {
                 memcpy(logo_ram, logo.pix, bytes);
                 a.logo.pix = logo_ram;
@@ -430,12 +485,16 @@ bool game_init(const uint8_t *pack, size_t pack_size)
 
 void game_shutdown()
 {
+    game_stream_reset();
     ecl_pack_shutdown();
     owned_free_all();
     s_game = nullptr;   // owned by s_owned[] (allocation freed above)
     s_loaded_pack = nullptr;
     s_loaded_size = 0;
     s_bg1_ram = nullptr;
+    s_pack_base = nullptr;
+    s_pack_entries = nullptr;
+    s_pack_count = 0;
 }
 
 Game &game() { return *s_game; }
@@ -751,6 +810,38 @@ void game_reset_to_title()
     }
 }
 
+static void apply_route_background(Game &g, int variant)
+{
+    if (s_bg1_ram == nullptr) return;
+    g.assets.bg_ram = s_bg1_ram;
+    g.assets.bg_screen.pix = s_bg1_ram;
+    int route = variant_stage_route(variant);
+    if (route < 0 || route > 8) route = 8;
+    char name[16];
+    snprintf(name, sizeof(name), "bgr_%d", route);
+    size_t sz = 0;
+    uint8_t *b = game_stream_blob(name, sz);
+    if (b != nullptr && sz >= 4 + size_t(kScreenW) * size_t(kScreenH) * 2) {
+        const uint16_t bw = uint16_t(b[0] | (b[1] << 8));
+        const uint16_t bh = uint16_t(b[2] | (b[3] << 8));
+        if (bw == kScreenW && bh == kScreenH) {
+            memcpy(s_bg1_ram, b + 4, size_t(kScreenW) * size_t(kScreenH) * 2);
+            g.bg_tint = 0;
+            g.applied_bg_tint = 0;
+            return;
+        }
+    }
+    const char *fallback = (route == 1) ? "bg2" : "bg";
+    Sprite sp;
+    if (s_pack_base != nullptr && s_pack_entries != nullptr &&
+        load_sprite(g, s_pack_base, s_pack_entries, s_pack_count, fallback, sp) &&
+        sp.w == kScreenW && sp.h == kScreenH && sp.pix != nullptr) {
+        memcpy(s_bg1_ram, sp.pix, size_t(kScreenW) * size_t(kScreenH) * 2);
+        g.bg_tint = 0;
+        g.applied_bg_tint = 0;
+    }
+}
+
 void game_start_stage(int variant)
 {
     Game &g = *s_game;
@@ -818,14 +909,16 @@ void game_start_stage(int variant)
         const int team = g.character < 4 ? g.character : (g.character - 4) / 2;
         dlg_load_blob(g, route >= 0 ? g.assets.dlg_stage[route][team & 3] : nullptr);
     }
+    game_stream_reset();
     if (variant >= 1) {
         if (!ecl_stage_start(g)) {
             ESP_LOGE(TAG, "ECL stage %d unavailable", variant);
             g.stage_variant = 0;
-        } else if (variant == 2 && g.assets.has_stage2) {
-            g.assets.bg_ram = g.assets.bg2_ram;
-            g.assets.bg_screen.pix = g.assets.bg2_ram;
+        } else {
+            apply_route_background(g, variant);
         }
+    } else {
+        apply_route_background(g, variant);
     }
     if (g.stage_variant == 0) {
         const StageSegment &seg = kStage1Segments[0];
@@ -3052,8 +3145,12 @@ static void render_background_rows(Game &g)
         gfx_clear(rgb(20, 16, 32));
         return;
     }
-    if ((g.bg_tint >> 24) != 0 && g.bg_tinted_ram != nullptr) {
-        if (g.applied_bg_tint != g.bg_tint) {
+    if ((g.bg_tint >> 24) != 0) {
+        if (g.bg_tinted_ram == nullptr) {
+            g.bg_tinted_ram = static_cast<uint16_t *>(
+                game_owned_alloc(size_t(kScreenW) * size_t(kScreenH) * 2));
+        }
+        if (g.bg_tinted_ram != nullptr && g.applied_bg_tint != g.bg_tint) {
             const int tr = (g.bg_tint >> 16) & 0xFF;
             const int tg = (g.bg_tint >> 8) & 0xFF;
             const int tb = g.bg_tint & 0xFF;
@@ -3073,7 +3170,11 @@ static void render_background_rows(Game &g)
             }
             g.applied_bg_tint = g.bg_tint;
         }
-        gfx_copy_rows(g.bg_tinted_ram, 42, kScreenH - 30);
+        if (g.bg_tinted_ram != nullptr) {
+            gfx_copy_rows(g.bg_tinted_ram, 42, kScreenH - 30);
+            return;
+        }
+        gfx_copy_rows(g.assets.bg_ram, 42, kScreenH - 30);
     } else {
         gfx_copy_rows(g.assets.bg_ram, 42, kScreenH - 30);
     }
@@ -4230,6 +4331,46 @@ void game_render(uint16_t *framebuffer)
     render_darkness(g);
     render_clock(g);
     draw_dialogue(g);
+
+    // Apply screen shake (native 10/15) by shifting playfield rows in place.
+    // Zero extra RAM; HUD bands drawn afterwards stay steady.
+    if ((g.shake_x != 0 || g.shake_y != 0) && gfx_framebuffer() != nullptr) {
+        uint16_t *fb = gfx_framebuffer();
+        const int top = 42, bot = kScreenH - 30;
+        const int rows = bot - top;
+        int dy = int(g.shake_y);
+        if (dy > rows / 3) dy = rows / 3;
+        if (dy < -rows / 3) dy = -rows / 3;
+        const size_t row_bytes = size_t(kScreenW) * sizeof(uint16_t);
+        if (dy > 0) {
+            for (int r = rows - 1; r >= dy; --r) {
+                memmove(fb + (top + r) * kScreenW, fb + (top + r - dy) * kScreenW, row_bytes);
+            }
+            for (int r = 0; r < dy; ++r) memset(fb + (top + r) * kScreenW, 0, row_bytes);
+        } else if (dy < 0) {
+            const int up = -dy;
+            for (int r = 0; r < rows - up; ++r) {
+                memmove(fb + (top + r) * kScreenW, fb + (top + r + up) * kScreenW, row_bytes);
+            }
+            for (int r = rows - up; r < rows; ++r) memset(fb + (top + r) * kScreenW, 0, row_bytes);
+        }
+        int dx = int(g.shake_x);
+        if (dx > 48) dx = 48;
+        if (dx < -48) dx = -48;
+        if (dx != 0) {
+            for (int r = top; r < bot; ++r) {
+                uint16_t *line = fb + r * kScreenW;
+                if (dx > 0) {
+                    memmove(line + dx, line, size_t(kScreenW - dx) * sizeof(uint16_t));
+                    memset(line, 0, size_t(dx) * sizeof(uint16_t));
+                } else {
+                    const int l = -dx;
+                    memmove(line, line + l, size_t(kScreenW - l) * sizeof(uint16_t));
+                    memset(line + kScreenW - l, 0, size_t(l) * sizeof(uint16_t));
+                }
+            }
+        }
+    }
 
     gfx_copy_strip(g.assets.hud_top.pix, kScreenW, 0, 42);
     gfx_copy_strip(g.assets.hud_bottom.pix, kScreenW, kScreenH - 30, 30);

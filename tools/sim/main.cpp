@@ -96,6 +96,26 @@ bool shot_due(const char *list, int frame)
 
 }  // namespace
 
+struct SimEntry { char name[17]; uint32_t off, size; };
+static SimEntry s_sim_entries[1024];
+static int s_sim_entry_n = 0;
+static FILE *s_sim_pack_fp = nullptr;
+
+static long sim_pack_reader(const char *name, uint8_t *out, size_t cap)
+{
+    if (s_sim_pack_fp == nullptr || name == nullptr) return 0;
+    for (int i = 0; i < s_sim_entry_n; ++i) {
+        if (strncmp(s_sim_entries[i].name, name, 16) != 0) continue;
+        const uint32_t sz = s_sim_entries[i].size;
+        if (out == nullptr) return (long)sz;
+        if (cap < sz) return 0;
+        if (fseek(s_sim_pack_fp, long(s_sim_entries[i].off), SEEK_SET) != 0) return 0;
+        const size_t got = fread(out, 1, sz, s_sim_pack_fp);
+        return got == sz ? long(sz) : 0L;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -167,11 +187,41 @@ int main(int argc, char **argv)
             drag.y1 = drag.y0;
             drag.release = false;
             drags.push_back(drag);
+        } else if (strcmp(argv[i], "--stream-faces") == 0) {
+            // handled before game_init
         } else {
             fprintf(stderr, "unknown option %s\n", argv[i]);
             return 1;
         }
     }
+
+    bool stream_faces = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--stream-faces") == 0) stream_faces = true;
+    }
+    // Open the pack file separately and stream blobs via fseek/fread on demand,
+    // exactly like the real device reads streamed blobs from the SD card.
+    s_sim_pack_fp = fopen(argv[1], "rb");
+    if (s_sim_pack_fp != nullptr) {
+        uint8_t hdr[24];
+        if (fread(hdr, 1, 24, s_sim_pack_fp) == 24) {
+            const unsigned cnt = unsigned(hdr[6]) | (unsigned(hdr[7]) << 8);
+            uint8_t ent[32];
+            for (unsigned e = 0; e < cnt && e < 1024; ++e) {
+                if (fread(ent, 1, 32, s_sim_pack_fp) != 32) break;
+                const uint16_t w = uint16_t(ent[16] | (ent[17] << 8));
+                if (w != 0xFFFF) continue;  // stream blobs only
+                SimEntry &se = s_sim_entries[s_sim_entry_n++];
+                memcpy(se.name, ent, 16); se.name[16] = '\0';
+                se.off = uint32_t(ent[20]) | (uint32_t(ent[21]) << 8) |
+                         (uint32_t(ent[22]) << 16) | (uint32_t(ent[23]) << 24);
+                se.size = uint32_t(ent[24]) | (uint32_t(ent[25]) << 8) |
+                          (uint32_t(ent[26]) << 16) | (uint32_t(ent[27]) << 24);
+            }
+        }
+    }
+    if (s_sim_pack_fp != nullptr) dm::game_set_pack_reader(sim_pack_reader);
+    dm::game_set_faces_external(stream_faces);
 
     if (!dm::game_init(pack, pack_size)) {
         fprintf(stderr, "game_init failed\n");

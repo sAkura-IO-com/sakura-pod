@@ -512,6 +512,19 @@ void game_start_stage(int variant = 0);
 void game_start_stage_keep(int variant);
 /** Release engine memory and state so a different pack can be loaded. */
 void game_shutdown();
+
+/** Optional file-backed reader for streaming large blobs (faces, backgrounds,
+ * ending CGs) that are intentionally left out of the resident PSRAM pack.
+ * Called with out==nullptr it returns the blob byte size (>0); with a buffer
+ * of `cap` bytes it copies the blob and returns bytes copied (or 0 on error).
+ */
+typedef long (*DmPackReader)(const char *name, uint8_t *out, size_t cap);
+void game_set_pack_reader(DmPackReader cb);
+int game_emit_se_consume(Game &g, SeEvent *out, int max);
+void game_stream_reset();
+uint8_t *game_stream_blob(const char *name, size_t &size_out);
+/** When true, ecl_pack_init leaves face ANM blobs to lazy streaming. */
+void game_set_faces_external(bool external);
 void game_set_character(int character);
 /** True for spell-practice / single-card variants (retry instead of advance). */
 bool game_is_practice_variant(int variant);

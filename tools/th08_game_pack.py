@@ -427,8 +427,17 @@ class Pack:
         offset = header_size + entry_size * len(self.entries)
         blobs = bytearray()
         table = bytearray()
+        seen_sprites: dict[tuple, tuple[int, int]] = {}
         for name, w, h, color, mask, flag in self.entries:
             is_blob = w == 0xFFFF
+            if not is_blob:
+                key = (bytes(color), bytes(mask) if mask is not None else None, flag)
+                prev = seen_sprites.get(key)
+                if prev is not None:
+                    table += struct.pack("<16sHHII", name.encode("ascii")[:15],
+                                         w, h, prev[0], prev[1])
+                    table += struct.pack("<B3s", flag, b"\0\0\0")
+                    continue
             if offset % ALIGN:
                 pad = ALIGN - offset % ALIGN
                 blobs += b"\0" * pad
@@ -454,6 +463,7 @@ class Pack:
             raw_name = name.encode("ascii")[:15]
             table += struct.pack("<16sHHII", raw_name, w, h, pixel_offset, mask_offset)
             table += struct.pack("<B3s", flag, b"\0\0\0")
+            seen_sprites[(bytes(color), bytes(mask) if mask is not None else None, flag)] = (pixel_offset, mask_offset)
         header = MAGIC + struct.pack("<HHIIII", VERSION, len(self.entries),
                                      offset, 0, 0, 0)
         assert len(header) == header_size
@@ -464,63 +474,91 @@ class Pack:
 # Font baking
 # ---------------------------------------------------------------------------
 
-def decode_wav(data: bytes) -> tuple[bytes, int, int]:
-    """Decode a RIFF PCM wav into (s16le bytes, channels, sample_rate)."""
-    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
-        raise ValueError("not a wav")
-    cursor = 12
-    fmt = None
-    pcm = None
-    while cursor + 8 <= len(data):
-        chunk_id = data[cursor:cursor + 4]
-        size = struct.unpack_from("<I", data, cursor + 4)[0]
-        body = data[cursor + 8:cursor + 8 + size]
-        if chunk_id == b"fmt ":
-            fmt = struct.unpack_from("<HHIIHH", body, 0)
-        elif chunk_id == b"data":
-            pcm = body
-        cursor += 8 + size + (size & 1)
-    if fmt is None or pcm is None or fmt[0] != 1:
-        raise ValueError("unsupported wav")
-    channels, rate = fmt[1], fmt[2]
-    return pcm, channels, rate
+def decode_wav(wav: bytes) -> tuple[int, int, list[int]]:
+    """Return (sample_rate, channels, mono s16 samples)."""
+    if wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
+        raise ValueError("not a RIFF WAVE file")
+    pos = 12
+    fmt_tag = channels = bits = 0
+    rate = 0
+    data_chunk = b""
+    while pos + 8 <= len(wav):
+        cid = wav[pos:pos + 4]
+        csz = struct.unpack_from("<I", wav, pos + 4)[0]
+        body = wav[pos + 8:pos + 8 + csz]
+        if cid == b"fmt " and len(body) >= 16:
+            fmt_tag, channels, rate, _br, _ba, bits = struct.unpack_from("<HHIIHH", body, 0)
+        elif cid == b"data":
+            data_chunk = body
+        pos += 8 + csz + (csz & 1)
+    if fmt_tag != 1 or channels not in (1, 2) or bits not in (8, 16) or rate <= 0 or not data_chunk:
+        raise ValueError(f"unsupported wav fmt={fmt_tag} ch={channels} bits={bits} rate={rate}")
+    nframes = len(data_chunk) // (channels * (bits // 8))
+    out: list[int] = []
+    if bits == 16:
+        vals = struct.unpack_from(f"<{nframes * channels}h", data_chunk, 0)
+        if channels == 2:
+            for i in range(0, len(vals), 2):
+                out.append((vals[i] + vals[i + 1]) // 2)
+        else:
+            out = list(vals)
+    else:
+        for i in range(nframes):
+            if channels == 2:
+                a = int(data_chunk[i * 2]) - 128
+                b = int(data_chunk[i * 2 + 1]) - 128
+                out.append((a + b) * 128)
+            else:
+                out.append((int(data_chunk[i]) - 128) * 256)
+    return rate, 1, out
 
 
-def resample_sfx(data: bytes) -> bytes:
-    """Convert any PCM wav to 44100 Hz stereo s16le (linear interpolation)."""
-    pcm, channels, rate = decode_wav(data)
-    frames = len(pcm) // (2 * channels)
-    out = bytearray()
-    target_rate = 44100
-    total = int(frames * target_rate / rate)
-    for i in range(total):
-        src = i * rate / target_rate
-        index = int(src)
-        frac = src - index
-        nxt = min(index + 1, frames - 1)
-        for ch in range(2):
-            source_ch = 0 if channels == 1 else ch
-            a = struct.unpack_from("<h", pcm, (index * channels + source_ch) * 2)[0]
-            b = struct.unpack_from("<h", pcm, (nxt * channels + source_ch) * 2)[0]
-            value = int(a + (b - a) * frac)
-            out += struct.pack("<h", value)
-    return bytes(out)
+def to_mono_22050_s16le(wav: bytes, target_rate: int = 22050) -> bytes:
+    rate, _ch, samples = decode_wav(wav)
+    if not samples:
+        return b""
+    if rate == target_rate:
+        return struct.pack(f"<{len(samples)}h", *samples)
+    out_n = max(1, int(len(samples) * target_rate // rate))
+    res: list[int] = []
+    ratio = rate / float(target_rate)
+    for i in range(out_n):
+        pos = i * ratio
+        i0 = int(pos)
+        f = pos - i0
+        i1 = min(i0 + 1, len(samples) - 1)
+        v = samples[i0] * (1.0 - f) + samples[i1] * f
+        res.append(max(-32768, min(32767, int(v))))
+    return struct.pack(f"<{len(res)}h", *res)
 
 
 def parse_bgm_table(archive: Archive, path: str) -> bytes:
+    """Pack 36-byte records: name[16], start, total(pcm bytes), intro, rate, bps.
+
+    Raw thbgm.fmt records are 52 bytes (from offset 0, optional trailing bytes):
+    +16 start in thbgm.dat, +20 loop virtual end, +24 intro loop byte offset,
+    +28 on-disk PCM byte length, +36 rate, +40 bytes per second.
+    """
     data = archive.read(path)
     records = []
     for i in range(len(data) // 52):
         chunk = data[i * 52:(i + 1) * 52]
-        name = chunk[:16].split(b"\0")[0].decode("ascii", "replace")
+        raw_name = chunk[:16].split(b"\0")[0]
+        try:
+            name = raw_name.decode("ascii")
+        except UnicodeDecodeError:
+            continue
         if not name:
             continue
         start = struct.unpack_from("<I", chunk, 16)[0]
-        total = struct.unpack_from("<I", chunk, 28)[0]
+        pcm_size = struct.unpack_from("<I", chunk, 28)[0]
+        intro = struct.unpack_from("<I", chunk, 24)[0]
         rate = struct.unpack_from("<I", chunk, 36)[0]
         bps = struct.unpack_from("<I", chunk, 40)[0]
-        records.append(struct.pack("<16sIIII", name.encode("ascii")[:15], start,
-                                   total, rate, bps))
+        if intro >= pcm_size:
+            intro = 0
+        records.append(struct.pack("<16sIIIII", name.encode("ascii")[:15],
+                                   start, pcm_size, intro, rate, bps))
     return struct.pack("<I", len(records)) + b"".join(records)
 
 
@@ -719,6 +757,255 @@ def build_dialogues(archive: Archive) -> tuple[list[tuple[str, bytes]], set[str]
 # Main
 # ---------------------------------------------------------------------------
 
+def _encode_rgb565_be(img: Image.Image) -> bytes:
+    w, h = img.size
+    rgb = img.convert("RGB").tobytes()
+    r_tab = [(r >> 3) << 11 for r in range(256)]
+    g_tab = [(g >> 2) << 5 for g in range(256)]
+    b_tab = [(b >> 3) for b in range(256)]
+    vals = [r_tab[x] | g_tab[y] | b_tab[z]
+            for x, y, z in zip(rgb[0::3], rgb[1::3], rgb[2::3])]
+    out = bytearray(4 + w * h * 2)
+    struct.pack_into("<HH", out, 0, w, h)
+    struct.pack_into(">%dH" % (w * h), out, 4, *vals)
+    return bytes(out)
+
+
+def build_route_backgrounds(archive: Archive) -> list[tuple[str, bytes]]:
+    from PIL import ImageStat
+    cache: dict = {}
+
+    def get_sprite(fn, sid):
+        key = (fn, sid)
+        if key in cache:
+            return cache[key]
+        for ent, rects, ns, nt in anm_entry_list(archive.read(fn)):
+            img = decode_anm_pixels(ent)
+            if img is None:
+                continue
+            for i, r in enumerate(rects):
+                so = struct.unpack_from("<I", ent, 64 + i * 4)[0]
+                s = struct.unpack_from("<I", ent, so)[0]
+                if s == sid:
+                    crop = img.crop((r[0], r[1], min(img.width, r[0] + r[2]),
+                                     min(img.height, r[1] + r[3])))
+                    cache[key] = crop
+                    return crop
+        raise RuntimeError(f"sprite {fn} sid {sid} not found")
+
+    def compose(src, lum=38.0, rmul=1.0, gmul=1.0, bmul=1.0):
+        inner = src.resize((384, 448), Image.LANCZOS).convert("RGB")
+        if (rmul, gmul, bmul) != (1.0, 1.0, 1.0):
+            r, g, b = inner.split()
+            r = r.point(lambda v: min(255, int(v * rmul)))
+            g = g.point(lambda v: min(255, int(v * gmul)))
+            b = b.point(lambda v: min(255, int(v * bmul)))
+            inner = Image.merge("RGB", (r, g, b))
+        inner = inner.resize((394, 460), Image.LANCZOS)
+        m = sum(ImageStat.Stat(inner).mean) / 3.0
+        gain = max(0.5, min(2.6, lum / max(1.0, m)))
+        inner = inner.point(lambda v: max(0, min(255, int(v * gain))))
+        canvas = Image.new("RGB", (460, 460), (0, 0, 0))
+        canvas.paste(inner, (33, 0))
+        return canvas
+
+    out = [compose(get_sprite("stg1bg.anm", 0), 34.0)]
+    can = get_sprite("stg2bg.anm", 0)
+    pw, ph = can.size
+    c = Image.new("RGBA", (384, 448), (10, 12, 32, 255))
+    for ty in range(0, 448, max(40, ph - 14)):
+        for tx in range(0, 384, max(40, pw - 14)):
+            layer = Image.new("RGBA", (384, 448), (0, 0, 0, 0))
+            layer.paste(can, (tx, ty))
+            c = Image.alpha_composite(c, layer)
+    glow = Image.new("RGBA", (384, 448), (0, 0, 0, 0))
+    gp = glow.load()
+    for y in range(35, 185):
+        for x in range(225, 375):
+            d = ((x - 300) ** 2 + (y - 110) ** 2) ** 0.5
+            if d < 68:
+                gp[x, y] = (215, 225, 255, int(170 * max(0.0, 1 - d / 68.0) ** 2))
+    out.append(compose(Image.alpha_composite(c, glow).convert("RGB"), 34.0))
+    out.append(compose(get_sprite("stg3bg.anm", 2), 32.0, 0.75, 0.9, 1.35))
+    out.append(compose(get_sprite("stg4abg.anm", 0), 34.0, 0.8, 1.0, 0.9))
+    out.append(compose(get_sprite("stg4abg.anm", 4), 40.0))
+    out.append(compose(get_sprite("stg5bg.anm", 0), 44.0))
+    out.append(compose(get_sprite("stg6bg.anm", 7), 36.0))
+    out.append(compose(get_sprite("stg6bg.anm", 8), 42.0))
+    ex_src = get_sprite("stg8bg.anm", 0).convert("RGB").resize((384, 448), Image.LANCZOS)
+    exr, exg, exb = ex_src.resize((394, 460), Image.LANCZOS).split()
+    exr = exr.point(lambda v: min(255, int(v * 1.8)))
+    exg = exg.point(lambda v: min(255, int(v * 0.75)))
+    exb = exb.point(lambda v: min(255, int(v * 0.35)))
+    ex_im = Image.merge("RGB", (exr, exg, exb))
+    ex_m = sum(ImageStat.Stat(ex_im).mean) / 3.0
+    ex_g = max(0.5, min(3.5, 48.0 / max(1.0, ex_m)))
+    ex_im = ex_im.point(lambda v: max(0, min(255, int(v * ex_g))))
+    ex_can = Image.new("RGB", (460, 460), (0, 0, 0))
+    ex_can.paste(ex_im, (33, 0))
+    out.append(ex_can)
+    return [(f"bgr_{i}", _encode_rgb565_be(out[i])) for i in range(9)]
+
+
+END_TYPES = {
+    "END": 0, "TEXT": 1, "BG": 2, "WAIT": 3, "PAGE": 4, "MUSIC": 5,
+    "MFADE": 6, "FADE": 7, "SCROLL": 8, "SETY": 9, "CLR": 10, "CHAIN": 11,
+    "STAFF": 12, "ALPHA": 13, "SPEED": 14,
+}
+
+
+def _end_index_for_name(basename: str) -> int:
+    base = basename[:-4] if basename.endswith(".end") else basename
+    if base.startswith("end") and len(base) >= 7:
+        team = int(base[3:5])
+        suf = base[5]
+        return team * 3 + {"a": 0, "b": 1, "c": 2}.get(suf, 0)
+    if base == "staff00b":
+        return 13
+    return 12
+
+
+def _to_halfwidth(s: str) -> str:
+    out = []
+    for ch in s:
+        code = ord(ch)
+        if 0xFF01 <= code <= 0xFF5E:
+            out.append(chr(code - 0xFEE0))
+        elif code == 0x3000:
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def build_endings(archive: Archive):
+    from io import BytesIO
+    story_names = []
+    for team in range(4):
+        for suf in ("a", "b", "c"):
+            story_names.append(f"end0{team}{suf}.end")
+    all_names = story_names + ["staff00.end", "staff00b.end"]
+    extra_chars: set[str] = set()
+    endcg_blobs: dict[str, bytes] = {}
+    all_cmds: list[bytes] = []
+    index_table = []
+
+    def emit(etype, a=0, b=0, text=""):
+        raw_text = text.encode("utf-8")[:120]
+        while raw_text:
+            try:
+                raw_text.decode("utf-8")
+                break
+            except UnicodeDecodeError:
+                raw_text = raw_text[:-1]
+        buf = bytes(struct.pack("<Iii120s", END_TYPES[etype], a, b, raw_text))
+        all_cmds.append(buf)
+
+    staff_lines = [
+        "TEAM SHANGHAI ALICE", "PROGRAM / SCENARIO", "ZUN",
+        "MUSIC", "ZUN (上海爱丽丝幻乐团)", "GRAPHICS", "ZUN / STAFF",
+        "SUPPORT", "TOUHOU PROJECT", "CHARACTER DESIGN", "ZUN",
+        "SPECIAL THANKS", "ALL PLAYERS", "THANK YOU FOR PLAYING!",
+    ]
+
+    for name in all_names:
+        raw_text = archive.read(name).decode("gb18030", "replace")
+        raw_toks = [t.lstrip("\r\n") for t in raw_text.split("\0")]
+        toks = [t for t in raw_toks if t.strip()]
+        start_idx = len(all_cmds)
+        arity = {"@V": 1, "@r": 1, "@s": 1, "@w": 1, "@a": 2}
+        i = 0
+        last_wait = 200
+        while i < len(toks):
+            t = toks[i]
+            if not t.startswith("@"):
+                clean = _to_halfwidth(t.rstrip())
+                extra_chars.update(clean)
+                if clean.strip():
+                    emit("TEXT", text=clean)
+                i += 1
+                continue
+            cmd2 = t[:2]
+            arg_str = t[2:].strip()
+            n_bare = arity.get(cmd2, 0)
+            bares = []
+            for k in range(1, n_bare + 1):
+                if i + k < len(toks) and toks[i + k].strip().lstrip("-").isdigit():
+                    bares.append(int(toks[i + k].strip()))
+                else:
+                    bares.append(0)
+            i += 1 + n_bare
+
+            if cmd2 == "@m":
+                stem = arg_str.rsplit("/", 1)[-1]
+                if stem.endswith(".mid"):
+                    stem = stem[:-4]
+                emit("MUSIC", text=stem)
+            elif cmd2 == "@2":
+                emit("FADE", 1, int(arg_str or 0))
+            elif cmd2 == "@3":
+                emit("FADE", 3, int(arg_str or 0))
+            elif cmd2 == "@M":
+                emit("MFADE", int(arg_str or 1))
+            elif cmd2 == "@z":
+                emit("END")
+            elif cmd2 == "@w":
+                frames = int(arg_str or bares[0] or 120)
+                last_wait = max(30, min(3600, frames))
+                emit("WAIT", last_wait)
+            elif cmd2 == "@b":
+                bn = arg_str.rsplit("/", 1)[-1]
+                if bn not in endcg_blobs and bn in archive.entries:
+                    im = Image.open(BytesIO(archive.read(bn))).convert("RGB")
+                    w0, h0 = im.size
+                    target_ratio = 394.0 / 460.0
+                    if w0 / float(h0) > target_ratio:
+                        nw = int(h0 * target_ratio)
+                        im = im.crop(((w0 - nw) // 2, 0, (w0 - nw) // 2 + nw, h0))
+                    else:
+                        nh = int(w0 / target_ratio)
+                        y0 = max(0, (h0 - nh) // 3)
+                        im = im.crop((0, y0, w0, y0 + nh))
+                    im = im.resize((394, 460), Image.LANCZOS)
+                    im = im.point(lambda v: int(v * 0.88))
+                    endcg_blobs["endcg_" + bn[:-4]] = _encode_rgb565_be(im)
+                emit("BG", text="endcg_" + bn[:-4])
+            elif cmd2 == "@v":
+                try:
+                    emit("SCROLL", int(arg_str))
+                except ValueError:
+                    emit("SCROLL", 60)
+            elif cmd2 == "@V":
+                emit("SETY", int(arg_str or 0), bares[0])
+            elif cmd2 == "@R":
+                emit("SCROLL", 60)
+            elif cmd2 == "@r":
+                # Flush accumulated text lines after a page beat in engine
+                emit("PAGE", int(arg_str or 1200), bares[0])
+            elif cmd2 == "@s":
+                emit("SPEED", int(arg_str or 70), bares[0])
+            elif cmd2 == "@c":
+                emit("ALPHA", int(arg_str or 0))
+            elif cmd2 == "@a":
+                gidx = int(arg_str or 0) % len(staff_lines)
+                line = staff_lines[gidx]
+                extra_chars.update(line)
+                emit("STAFF", gidx, bares[0], line)
+                emit("WAIT", max(40, min(240, last_wait // 3)))
+            elif cmd2 == "@F":
+                target_base = arg_str.rsplit("/", 1)[-1]
+                emit("CHAIN", _end_index_for_name(target_base))
+            else:
+                emit("WAIT", 30)
+        emit("END")
+        index_table.append((start_idx, len(all_cmds) - start_idx))
+
+    header = struct.pack("<II", 0x31444E45, len(index_table))
+    tbl = b"".join(struct.pack("<II", s0, c0) for s0, c0 in index_table)
+    end_blob = header + tbl + b"".join(all_cmds)
+    return end_blob, endcg_blobs, extra_chars
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("archive", type=Path)
@@ -840,14 +1127,27 @@ def main() -> None:
         print(f"face total entries={len(pack.entries) - face_before}")
 
     # --- sound effects -----------------------------------------------------
-    for runtime_name, archive_name in SFX.items():
-        if archive_name not in archive.entries:
-            print(f"sfx missing in archive: {archive_name}")
+    lean_sfx = {
+        "se_tan00", "se_tan01", "se_damage00", "se_damage01", "se_enep00",
+        "se_enep01", "se_item00", "se_pldead00", "se_kira00", "se_graze",
+        "se_cat00", "se_cardget", "se_powerup", "se_select00", "se_ok00",
+        "se_cancel00", "se_timeout", "se_timeout2", "se_extend", "se_power0",
+        "se_nep00", "se_plst00",
+    }
+    se_count = 0
+    se_bytes = 0
+    for aname in sorted(n for n in archive.entries if n.startswith("se_") and n.endswith(".wav")):
+        stem = aname[:-4]
+        if not args.full and stem not in lean_sfx:
             continue
         try:
-            pack.add_blob(runtime_name, resample_sfx(archive.read(archive_name)))
-        except Exception as exc:  # noqa: BLE001 - keep the pack build usable
-            print(f"sfx skipped {archive_name}: {exc}")
+            pcm = to_mono_22050_s16le(archive.read(aname), 22050)
+            pack.add_blob(stem, pcm)
+            se_count += 1
+            se_bytes += len(pcm)
+        except Exception as exc:  # noqa: BLE001
+            print(f"sfx skipped {aname}: {exc}")
+    print(f"logical se_* (22050 mono s16le): {se_count} blobs, {se_bytes} bytes")
 
     # --- original ECL scripts (raw, byte-offset format) -------------------
     ecl_names = (
@@ -895,6 +1195,24 @@ def main() -> None:
         print(f"dialogues: {len(dlg_blobs)} files, {len(dlg_chars)} glyphs")
     except Exception as exc:  # noqa: BLE001
         print(f"dialogues skipped: {exc}")
+    if args.full:
+        try:
+            for bname, bdata in build_route_backgrounds(archive):
+                pack.add_blob(bname, bdata)
+            print("route backgrounds bgr_0..8 packed")
+        except Exception as exc:  # noqa: BLE001
+            import traceback; traceback.print_exc()
+            print(f"route backgrounds skipped: {exc}")
+        try:
+            end_blob, endcg_blobs, end_chars = build_endings(archive)
+            pack.add_blob("end_data", end_blob)
+            for ename, edata in sorted(endcg_blobs.items()):
+                pack.add_blob(ename, edata)
+            all_chars |= end_chars
+            print(f"endings: end_data={len(end_blob)}B, images={len(endcg_blobs)}")
+        except Exception as exc:  # noqa: BLE001
+            import traceback; traceback.print_exc()
+            print(f"endings skipped: {exc}")
     if all_chars:
         cjk_blob = bake_cjk_glyphs("".join(sorted(all_chars)))
         pack.add_blob("cjk_font", cjk_blob)

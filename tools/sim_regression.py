@@ -199,6 +199,32 @@ def main() -> int:
     out_h = run(pack, "--title", "--frames", "60", "--tap", "10,230,369", "--tap", "20,380,370", "--shots", "30", "--prefix", str(tmp))
     c.check(Path(f"{tmp}_0030.ppm").exists(), "history page screenshot missing")
 
+    # 10. Pack contents for audio / streamed backgrounds / endings & face streaming
+    import struct as _struct
+    pdata = pack.read_bytes()
+    pcount = _struct.unpack_from('<H', pdata, 6)[0]
+    pnames = [pdata[24+i*32:24+i*32+16].split(b'\0')[0].decode('ascii', 'replace') for i in range(pcount)]
+    bgr_names = sorted(n for n in pnames if n.startswith('bgr_') and n[4:].isdigit())
+    se_names = [n for n in pnames if n.startswith('se_')]
+    c.check(len(se_names) >= 15, f"logical mono se_* blobs missing ({len(se_names)})")
+    c.check(len(bgr_names) == 9 or len(bgr_names) == 0,
+            f"bgr_* backgrounds partial or missing on SD pack (got {len(bgr_names)})")
+    is_full = len(se_names) >= 35 and 'fce_f_rm' in pnames
+    if is_full:
+        c.check(bgr_names == [f"bgr_{i}" for i in range(9)], "full pack must have bgr_0..8")
+        c.check('end_data' in pnames, "full pack must contain end_data")
+        if 'end_data' in pnames:
+            ei = pnames.index('end_data')
+            eo = _struct.unpack_from('<I', pdata, 24 + ei*32 + 20)[0]
+            magic, ecnt = _struct.unpack_from('<II', pdata, eo)
+            c.check(magic == 0x31444E45 and ecnt == 14, f"end_data header bad magic={magic:x} count={ecnt}")
+        endcg = [n for n in pnames if n.startswith('endcg_')]
+        c.check(len(endcg) >= 28, f"ending CG images missing ({len(endcg)})")
+        # Lazy external face streaming via file-backed reader
+        for stg in (1, 3):
+            out = run(pack, "--stage", str(stg), "--diff", "2", "--stream-faces", "--frames", "3500", "--prefix", str(tmp))
+            c.check("stage start" in out and "ECL" in out, f"stream-faces stage {stg} failed")
+
     return c.summary()
 
 

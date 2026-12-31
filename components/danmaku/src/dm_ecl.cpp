@@ -1995,9 +1995,51 @@ void update_enemy_animations(EState &st)
     }
 }
 
+static bool s_face_streamed[44] = {};
+bool parse_face_blob_into(AnmFile &f, const uint8_t *payload, size_t span)
+{
+    if (payload == nullptr || span < 8) return false;
+    f.sprite_count = uint16_t(payload[0] | (payload[1] << 8));
+    f.script_count = uint16_t(payload[2] | (payload[3] << 8));
+    f.base = payload;
+    f.offsets = reinterpret_cast<const uint32_t *>(payload + 4);
+    const size_t table_at = 4 + size_t(f.script_count) * 4;
+    if (f.sprite_count == 0 || table_at + size_t(f.sprite_count) * 12 > span) {
+        f = AnmFile{};
+        return false;
+    }
+    Sprite *table = static_cast<Sprite *>(heap_caps_calloc(
+        f.sprite_count, sizeof(Sprite), MALLOC_CAP_SPIRAM));
+    if (table == nullptr) {
+        f = AnmFile{};
+        return false;
+    }
+    for (int n = 0; n < int(f.sprite_count); ++n) {
+        const uint8_t *row = payload + table_at + size_t(n) * 12;
+        uint16_t sw = uint16_t(row[0] | (row[1] << 8));
+        uint16_t sh = uint16_t(row[2] | (row[3] << 8));
+        const uint32_t poff = uint32_t(row[4]) | (uint32_t(row[5]) << 8) |
+                              (uint32_t(row[6]) << 16) | (uint32_t(row[7]) << 24);
+        const uint32_t moff = uint32_t(row[8]) | (uint32_t(row[9]) << 8) |
+                              (uint32_t(row[10]) << 16) | (uint32_t(row[11]) << 24);
+        if (size_t(poff) + size_t(sw) * sh * 2 > span ||
+            size_t(moff) + size_t(((sw + 7) >> 3)) * sh > span) {
+            sw = 0;
+            sh = 0;
+        }
+        table[n].pix = sw != 0 ? reinterpret_cast<const uint16_t *>(payload + poff) : nullptr;
+        table[n].mbits = sw != 0 ? payload + moff : nullptr;
+        table[n].w = sw;
+        table[n].h = sh;
+    }
+    f.sprites = table;
+    return true;
+}
+
+
 const AnmFile *face_anm_by_key(const char *key)
 {
-    if (s_rt == nullptr) return nullptr;
+    if (s_rt == nullptr || key == nullptr) return nullptr;
     static const char *const kFaces[19] = {
         "f_rm", "f_yk", "f_mr", "f_al", "f_sk", "f_rs", "f_ym", "f_yy",
         "f_s01", "f_s02", "f_s03", "f_s4a", "f_s4b", "f_s05", "f_s05b",
@@ -2005,7 +2047,20 @@ const AnmFile *face_anm_by_key(const char *key)
     };
     for (int i = 0; i < 19; ++i) {
         if (strcmp(kFaces[i], key) == 0) {
-            const AnmFile &f = s_rt->anm[25 + i];
+            AnmFile &f = s_rt->anm[25 + i];
+            if (f.base == nullptr && !s_face_streamed[25 + i]) {
+                char bname[24];
+                snprintf(bname, sizeof(bname), "fce_%s", key);
+                size_t span = 0;
+                uint8_t *blob = game_stream_blob(bname, span);
+                if (blob != nullptr && span >= 8) {
+                    AnmFile tmp;
+                    if (parse_face_blob_into(tmp, blob, span)) {
+                        f = tmp;
+                        s_face_streamed[25 + i] = true;
+                    }
+                }
+            }
             return f.base != nullptr ? &f : nullptr;
         }
     }
@@ -2128,7 +2183,6 @@ bool exec_one(Game &g, EState &st, const EInsn &ins, Ctx &ctx)
         case 0:
         case 3:
             return true;
-        case -1:
         case 1:
             ctx.finished = true;
             return true;
@@ -2904,6 +2958,20 @@ void apply_life_changes(Game &g, EState &st)
 
 }  // namespace
 
+void ecl_stream_faces_reset()
+{
+    if (s_rt == nullptr) return;
+    for (int k = 25; k < 44; ++k) {
+        if (s_face_streamed[k]) {
+            if (s_rt->anm[k].sprites != nullptr) {
+                heap_caps_free(s_rt->anm[k].sprites);
+            }
+            s_rt->anm[k] = AnmFile{};
+            s_face_streamed[k] = false;
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Public API                                                         */
 /* ------------------------------------------------------------------ */
@@ -2970,6 +3038,7 @@ bool parse_stage_blob(const uint8_t *blob, size_t size)
     s_rt->stage = stage;
     return true;
 }
+
 
 bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
 {
@@ -3056,35 +3125,15 @@ bool ecl_pack_load(const uint8_t *pack, size_t pack_size)
                 if (f.sprites == nullptr) f.sprite_count = 0;
             }
             if (is_face && f.sprites == nullptr && f.sprite_count > 0) {
-                // Face blob: sprite table inline (w,h,pix_off,mask_off).
-                const size_t table_at = 4 + size_t(f.script_count) * 4;
-                if (table_at + size_t(f.sprite_count) * 12 > span) break;
-                Sprite *table = static_cast<Sprite *>(heap_caps_calloc(
-                    f.sprite_count, sizeof(Sprite), MALLOC_CAP_SPIRAM));
-                if (table == nullptr) break;
-                for (int n = 0; n < int(f.sprite_count); ++n) {
-                    const uint8_t *row = payload + table_at + size_t(n) * 12;
-                    uint16_t sw = uint16_t(row[0] | (row[1] << 8));
-                    uint16_t sh = uint16_t(row[2] | (row[3] << 8));
-                    const uint32_t poff = uint32_t(row[4]) |
-                                          (uint32_t(row[5]) << 8) |
-                                          (uint32_t(row[6]) << 16) |
-                                          (uint32_t(row[7]) << 24);
-                    const uint32_t moff = uint32_t(row[8]) |
-                                          (uint32_t(row[9]) << 8) |
-                                          (uint32_t(row[10]) << 16) |
-                                          (uint32_t(row[11]) << 24);
-                    if (size_t(poff) + size_t(sw) * sh * 2 > span ||
-                        size_t(moff) + size_t(((sw + 7) >> 3)) * sh > span) {
-                        sw = 0;
-                        sh = 0;
+                if (faces_external()) {
+                    f = AnmFile{};
+                } else {
+                    AnmFile tmp;
+                    if (parse_face_blob_into(tmp, payload, span)) {
+                        f = tmp;
+                        s_face_streamed[k] = false;
                     }
-                    table[n].pix = sw != 0 ? reinterpret_cast<const uint16_t *>(payload + poff) : nullptr;
-                    table[n].mbits = sw != 0 ? payload + moff : nullptr;
-                    table[n].w = sw;
-                    table[n].h = sh;
                 }
-                f.sprites = table;
             }
             break;
         }
