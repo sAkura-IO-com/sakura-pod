@@ -775,7 +775,11 @@ extern "C" bool danmaku_session_run(void)
                 }
             }
             dm_audio::set_music(dm::game().mode != dm::Mode::Paused &&
-                                dm::game().mode != dm::Mode::Settings);
+                                dm::game().mode != dm::Mode::Settings &&
+                                !dm::game().music_stopped);
+            dm_audio::set_volumes(
+                (dm::game().settings.bgm_volume * dm::game().music_fade_pct) / 100,
+                dm::game().settings.sfx_volume);
             {
                 static const char *last_track = nullptr;
                 const char *want = dm::game_bgm_name();

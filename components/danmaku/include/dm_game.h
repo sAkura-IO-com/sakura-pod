@@ -310,6 +310,11 @@ struct DialogueState {
     int8_t skippable = 1;
     int8_t textbox_visible = 1;
     int minimum_wait = 6;
+    int32_t ignore_wait = 0;      // original Dialogue::state.ignore_wait (ResumeEcl)
+    int results_timer = 0;        // StageResults overlay countdown
+    int32_t results_bonus = 0;
+    int intro_timer = 0;          // Intro boss face card timer
+    AnmVm intro_vm{};
     // Selection opcode state (two option lines; left/right or tap).
     int8_t selecting = 0;
     int8_t selected = 0;
@@ -418,6 +423,8 @@ struct Game {
     bool demo = false;
     int stage_variant = 0;   // 0 = authored stage, 1 = original ECL stage
     int8_t music_slot = 0;   // 0 = stage field, 1 = boss, 2 = last spell (dlg Music op)
+    int music_fade_timer = 0, music_fade_total = 0, music_fade_pct = 100;
+    bool music_stopped = false;
     int stage_intro = 0;     // frames left on the stage title card
     uint8_t dialogue_branch = 0;  // dialogue selection branch (FinalA=0/FinalB=1)
     int autoplay_t = 0;

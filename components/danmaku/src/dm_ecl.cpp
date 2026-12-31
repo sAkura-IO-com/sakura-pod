@@ -1014,7 +1014,8 @@ void step_timeline(Game &g)
                     break;
                 }
                 case 7:
-                    wait = dlg_active(g);
+                    // Original EclTimeline: wait = (message >= 0 && !ignore_wait).
+                    wait = dlg_active(g) && g.dlg.ignore_wait == 0;
                     break;
                 case 8:
                     if (ins.argc >= 2 && ins.args[0] < 8) {
@@ -1030,7 +1031,8 @@ void step_timeline(Game &g)
                 case 10: {
                     const int slot = int32_t(ins.args[0]);
                     EState *boss = (slot >= 0 && slot < 8) ? rt.boss_slots[slot] : nullptr;
-                    wait = boss != nullptr && boss->used && boss->boss;
+                    // Original EclTimeline case 10: wait = target && (target->flags & 1).
+                    wait = boss != nullptr && boss->used && (boss->flags & 1u) != 0;
                     break;
                 }
                 case 13: {
@@ -1296,13 +1298,18 @@ void exec_lifecycle(Access a, EState &st, const EInsn &ins, Game &g)
     const auto n = [&](uint32_t x) { return int_operand(a, ins, x); };
     switch (ins.op) {
         case 127: {
+            // Original EclLifecycle.cpp case 127: only manages boss_slots and
+            // flags bit 0x2; never despawns unrelated non-boss enemies.
             const int32_t slot = n(0);
             if (slot < 0) {
-                const int32_t index = n(0) == -1 ? st.boss_id : st.boss_id;
-                if (index >= 0 && index < 8) s_rt->boss_slots[index] = nullptr;
+                const int idx = st.boss_id >= 0 ? (st.boss_id & 0xFF) : 0;
+                if (idx >= 0 && idx < 8) s_rt->boss_slots[idx] = nullptr;
+                for (int k = 0; k < 8; ++k) {
+                    if (s_rt->boss_slots[k] == &st) s_rt->boss_slots[k] = nullptr;
+                }
                 st.boss = 0;
-                st.boss_id = -1;
                 st.flags &= ~2u;
+                g.boss_alive = 0;
             } else if (slot < 8) {
                 s_rt->boss_slots[slot] = &st;
                 st.boss = 1;
@@ -1324,13 +1331,6 @@ void exec_lifecycle(Access a, EState &st, const EInsn &ins, Game &g)
                 }
                 g.boss_alive = 1;
                 g.boss_name = boss_display_name();
-                // The original clears the field when the boss enters.
-                for (int i = 0; i < kMaxEcl; ++i) {
-                    EState &other = s_rt->ents[i];
-                    if (&other != &st && other.used && !other.boss) {
-                        despawn(g, other);
-                    }
-                }
             }
             break;
         }
@@ -2849,7 +2849,23 @@ void step_ctx(Game &g, EState &st, Ctx &ctx)
         ctx.pending_interrupt = -1;
         if (id >= 0 && id < 32) {
             const int sub = ctx.interrupt_subs[id];
-            call_sub_preserve(ctx, sub);
+            if (sub >= 0 && sub < s_rt->stage.sub_count && ctx.depth < 8) {
+                // Original interrupt(): pushes return frame, switches main pc,
+                // and PRESERVES local parameters (no int_args overwrite).
+                SavedCtx &saved = ctx.stack[ctx.depth++];
+                saved.pc = ctx.pc;
+                saved.sub = ctx.sub;
+                saved.timer = ctx.timer;
+                saved.wait = ctx.wait;
+                memcpy(saved.vi, ctx.vi, sizeof(ctx.vi));
+                memcpy(saved.vc, ctx.vc, sizeof(ctx.vc));
+                memcpy(saved.via, ctx.via, sizeof(ctx.via));
+                memcpy(saved.vf, ctx.vf, sizeof(ctx.vf));
+                memcpy(saved.vfa, ctx.vfa, sizeof(ctx.vfa));
+                memcpy(saved.ve, ctx.ve, sizeof(ctx.ve));
+                memcpy(saved.interp, ctx.interp, sizeof(ctx.interp));
+                start_sub(ctx, sub);
+            }
         }
     }
     if (ctx.native_id >= 0 && st.life > 0) {
@@ -2900,60 +2916,238 @@ void reset_emitter_template(EState &st)
     st.em_ox = st.em_oy = 0;
 }
 
+void switch_main_ctx(Ctx &ctx, int sub)
+{
+    // Original switch_main + reset_emitter: jump to subroutine start, reset
+    // timer/wait and stack depth, but PRESERVE locals and interrupt_subs.
+    if (sub < 0 || sub >= s_rt->stage.sub_count) return;
+    ctx.sub = sub;
+    ctx.pc = int32_t(s_rt->stage.sub_off[sub]);
+    ctx.timer = 0;
+    ctx.wait = 0;
+    ctx.depth = 0;
+    ctx.finished = false;
+}
+
+void cancel_async_for(EState &st)
+{
+    const int self_idx = int(&st - s_rt->ents);
+    for (int i = 0; i < kMaxAsync; ++i) {
+        if (s_rt->async_pool[i].used && s_rt->async_pool[i].owner == self_idx) {
+            s_rt->async_pool[i].used = false;
+        }
+    }
+    for (int k = 0; k < 4; ++k) st.async_slot[k] = -1;
+}
+
+void kill_non_bosses_for(Game &g, const EState &self)
+{
+    // Original EnemyPopulation::kill_non_bosses: non-boss enemies get life=0
+    // (and immediate death_sub switch if registered); they die via EnemyDeath.
+    (void)self;
+    for (int i = 0; i < kMaxEcl; ++i) {
+        EState &o = s_rt->ents[i];
+        if (!o.used || (o.flags & 2u)) continue;
+        o.life = 0;
+        if (o.enemy_slot >= 0 && o.enemy_slot < kMaxEnemies &&
+            g.enemies[o.enemy_slot].alive) {
+            g.enemies[o.enemy_slot].hp = 0;
+        }
+        if (o.death_sub >= 0 && o.death_sub < s_rt->stage.sub_count) {
+            switch_main_ctx(o.ctx, o.death_sub);
+            o.death_sub = -1;
+        }
+    }
+}
+
+void drop_rewards_for(Game &g, EState &st, float dx, float dy, bool add_score)
+{
+    if (add_score) {
+        g.score += uint32_t(st.score > 0 ? st.score : 100);
+    }
+    const int reward = int(st.item);
+    if (reward >= 0 && reward <= 8) {
+        spawn_item(g, dx, dy, reward);
+    } else if (reward == -1) {
+        static const uint8_t kCycle[32] = {
+            0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0,
+            1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0,
+        };
+        if ((s_rt->drop_enemies % 3) == 0) {
+            spawn_item(g, dx, dy, kCycle[s_rt->drop_item_index & 31]);
+            s_rt->drop_item_index = (s_rt->drop_item_index + 1) & 31;
+        }
+        s_rt->drop_enemies++;
+    }
+    for (int i = 0; i < st.power_items; ++i) {
+        const float px = dx + (rnd_unit() * 128.0f - 64.0f) * kScale;
+        const float py = dy + (rnd_unit() * 128.0f - 64.0f) * kScale;
+        spawn_item(g, px, py, g.player.power < 128 ? 0 : 1);
+    }
+    for (int i = 0; i < st.point_items; ++i) {
+        const float px = dx + (rnd_unit() * 128.0f - 64.0f) * kScale;
+        const float py = dy + (rnd_unit() * 128.0f - 64.0f) * kScale;
+        spawn_item(g, px, py, 1);
+    }
+    st.power_items = 0;
+    st.point_items = 0;
+}
+
+void sync_ecl_hp(Game &g, EState &st)
+{
+    if (st.enemy_slot >= 0 && st.enemy_slot < kMaxEnemies &&
+        g.enemies[st.enemy_slot].alive) {
+        Enemy &e = g.enemies[st.enemy_slot];
+        e.hp = st.life;
+        e.ecl_flags = st.flags;
+        e.ecl_flags2 = st.flags2;
+        e.boss = (st.flags & 2u) ? 1 : 0;
+    }
+}
+
+// Exact translation of original EnemyDeath::run (EnemyDeath.cpp).
+void apply_enemy_death(Game &g, EState &st)
+{
+    if (!st.used) return;
+    const float dx = screen_x(resolved_x(st));
+    const float dy = screen_y(resolved_y(st));
+    st.flags2 |= 8;
+    st.timeout = -1;
+    st.timeout_timer = 0;
+    for (int i = 0; i < 4; ++i) { st.thresholds[i] = -1; st.threshold_subs[i] = -1; }
+    cancel_async_for(st);
+
+    const uint32_t mode = (st.flags >> 20) & 7u;
+    if (mode <= 2u) {
+        if (mode < 2u) {
+            g.score += uint32_t(st.score > 0 ? st.score : 100);
+            if (g.score > g.high_score) g.high_score = g.score;
+            if (mode == 0u) {
+                st.flags &= ~1u;
+            } else {
+                st.flags = (st.flags | 0x800000u) & ~0x4cu;
+            }
+            if (st.flags & 2u) {
+                g.boss_alive = 0;
+            }
+        }
+        drop_rewards_for(g, st, dx, dy, false);
+        if ((st.flags & 2u) && g.last_spell_timer <= 0) {
+            clear_enemy_bullets(g, true);
+        }
+        st.life = 0;
+        spawn_burst(g, dx, dy, rgb(240, 110, 220), 12, 5.0f);
+    } else if (mode == 3u) {
+        st.life = 1;
+        st.flags &= ~0x700008u;
+        g.boss_alive = 0;
+        st.flags &= ~0xc0000000u;
+        if (g.player.invuln < 90) g.player.invuln = 90;
+    }
+
+    if (st.death_sub >= 0 && st.death_sub < s_rt->stage.sub_count) {
+        reset_emitter_template(st);
+        for (int i = 0; i < 4; ++i) { st.thresholds[i] = -1; st.threshold_subs[i] = -1; }
+        st.timeout = -1;
+        cancel_async_for(st);
+        const int sub = st.death_sub;
+        st.death_sub = -1;
+        switch_main_ctx(st.ctx, sub);
+    }
+
+    if ((st.flags & 1u) == 0u) {
+        for (int i = 0; i < 8; ++i) {
+            if (s_rt->boss_slots[i] == &st) s_rt->boss_slots[i] = nullptr;
+        }
+        if (st.enemy_slot >= 0 && st.enemy_slot < kMaxEnemies) {
+            g.enemies[st.enemy_slot].alive = 0;
+        }
+        st.boss = 0;
+        st.used = false;
+        return;
+    }
+
+    st.boss = (st.flags & 2u) ? 1 : 0;
+    if (st.life < 0) st.life = 0;
+    if (st.life > 0) st.flags2 &= ~8;
+    sync_ecl_hp(g, st);
+}
+
 void apply_life_changes(Game &g, EState &st)
 {
-    // Life thresholds (original EnemyPopulation::check_life): clamp life to the
-    // threshold, clear threshold slot, switch main context to threshold sub,
-    // reset emitter and timeout.
-    for (int i = 0; i < 4; ++i) {
-        if (st.thresholds[i] >= 0 && st.life < st.thresholds[i] &&
-            st.threshold_subs[i] >= 0) {
+    // Original EnemySimulation inner loop: run check_life / check_timeout and
+    // immediately step the switched subroutine on the same frame.
+    for (int guard = 0; guard < 8; ++guard) {
+        if (!st.used || st.ctx.finished) break;
+        st.flags2 &= ~0x30;
+        bool changed = false;
+        for (int i = 0; i < 4; ++i) {
+            if (st.thresholds[i] < 0) continue;
             const int32_t thr = st.thresholds[i];
-            const int sub = st.threshold_subs[i];
-            st.thresholds[i] = -1;
-            st.threshold_subs[i] = -1;
-            st.life = thr;
-            if (st.enemy_slot >= 0 && g.enemies[st.enemy_slot].alive) {
-                g.enemies[st.enemy_slot].hp = thr;
+            if (st.life < thr) {
+                const int sub = st.threshold_subs[i];
+                if (sub < 0 || sub >= s_rt->stage.sub_count) continue;
+                st.life = thr;
+                switch_main_ctx(st.ctx, sub);
+                st.thresholds[i] = -1;
+                st.timeout = -1;
+                st.timeout_timer = 0;
+                // Original check_life does NOT reset lifetime here.
+                cancel_async_for(st);
+                reset_emitter_template(st);
+                st.flags2 &= ~0x30;
+                kill_non_bosses_for(g, st);
+                if (g.player.invuln < 70) g.player.invuln = 70;
+                changed = true;
+                break;
             }
-            clear_enemy_bullets(g, true);
-            clear_ctx(st.ctx);
-            start_sub(st.ctx, sub);
-            st.timeout = -1;
-            st.timeout_timer = 0;
-            st.lifetime = 0;
-            reset_emitter_template(st);
-            // Protect player briefly on phase transition (player_state=3, 70f).
-            if (!g.player.invuln || g.player.invuln < 70) g.player.invuln = 70;
-            break;
         }
-    }
-    // Original check_timeout: compares enemy.lifetime against timeout, switches
-    // main to timeout_sub and fails capture (unless op155 flag27 set).
-    if (st.timeout > 0 && st.lifetime >= st.timeout) {
-        const int sub = st.timeout_sub;
-        st.timeout = -1;
-        st.timeout_sub = st.death_sub;
-        st.lifetime = 0;
-        st.timeout_timer = 0;
-        clear_ctx(st.ctx);
-        if (sub >= 0) start_sub(st.ctx, sub);
-        if (!(st.flags & 0x8000000u)) {
-            if (g.spell_active) {
-                g.spell_flags = (g.spell_flags & ~4u) | 8u;
-                g.spell_captured = 0;
-                g.spell_bonus_cur = 0;
+        if (!changed && st.timeout >= 0 && st.lifetime >= st.timeout) {
+            int32_t highest = 0;
+            int selected = -1;
+            for (int i = 0; i < 4; ++i) {
+                if (st.thresholds[i] >= 0 && highest < st.thresholds[i]) {
+                    highest = st.thresholds[i];
+                    selected = i;
+                }
             }
-            clear_enemy_bullets(g, true);
+            if (highest > 0 && selected >= 0) {
+                st.life = highest;
+                st.thresholds[selected] = -1;
+            }
+            const int sub = st.timeout_sub;
+            if (sub >= 0 && sub < s_rt->stage.sub_count) {
+                switch_main_ctx(st.ctx, sub);
+                st.timeout = -1;
+                st.timeout_sub = st.death_sub;
+                st.lifetime = 0;
+                st.timeout_timer = 0;
+                if (!(st.flags & 0x8000000u)) {
+                    if (g.spell_active) {
+                        g.spell_flags = (g.spell_flags & ~4u) | 8u;
+                        g.spell_captured = 0;
+                        g.spell_bonus_cur = 0;
+                    }
+                    clear_enemy_bullets(g, true);
+                }
+                reset_emitter_template(st);
+                cancel_async_for(st);
+                kill_non_bosses_for(g, st);
+                if (g.player.invuln < 70) g.player.invuln = 70;
+                changed = true;
+            } else {
+                st.timeout = -1;
+            }
         }
-        reset_emitter_template(st);
-    }
-    if (st.enemy_slot >= 0) {
-        Enemy &e = g.enemies[st.enemy_slot];
-        if (!e.alive) {
-            st.used = false;
+        if (!changed) break;
+        sync_ecl_hp(g, st);
+        if (!st.ctx.finished) {
+            step_ctx(g, st, st.ctx);
+            update_interpolation(st.ctx, st);
         }
     }
+    if (st.life > 0) st.flags2 &= ~8;
+    sync_ecl_hp(g, st);
 }
 
 }  // namespace
@@ -3377,16 +3571,21 @@ void ecl_stage_tick(Game &g)
                 }
             }
         }
-        if (st.enemy_slot >= 0) sync_enemy(g, st);
+        if (st.enemy_slot >= 0) {
+            g.enemies[st.enemy_slot].ecl_flags = st.flags;
+            g.enemies[st.enemy_slot].ecl_flags2 = st.flags2;
+        }
+        if (st.life > 0) st.flags2 &= ~8;
         if (!st.used) continue;
+        if (!frozen && ((st.life <= 0 && (st.flags2 & 0x48) == 0) ||
+                        (st.flags & 0x400u))) {
+            apply_enemy_death(g, st);
+            if (!st.used) continue;
+            if (st.enemy_slot >= 0) sync_enemy(g, st);
+        }
         if (st.ctx.finished ||
             (!st.boss && st.phase_timer > 1200 && !(st.flags & 0x10000000u))) {
-            if (st.boss && st.enemy_slot >= 0) {
-                Enemy &boss_enemy = g.enemies[st.enemy_slot];
-                ecl_enemy_defeated(g, boss_enemy);
-            } else {
-                despawn(g, st);
-            }
+            despawn(g, st);
         }
     }
 
@@ -3430,6 +3629,7 @@ void ecl_stage_tick(Game &g)
                 g.dlg.active = 0;
                 g.dlg.message = -1;
                 g.mode = Mode::Clear;
+                g.dlg.active = 0; g.dlg.message = -1;
                 g.clear_frame = 0;
                 save_record_score(g.character, game_save_diff_index(g), g.score);
                 const int route = variant_stage_route(g.stage_variant);
@@ -3452,106 +3652,28 @@ void ecl_enemy_tick(Game &g, Enemy &e)
 
 void ecl_enemy_defeated(Game &g, Enemy &e)
 {
-    EState *st = nullptr;
-    if (e.ecl_slot >= 0 && e.ecl_slot < kMaxEcl && s_rt != nullptr) {
-        st = &s_rt->ents[e.ecl_slot];
+    if (s_rt == nullptr || e.ecl_slot < 0 || e.ecl_slot >= kMaxEcl) {
+        return;
     }
-    if (st != nullptr && e.hp <= 0) {
-        // flags2 0x40 / 0x8 suppress life<=0 auto death (original die condition).
-        if ((st->flags2 & 0x48u) != 0) {
-            st->life = e.hp = 1;
-            return;
-        }
-        if (ecl_is_frozen_now(g, *st)) {
-            st->life = e.hp = 1;
-            return;
-        }
-    }
-    // Life thresholds run before a boss can die: clamp hp to threshold and
-    // switch to the threshold subroutine instead of killing.
-    if (st != nullptr) {
-        for (int i = 0; i < 4; ++i) {
-            if (st->thresholds[i] >= 0 && st->life <= st->thresholds[i] &&
-                st->threshold_subs[i] >= 0) {
-                const int32_t thr = st->thresholds[i];
-                const int sub = st->threshold_subs[i];
-                st->thresholds[i] = -1;
-                st->threshold_subs[i] = -1;
-                st->life = thr;
-                e.hp = thr;
-                clear_enemy_bullets(g, true);
-                clear_ctx(st->ctx);
-                start_sub(st->ctx, sub);
-                st->timeout = -1;
-                st->timeout_timer = 0;
-                st->lifetime = 0;
-                reset_emitter_template(*st);
-                return;
-            }
-        }
-    }
-    if (st != nullptr) {
-        const int dmode = int((st->flags & 0x700000u) >> 20);
-        if (dmode == 1 || (st->flags & 0x100000u) != 0) {
-            // Fake-death mode: clear hit/contact/hitbox flags, keep entity active.
-            st->flags = (st->flags | 0x800000u) & ~0x4cu;
-            st->life = e.hp = 1;
-            e.ecl_flags = st->flags;
-            if (g.spell_active) spell_end(g);
-            return;
-        }
-    }
-    spawn_burst(g, e.x, e.y, e.boss ? rgb(240, 110, 220) : rgb(255, 160, 60),
-                e.boss ? 30 : 6,
-                e.boss ? 7.0f : 3.2f);
-    g.sfx_seq[SFX_ENEMY_DEATH]++;
-    g.score += uint32_t(e.score > 0 ? e.score : 100);
-    if (e.boss) {
-        if (g.spell_active) {
-            spell_end(g);
-        }
-        clear_enemy_bullets(g, true);
-        g.boss_alive = 0;
-        set_banner(g, "BOSS DOWN", nullptr, 120);
-        g.score += 200000;
-    }
-    const int reward = st != nullptr ? int(st->item) : 1;
-    if (reward >= 0 && reward <= 8) {
-        spawn_item(g, e.x, e.y, reward);
-    } else if (reward == -1) {
-        static const uint8_t kCycle[32] = {
-            0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0,
-            1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0,
-        };
-        if ((s_rt->drop_enemies % 3) == 0) {
-            spawn_item(g, e.x, e.y, kCycle[s_rt->drop_item_index & 31]);
-            s_rt->drop_item_index = (s_rt->drop_item_index + 1) & 31;
-        }
-        s_rt->drop_enemies++;
-    }
-    if (st != nullptr) {
-        for (int i = 0; i < st->power_items; ++i) {
-            const float px = e.x + (rnd_unit() * 128.0f - 64.0f) * kScale;
-            const float py = e.y + (rnd_unit() * 128.0f - 64.0f) * kScale;
-            spawn_item(g, px, py, g.player.power < 128 ? 0 : 1);
-        }
-        for (int i = 0; i < st->point_items; ++i) {
-            const float px = e.x + (rnd_unit() * 128.0f - 64.0f) * kScale;
-            const float py = e.y + (rnd_unit() * 128.0f - 64.0f) * kScale;
-            spawn_item(g, px, py, 1);
-        }
-        st->power_items = 0;
-        st->point_items = 0;
-        st->life = 0;
-        st->used = false;
-        for (int k = 0; k < 8; ++k) {
-            if (s_rt->boss_slots[k] == st) s_rt->boss_slots[k] = nullptr;
-        }
-    }
-    e.alive = 0;
-    e.ecl_slot = -1;
-}
+    EState &st = s_rt->ents[e.ecl_slot];
+    if (!st.used || !e.alive) return;
 
+    st.life = e.hp;
+    apply_life_changes(g, st);
+    if (st.life > 0 || (st.flags2 & 0x48) != 0 || ecl_is_frozen_now(g, st)) {
+        sync_ecl_hp(g, st);
+        return;
+    }
+    apply_enemy_death(g, st);
+    if (!st.used) {
+        e.alive = 0;
+        e.hp = 0;
+    } else {
+        e.ecl_flags = st.flags;
+        e.ecl_flags2 = st.flags2;
+        e.hp = st.life;
+    }
+}
 void ecl_debug_summary(char *out, size_t size)
 {
     if (s_rt == nullptr) {

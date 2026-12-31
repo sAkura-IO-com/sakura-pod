@@ -851,6 +851,10 @@ void game_start_stage(int variant)
     g.game_flags = game_is_practice_variant(variant) ? 0x4000u : 0u;
     g.clock_alpha = (variant_stage_route(variant) >= 0 && variant_stage_route(variant) < 8) ? 255 : 0;
     g.music_slot = 0;
+    g.music_fade_timer = 0;
+    g.music_fade_total = 0;
+    g.music_fade_pct = 100;
+    g.music_stopped = false;
     g.stage_intro = 0;
     g.score = 0;
     g.frame = 0;
@@ -1211,6 +1215,7 @@ void kill_player_force(Game &g)
     if (g.spell_active) g.spell_captured = 0;
     if (g.player.lives < 0) {
         g.mode = Mode::GameOver;
+        g.dlg.active = 0; g.dlg.message = -1;
         g.gameover_frame = 0;
         save_record_score(g.character, game_save_diff_index(g), g.score);
         if (g.score > g.high_score) g.high_score = g.score;
@@ -2343,6 +2348,7 @@ void advance_stage(Game &g)
     if (g.stage_phase >= kStage1SegmentCount) {
         if (g.mode == Mode::Playing) {
             g.mode = Mode::Clear;
+            g.dlg.active = 0; g.dlg.message = -1;
             g.clear_frame = 0;
             if (g.score > g.high_score) g.high_score = g.score;
         }
@@ -3187,6 +3193,12 @@ void game_update(const Input &input)
     if (s_game == nullptr) return;
     Game &g = *s_game;
     handle_input(g, input);
+    if (g.music_fade_timer > 0) {
+        g.music_fade_timer--;
+        g.music_fade_pct = g.music_fade_total > 0
+            ? (100 * g.music_fade_timer) / g.music_fade_total : 0;
+        if (g.music_fade_timer == 0) g.music_fade_pct = 0;
+    }
 
     switch (g.mode) {
         case Mode::Title:
@@ -3405,6 +3417,10 @@ void dlg_read(Game &g, int entry)
         g.game_flags = (g.game_flags & ~0x1800u) | (uint32_t(d.selected) << 11);
         g.dialogue_branch = d.selected;
     }
+    else if (entry >= 6 && variant_stage_route(g.stage_variant) == 7 && g.clock_time >= 12) {
+        // Original Dialogue.cpp: late dawn on 6B diverts entries >=6 to entry 5.
+        entry = 5;
+    }
     if (entry < 0 || uint32_t(entry) >= d.entry_count) {
         d.active = 0;
         d.message = -1;
@@ -3427,6 +3443,8 @@ void dlg_read(Game &g, int entry)
     d.pc = d.blob + off;
     d.end = d.blob + next;
     d.timer = 0;
+    d.ignore_wait = 0;
+    d.results_timer = 0;
     d.paused_frames = 0;
     d.advance = 0;
     d.next_line = 0;
@@ -3449,6 +3467,13 @@ void dlg_tick(Game &g)
 {
     DialogueState &d = g.dlg;
     if (!d.active) return;
+    if (d.ignore_wait > 0) --d.ignore_wait;
+    if (d.intro_timer > 0) --d.intro_timer;
+    if (d.intro_vm.pc != nullptr) anm_step(d.intro_vm);
+    if (d.results_timer > 0) {
+        --d.results_timer;
+        return;
+    }
     for (int i = 0; i < 4; ++i) {
         if (d.portraits[i].pc != nullptr) anm_step(d.portraits[i]);
     }
@@ -3467,6 +3492,9 @@ void dlg_tick(Game &g)
         const uint8_t *args = d.pc + 4;
         bool hold = false;
         switch (op) {
+            case 6:  // ResumeEcl: let ECL timeline advance while dialogue stays up
+                ++d.ignore_wait;
+                break;
             case 0:
                 d.active = 0;
                 d.message = -1;
@@ -3574,11 +3602,17 @@ void dlg_tick(Game &g)
                 if (size >= 1) d.textbox_visible = args[0] != 0;
                 break;
             case 7: {
-                // Music slot switch (0 field, 1 boss, 2 last spell) from the
-                // original message programme.
+                // Music slot switch (0 field, 1 boss, 2 last spell); negative stops music.
                 int32_t slot = -1;
                 if (size >= 4) memcpy(&slot, args, 4);
-                if (slot >= 0 && slot <= 2) g.music_slot = int8_t(slot);
+                if (slot < 0) {
+                    g.music_stopped = true;
+                } else if (slot <= 2) {
+                    g.music_stopped = false;
+                    g.music_slot = int8_t(slot);
+                }
+                g.music_fade_timer = 0;
+                g.music_fade_pct = 100;
                 break;
             }
             case 1: {  // PortraitScript: portrait i16, script i16
@@ -3650,8 +3684,51 @@ void dlg_tick(Game &g)
                 }
                 break;
             }
+            case 8: {  // Intro: boss face card animation (original faces[2] script 1)
+                d.intro_timer = 150;
+                if (d.faces[2] != nullptr) anm_start(d.faces[2], d.intro_vm, 1);
+                d.paused_frames = 0;
+                break;
+            }
+            case 9: {  // StageResults: stage clear bonus + clock advance + results card
+                static const int32_t kClearBonus[9] = {
+                    1000000, 1500000, 2000000, 2500000, 2500000,
+                    3000000, 4000000, 6000000, 6660000,
+                };
+                int route = variant_stage_route(g.stage_variant);
+                if (route < 0 || route > 8) route = 0;
+                d.results_bonus = kClearBonus[route];
+                d.results_timer = 240;
+                g.game_flags |= 512u;
+                g.score += uint32_t(d.results_bonus);
+                if (g.score > g.high_score) g.high_score = g.score;
+                int inc = 0;
+                if (route < 6) inc = (g.time_orbs >= g.last_spell_requirement) ? 1 : 2;
+                else if (route >= 8) inc = 4;
+                g.clock_time += inc;
+                if ((g.character == 3 || g.character == 10 || g.character == 11) &&
+                    g.player.bombs < 3) {
+                    g.player.bombs++;
+                    game_emit_se(g, 35, 0);
+                }
+                d.pc += 4 + size;
+                return;
+            }
+            case 11: {  // StageEnd: sets final-stage clear bits for stages 6..8
+                const int rt = variant_stage_route(g.stage_variant);
+                if (rt >= 6 && rt <= 8) g.game_flags = (g.game_flags & ~0x60u) | 0x40u;
+                d.pc += 4 + size;
+                return;
+            }
+            case 12: {  // FadeMusic: 4-second music fade-out (original actions.fade_music(4))
+                g.music_fade_total = 240;
+                g.music_fade_timer = 240;
+                break;
+            }
+            case 14:  // FadeScreen: fade to white over ~442 frames (original 442,0xffffff)
+                game_screen_effect(g, 4, 442, 0xFFFFFF, 0, 0, 0xFFFFFF);
+                break;
             case 10:  // Halt: wait for input
-            case 11:  // StageEnd
                 if (d.advance != 0) {
                     d.advance = 0;
                 } else {
@@ -3752,6 +3829,9 @@ void draw_dialogue(Game &g)
         y += line_h;
     }
     gfx_text(a.font, "...", x1 - 28, y1 - 14, C_GRAY);
+    if (d.intro_timer > 0 && d.intro_vm.pc != nullptr) {
+        anm_draw(d.intro_vm, float(kScreenW) * 0.5f, float(kScreenH) - 118.0f);
+    }
 }
 
 namespace {
@@ -4331,6 +4411,20 @@ void game_render(uint16_t *framebuffer)
     render_darkness(g);
     render_clock(g);
     draw_dialogue(g);
+    if (g.dlg.results_timer > 0) {
+        const int bw = 340, bh = 116;
+        const int bx = (kScreenW - bw) / 2, by = 140;
+        gfx_fill_blend(bx, by, bw, bh, C_BLACK, 205);
+        gfx_fill(bx, by, bw, 2, C_YELLOW);
+        gfx_text_center(g.assets.font, "STAGE RESULTS", kScreenW / 2, by + 16, C_YELLOW, 1);
+        char rb[64];
+        snprintf(rb, sizeof(rb), "STAGE BONUS  %d", int(g.dlg.results_bonus));
+        gfx_text_center(g.assets.font, rb, kScreenW / 2, by + 40, C_WHITE, 1);
+        snprintf(rb, sizeof(rb), "TIME ORBS  %d / %d", g.time_orbs, g.last_spell_requirement);
+        gfx_text_center(g.assets.font, rb, kScreenW / 2, by + 62, C_PURPLE, 1);
+        snprintf(rb, sizeof(rb), "CAPTURED  %d", g.captured_spells);
+        gfx_text_center(g.assets.font, rb, kScreenW / 2, by + 84, C_CYAN, 1);
+    }
 
     // Apply screen shake (native 10/15) by shifting playfield rows in place.
     // Zero extra RAM; HUD bands drawn afterwards stay steady.
