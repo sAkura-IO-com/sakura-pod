@@ -96,6 +96,7 @@ void fat_fast_dir_begin(const char *vfs_dir_path)
         uint32_t clust;
         uint32_t size;
         uint8_t stat = 0;
+#if FF_FS_EXFAT
         if (dir.obj.fs->fs_type == FS_EXFAT) {
             /* f_readdir 刚把整个条目集载入 fs->dirbuf：
                +0 是 0x85 文件项，+32 是 0xC0 流扩展。
@@ -107,9 +108,13 @@ void fat_fast_dir_begin(const char *vfs_dir_path)
             size = (uint32_t)db[56] | ((uint32_t)db[57] << 8) |
                    ((uint32_t)db[58] << 16) | ((uint32_t)db[59] << 24);
             stat = (db[33] & 2) ? 2 : 0;
-        } else {
+        } else
+#endif
+        {
             /* FAT：f_readdir 返回前 dir_next 只前进一条，
-               SFN 在 win[] 的 dptr-32（簇号偏移 20/26）。 */
+               SFN 在 win[] 的 dptr-32（簇号偏移 20/26）。
+               exFAT 分支依赖 fatfs 的 FF_FS_EXFAT=1；IDF 6.1 的 fatfs 默认
+               FF_FS_EXFAT=0（FATFS 结构体没有 dirbuf），此时只编 FAT 路径。 */
             const BYTE *sfn =
                 dir.obj.fs->win + ((dir.dptr - 32u) % 512u);
             clust = ((uint32_t)(sfn[20] | (sfn[21] << 8)) << 16) |
