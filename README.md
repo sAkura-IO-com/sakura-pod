@@ -55,3 +55,29 @@ idf.py -p /dev/ttyACM0 flash monitor # 串口 115200
   `rm -f sdkconfig sdkconfig.old && idf.py reconfigure`。
 - 新增中文 UI 文案后必须重跑 `bash tools/gen_ui_fonts.sh`，否则缺字显示方框。
 - 其它开发约定见 `AGENTS.md`。
+
+## 许可证与版权
+
+- 本项目原创代码以 **MIT** 许可发布，见 [`LICENSE`](LICENSE)（© 2026 sAkura-IO）。
+  播放器固件部分改写自
+  [NightPlayer_FakePodNano](https://gitee.com/ZYFDroid/night-player-fake-pod-nano)
+  （© 2026 ZYFDroid，MIT + Unlicense）；TH08 引擎语义参考
+  [eagler-touhou](https://github.com/YomotsuHisami/eagler-touhou)
+  （© 2026 YomotsuHisami，MIT）。
+- 完整的第三方组件、字体与上游声明见
+  [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)，许可全文在 `LICENSES/`。
+- **东方永夜抄（TH08）**：原版游戏及其素材版权归 ZUN / 上海アリス幻樂団所有，
+  本项目为非官方爱好者作品，与原作者无关；仓库**不包含**任何原版游戏数据
+  （`th08.dat` / `thbgm.dat` / `game_pack.bin` 均不入库），运行需自备合法取得的原版文件。
+- 外部组件 `pico-fido` 为 **AGPL-3.0**（见 `THIRD_PARTY_NOTICES.md` 第 6 节）；
+  分发含该组件的固件镜像时须同时提供其完整源码。
+
+## 版权声明
+
+```
+SakuraPod — 原创部分 Copyright (c) 2026 sAkura-IO (MIT)
+基于 NightPlayer_FakePodNano Copyright (c) 2026 ZYFDroid (MIT + Unlicense)
+TH08 引擎语义参考 eagler-touhou Copyright (c) 2026 YomotsuHisami (MIT)
+东方 Project / 東方永夜抄 © ZUN / Team Shanghai Alice
+```
+

@@ -1,6 +1,6 @@
 # TH08 源码来源
 
-- 上游仓库：`eagler-touhou`
+- 上游仓库：`eagler-touhou`（<https://github.com/YomotsuHisami/eagler-touhou>）
 - 上游提交：`359b897b56455250fc42a37093256ed47ba998b4`（2026-12-13）
 - 上游目录：`ports/th08/web/cpp/game`、`ports/th08/web/cpp/platform`、
   `ports/th08/portable/{sdl,input,numeric}`、`common/include/eagler`
