@@ -63,7 +63,15 @@ sAkura-IO 所有，全文见根目录 `LICENSE`。
 | `upstream/portable/sdl/third_party/miniaudio.h` | miniaudio | public domain / MIT（© David Reid） |
 | `third_party/puff/` | puff（inflate） | zlib（© 2002-2013 Mark Adler） |
 
-## 4. 東方 Project / 東方永夜抄 ～ Imperishable Night（TH08）
+## 4. 衍生自 xkk6663/uext_screen（USB 扩展屏）
+
+- 上游仓库：<https://github.com/xkk6663/uext_screen>
+- 许可：Apache-2.0，全文见 `LICENSES/uext_screen-Apache-2.0.txt`
+- `main/core/hardware/uext/` 与 `main/core/ui/apps/app_screen.c` 的副屏（USB 扩展屏）
+  实现移植自该仓库（基于 Espressif `usb_extend_screen` 示例），并适配了本机的
+  QSPI AMOLED、Pico Keys / FIDO 的 USB OTG 切换与 480→460 裁剪。
+
+## 5. 東方 Project / 東方永夜抄 ～ Imperishable Night（TH08）
 
 - 原作「東方永夜抄 ～ Imperishable Night」及其全部游戏素材（程序、图形、
   音乐、音效、文本、脚本数据等）的版权归 **ZUN（上海アリス幻樂団 /
@@ -81,7 +89,7 @@ sAkura-IO 所有，全文见根目录 `LICENSE`。
   `tools/sim/` 等）是为嵌入式设备重新实现的代码，不包含原版游戏代码，许可为 MIT；
   其语义参考来自第 3 节所述 MIT 许可的上游项目。
 
-## 5. 仓库内第三方组件
+## 6. 仓库内第三方组件
 
 | 路径 | 组件 | 许可 / 版权 |
 | --- | --- | --- |
@@ -94,7 +102,7 @@ sAkura-IO 所有，全文见根目录 `LICENSE`。
 | `main/core/audio_decoders/dr_flac.h` | dr_flac | public domain / MIT（© David Reid） |
 | `main/core/audio_decoders/minimp3*.h` | minimp3 | CC0 / public domain（© Martin Fiedler） |
 
-## 6. 外部依赖（不随本仓库分发，构建时获取）
+## 7. 外部依赖（不随本仓库分发，构建时获取）
 
 - ESP-IDF 6.1（Apache-2.0）
 - LVGL 9.5（MIT）、`espressif/esp_lvgl_port`（Apache-2.0）、
@@ -106,7 +114,7 @@ sAkura-IO 所有，全文见根目录 `LICENSE`。
 - `lvgl_pinyin_ime`（<https://github.com/sAkura-IO-com/lvgl_pinyin_ime>）：
   Apache-2.0（上游 fork 自 `VanillaNahida/lvgl_pinyin_ime`）
 
-## 7. 字体与数据
+## 8. 字体与数据
 
 - `assets/fonts/ui-cjk.otf`、`assets/fonts/novel-fonts.fpk` 与
   `main/core/ui/fonts/`、`main/core/ui/fonts/ui_font_content_*.c`

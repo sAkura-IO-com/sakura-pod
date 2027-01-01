@@ -5,6 +5,11 @@ ESP32-S31 多功能随身播放器固件（ESP-IDF 6.1）：音乐播放器 + FI
 ESP32-S31（320MHz 双核）+ 460×460 CO5300 AMOLED + CS43131 耳放 + AXP2101 PMU +
 PCF85063A RTC + CST820 触屏 + TF 卡。
 
+> 感谢 [NightPlayer_FakePodNano](https://gitee.com/ZYFDroid/night-player-fake-pod-nano)
+> 开源的音乐播放器固件，本项目的播放器部分基于它改写而来。
+> 同样感谢 [eagler-touhou](https://github.com/YomotsuHisami/eagler-touhou)
+> 的 TH08 移植实现与 [xkk6663/uext_screen](https://github.com/xkk6663/uext_screen) 的副屏方案。
+
 ## 功能
 
 ### 音乐播放器（系统首页）
@@ -139,7 +144,7 @@ idf.py -p /dev/ttyACM0 flash monitor # 串口 115200
 - **东方永夜抄（TH08）**：原版游戏及其素材版权归 ZUN / 上海アリス幻樂団所有，
   本项目为非官方爱好者作品，与原作者无关；仓库**不包含**任何原版游戏数据
   （`th08.dat` / `thbgm.dat` / `game_pack.bin` 均不入库），运行需自备合法取得的原版文件。
-- 外部组件 `pico-fido` 为 **AGPL-3.0**（见 `THIRD_PARTY_NOTICES.md` 第 6 节）；
+- 外部组件 `pico-fido` 为 **AGPL-3.0**（见 `THIRD_PARTY_NOTICES.md` 第 7 节）；
   分发含该组件的固件镜像时须同时提供其完整源码。
 
 ## 版权声明
