@@ -4395,7 +4395,9 @@ void draw_banner(Game &g)
 void draw_player(Game &g)
 {
     const Player &p = g.player;
-    const bool blink = p.invuln > 0 && ((g.frame / 3) & 1) != 0;
+    // autoplay refreshes invuln to 2 every frame; don't blink-flicker the sprite
+    // for such short invulnerability windows (real start/bomb/death windows are 80+).
+    const bool blink = p.invuln > 4 && ((g.frame / 3) & 1) != 0;
     const int frame = (p.anim_timer / 6) & 3;
     const Sprite &spr = g.assets.pl[frame];
     if (!blink) {

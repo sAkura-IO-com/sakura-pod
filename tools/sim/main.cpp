@@ -82,6 +82,21 @@ void write_ppm(const char *path, const uint16_t *fb)
     printf("wrote %s\n", path);
 }
 
+void write_rgb(FILE *file, const uint16_t *fb)
+{
+    std::vector<unsigned char> row(size_t(dm::kScreenW) * 3);
+    for (int y = 0; y < dm::kScreenH; ++y) {
+        for (int x = 0; x < dm::kScreenW; ++x) {
+            const uint16_t value =
+                uint16_t((fb[y * dm::kScreenW + x] >> 8) | (fb[y * dm::kScreenW + x] << 8));
+            row[size_t(x) * 3 + 0] = (unsigned char)(((value >> 11) & 31) * 255 / 31);
+            row[size_t(x) * 3 + 1] = (unsigned char)(((value >> 5) & 63) * 255 / 63);
+            row[size_t(x) * 3 + 2] = (unsigned char)((value & 31) * 255 / 31);
+        }
+        fwrite(row.data(), 1, row.size(), file);
+    }
+}
+
 bool shot_due(const char *list, int frame)
 {
     if (list == nullptr) return false;
@@ -142,6 +157,11 @@ int main(int argc, char **argv)
     std::vector<Tap> taps;
     std::vector<Drag> drags;
     const char *last_bgm = nullptr;
+    const char *video_path = nullptr;
+    int video_fps = 30;
+    int video_from = 0;
+    int video_to = 1 << 30;
+    int autoplay_until = -1;
 
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
@@ -187,6 +207,16 @@ int main(int argc, char **argv)
             drag.y1 = drag.y0;
             drag.release = false;
             drags.push_back(drag);
+        } else if (strcmp(argv[i], "--video") == 0 && i + 1 < argc) {
+            video_path = argv[++i];
+        } else if (strcmp(argv[i], "--video-fps") == 0 && i + 1 < argc) {
+            video_fps = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--video-from") == 0 && i + 1 < argc) {
+            video_from = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--video-to") == 0 && i + 1 < argc) {
+            video_to = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--autoplay-until") == 0 && i + 1 < argc) {
+            autoplay_until = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--stream-faces") == 0) {
             // handled before game_init
         } else {
@@ -253,6 +283,18 @@ int main(int argc, char **argv)
         }
     }
 
+    FILE *video_fp = nullptr;
+    if (video_path != nullptr) {
+        video_fp = fopen(video_path, "wb");
+        if (video_fp == nullptr) {
+            fprintf(stderr, "cannot open video %s\n", video_path);
+            return 1;
+        }
+        if (video_fps < 1) video_fps = 1;
+        if (video_fps > 60) video_fps = 60;
+    }
+    const int video_step = video_fps > 0 ? 60 / video_fps : 0;
+
     for (int frame = 0; frame <= frames; ++frame) {
         if (swap_at_frame == frame && swap_pack_path != nullptr) {
             size_t ss = 0;
@@ -273,6 +315,12 @@ int main(int argc, char **argv)
             char path[512];
             snprintf(path, sizeof(path), "%s_%04d.ppm", prefix, frame);
             write_ppm(path, fb);
+        }
+
+        if (video_fp != nullptr && video_step > 0 && frame >= video_from &&
+            frame <= video_to && (frame - video_from) % video_step == 0) {
+            dm::game_render(fb);
+            write_rgb(video_fp, fb);
         }
 
         dm::Input input{};
@@ -305,6 +353,9 @@ int main(int argc, char **argv)
         }
         if (force_focus && !autoplay) dm::game().player.focus = true;
         dm::game_update(input);
+        if (autoplay_until >= 0 && frame >= autoplay_until) {
+            dm::game_set_autoplay(false);
+        }
         {
             const char *bgm = dm::game_bgm_name();
             if (bgm != last_bgm) {
@@ -347,6 +398,7 @@ int main(int argc, char **argv)
     }
     free(fb);
     free(pack);
+    if (video_fp != nullptr) fclose(video_fp);
     printf("done\n");
     return 0;
 }
