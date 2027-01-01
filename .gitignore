@@ -92,3 +92,9 @@ assets/fonts/src/
 components/danmaku/assets/game_pack.bin
 tools/sim/dm_sim
 tools/sim/dm_sim_asan
+
+# Private / internal files (never commit)
+/docs/session-*.md
+.commandcode/
+.bugfix/
+.security/
